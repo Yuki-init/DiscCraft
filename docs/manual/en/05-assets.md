@@ -92,6 +92,9 @@ too: no picture stays twice as long as the others.
 > - Progressive video of about twice the disc's frame rate (59.94p or 50p footage from a camera or a phone) gives each of
 >   the disc's two fields a frame of its own, so no frame is left out (on a DVD and on a 1080i or SD Blu-ray; not on a
 >   film DVD).
+> - Recordings of phones, webcams, browsers and some screen recorders note when each picture arrived, a few milliseconds
+>   early or late. They are shown at an even rate, so no picture is left out for its neighbor. A recording whose frame rate
+>   really changes keeps its own times.
 > - Film (23.976 or 24) and other progressive video whose frames do not fill a whole number of the disc's (25p on an NTSC
 >   disc, 29.97p on a PAL one) is also given to the disc's fields, each showing the frame of its own time. Film is shown
 >   for three fields and two in turn (3:2 pull-down) on a 1080i 59.94 or NTSC SD Blu-ray and as the background of a
@@ -104,6 +107,29 @@ too: no picture stays twice as long as the others.
 >   another frame rate, keeps the field of each moment; the other field's lines stay where the frames before and after
 >   show no motion and are filled in from the kept field where something moves, so no comb-like stripes of two moments
 >   appear (720p 59.94 gets each field's motion).
+
+### HDR and Wide-Color Video
+
+Video that phones and cameras record in HDR (HLG, or PQ such as HDR10) or with more colors than a disc has (BT.2020,
+Display P3) is converted to the colors of a DVD or Blu-ray; there is nothing to set. The disc, the monitor, thumbnails
+and menus show the same colors.
+
+> **Details**
+>
+> - HLG looks as it does on a screen of ordinary brightness, which is how phones show it when they share it: a white
+>   sheet of paper comes out at about 60 percent of the disc's white (154 of 255), and what is above it is for lights,
+>   the sky and reflections. Dolby Vision from an iPhone (profile 8.4) is read as HLG.
+> - In PQ a white sheet of paper (203 cd/m²) comes out at about 90 percent of the disc's white. Brighter parts are
+>   pressed together into what is left, and from 1,000 cd/m² on they are white. Where an MP4, MOV or MKV file says that
+>   its film is brighter than that (its brightest pixel, MaxCLL, or else the peak of the screen it was made on), more
+>   room is made for the bright parts, up to the film's own peak: at 4,000 cd/m² lights and skies between 600 and 2,000
+>   keep their shades, and the paper comes out at about 80 percent.
+> - In both, colors that a disc cannot hold are made paler until it can. In video of ordinary brightness they become the
+>   strongest color the disc has.
+> - HDR photos that give their colors in numbers (PNG, HEIC, AVIF) are converted the same way, so a photo and a video of
+>   one scene look alike. An HDR photo with a gain map, as phones save them, is shown as its ordinary picture.
+> - A file that says nothing about its colors is taken as ordinary video. If HDR video looks gray and flat, look whether
+>   the program that wrote it left the color information out.
 
 ### Video That Cannot Decode Pictures
 
@@ -138,8 +164,8 @@ all the following conditions (preserving picture quality and speeding up builds)
   formats, camcorder (HDV / AVCHD) 1440×1080 also matches. The frame rate must be exactly the same (24 fps does not
   match 23.976, 30 fps not 29.97, 60 fps not 59.94: it would play 0.1 % fast, so it is converted).
 - High or Main profile, up to Level 4.1, 4:2:0 chroma subsampling at 8 bits, and an average bitrate of 40 Mbps or less
-- The disc's colors (the 16–235 range, and BT.709 for HD; full-range video, or HD marked as BT.601, is converted)
-  for the entire file.
+- The disc's colors (the 16–235 range, and BT.709 for HD; full-range video, HD marked as BT.601, and HDR, BT.2020 or
+  Display P3 video is converted) for the entire file.
 - The video starts no more than a second after the sound.
 - The video is not marked to be shown turned (as that of a phone held upright is) or mirrored (as that of a phone's
   front camera may be): it is converted, the right way up and the right way round.
@@ -200,8 +226,9 @@ size/frame rate/scanning, or average bitrate over 40 Mbps).
 An asset's type comes from the first bytes of its file: a file with a wrong extension or none (an MP4 named `.dat`, for
 example) is imported as what it is when its format is one DiscCraft reads (the video, audio and image formats below).
 When the contents do not tell (subtitles, Craft documents, raw AC-3 or DTS streams, a file that is not found), the
-extension decides. An MP4, MOV, 3GP, MKV, WebM, AVI or transport stream (`.ts`) with sound and no picture ("audio only"
-downloads, voice recordings, radio recorded from television) is an audio file.
+extension decides. An MP4, MOV, 3GP, MKV, WebM, AVI or transport stream (`.ts`, `.m2ts`) with sound and no picture
+("audio only" downloads, voice recordings, radio recorded from television) is an audio file. One with Dolby TrueHD alone
+cannot be imported, as a `.thd` file cannot.
 
 | Type | Extensions |
 |---|---|
@@ -220,7 +247,7 @@ with five to eight channels stays 5.1: Dolby Digital 3/2 with LFE at 448 kbit/s 
 back surrounds of 7.1 go into the two surrounds at −3 dB each, and the back center of 6.1 into both at −3 dB). Other
 converted sound becomes stereo at 192 kbit/s. Menu and slideshow sound stays stereo, with the surrounds mixed into their
 sides too (the center and the surrounds at −3 dB; the LFE is left out). The channels go to the speakers the file names
-(the channel mask of a WAV or a FLAC, for example), else to the usual ones for their number. A recording whose sound
+(the channel mask of a WAV or a FLAC, the channel layout of a MOV, for example), else to the usual ones for their number. A recording whose sound
 changes on the way (from stereo to 5.1, for example) has the channels of its largest part, silent where they are not
 used. Sound that an older version converted to stereo
 stays stereo until **Revert to Original** (**File ▸ Transcode**) lets the next build convert it again.
@@ -288,7 +315,8 @@ in slideshows and in menus.
 >
 > - Color profiles (ICC) are read from JPEG, PNG, TIFF, WebP, HEIC and AVIF files and from RGB Photoshop documents
 >   (PSD). A camera's JPEG that has no profile and says Adobe RGB only in its Exif data is read as Adobe RGB too.
->   A PNG that notes its gamma, its primaries or a video's color codes in numbers is shown as web browsers show it.
+>   A PNG that notes its gamma, its primaries or a video's color codes in numbers is shown as web browsers show it; one
+>   in HDR is shown as HDR video is.
 > - CMYK pictures for print are converted by their profile; without one, they are taken as print on coated paper.
 > - Photos taken with the camera held upright are shown upright (the Exif orientation of a JPEG or a PNG, the rotation of
 >   a HEIC).
@@ -318,6 +346,9 @@ in slideshows and in menus.
 - DTS sound goes directly onto DVD and Blu-ray audio tracks without decoding (48 kHz, up to 1509.75 kbps; of DTS-HD,
   its core): that of DTS files (`.dts`, `.dtshd`, `.dtsma`) and that in a video (MKV, MP4, MOV, MPEG program and
   transport streams). It does not play in the monitor or preview.
+- Dolby Digital (AC-3) in a video (MKV, MP4, MOV, `.mpg`, `.vob`, `.ts`, `.m2ts`) goes onto the audio tracks as it is too,
+  in each of its languages: at 48 kHz and up to 448 kbps on a DVD, 640 kbps on a Blu-ray. Faster sound, Dolby Digital Plus,
+  and the Dolby Digital in an AVI are converted. (On a DVD, choose **PCM** for the asset's sound to have it converted to PCM.)
 - A WAV can hold DTS or Dolby Digital in place of plain sound (a DTS music CD read into the computer, a recorded S/PDIF
   output), which other players play as noise. It is recognized: the DTS goes onto the disc as it is, and the Dolby
   Digital as it is or converted. A DTS music CD has 44.1 kHz, which neither a DVD nor a Blu-ray takes: the project check
@@ -518,8 +549,11 @@ horizontally.
 >   to 16:9, for example): each picture keeps its own shape. Trimmed to the part before the change, it goes onto the disc
 >   directly.
 > - MPEG-2 for DVD with longer GOPs than DVD-Video allows (more than 18 frames in NTSC, 15 in PAL, counted as they are
->   shown) is transcoded too; many editing programs and converters write GOPs of half a second to a second. Only the part
->   that plays counts: with the long ones trimmed off, the file goes onto the disc directly (such a trim snaps to a GOP).
+>   shown) is transcoded too; many editing programs and converters write GOPs of half a second to a second. Where only a
+>   few are too long, up to a quarter of what plays, just those are transcoded and the rest goes onto the disc as it is
+>   (video 720 pixels wide): trims and chapters snap to its GOPs, but inside the long ones they stay on any frame. Only
+>   the part that plays counts: with the long ones trimmed off, the file goes onto the disc directly (such a trim snaps
+>   to a GOP).
 >   To keep all of a file as it is, make it with shorter GOPs: 15 frames or fewer fit both. The reason
 >   appears when hovering over the asset's **DVD Transcode Status** in the Properties panel, with the length and place of
 >   the longest GOP, and in the project check.

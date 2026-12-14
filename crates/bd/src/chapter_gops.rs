@@ -60,6 +60,7 @@ impl<'a> Piece<'a> {
 }
 
 /// How a clip of a title was encoded: what it takes to encode some of its pictures again.
+#[derive(Clone)]
 pub(crate) struct Encode {
     /// The clip's file.
     pub(crate) source: PathBuf,

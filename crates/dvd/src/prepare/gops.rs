@@ -81,7 +81,7 @@ pub struct LongGop {
 
 impl LongGop {
     /// The most fields a DVD's GOP is shown for.
-    fn most(standard: VideoStandard) -> i64 {
+    pub(super) fn most(standard: VideoStandard) -> i64 {
         match standard {
             VideoStandard::Ntsc => 36,
             VideoStandard::Pal => 30,
@@ -103,7 +103,7 @@ impl LongGop {
 
 /// The GOPs of `path` longer than a DVD of `standard` allows, in order. Looked up once while the file stays as it is: it is
 /// asked for whenever it is asked whether a video goes on the disc as it is.
-fn long_ones(path: &Path, standard: VideoStandard) -> Arc<[LongGop]> {
+pub(super) fn long_ones(path: &Path, standard: VideoStandard) -> Arc<[LongGop]> {
     type Key = (PathBuf, u64, Option<std::time::SystemTime>, bool);
     static KNOWN: OnceLock<Mutex<HashMap<Key, Arc<[LongGop]>>>> = OnceLock::new();
     let Ok(metadata) = std::fs::metadata(path) else {
@@ -146,7 +146,8 @@ fn long_ones(path: &Path, standard: VideoStandard) -> Arc<[LongGop]> {
 pub(super) fn misfit(project: &Project, path: &Path) -> Option<DvdMisfit> {
     let standard = project.settings.standard;
     let long = long_ones(path, standard);
-    if long.is_empty() {
+    // M6.1122: a few of them are converted alone.
+    if long.is_empty() || super::anew::few(project, path).is_some() {
         return None;
     }
     let mut parts = played_parts(project, path);
@@ -256,7 +257,7 @@ fn longest_on_bd(project: &Project, path: &Path, parts: &[ClipTrim]) -> Option<B
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{LongGop, file_gops};
     use crate::prepare::{
         DvdMisfit, asset_goes_as_is, dvd_mismatch, long_gops, plays_other_kinds, video_fits_as_is,
@@ -272,7 +273,7 @@ mod tests {
 
     /// Pictures of one colour in GOPs of `gops` pictures, as another encoder makes them: ours starts one after as many as a
     /// DVD allows, so its pictures are put together here.
-    fn video(
+    pub(in crate::prepare) fn video(
         standard: VideoStandard,
         gops: &[usize],
         pulldown: bool,
@@ -323,7 +324,7 @@ mod tests {
     }
 
     /// The video in the packs of a DVD's own program stream.
-    fn packed(stream: &[u8], ntsc: bool) -> Result<Vec<u8>, Box<dyn Error>> {
+    pub(in crate::prepare) fn packed(stream: &[u8], ntsc: bool) -> Result<Vec<u8>, Box<dyn Error>> {
         let video = disccraft_psmux::es::parse_video(stream, crate::source::START_DTS)?;
         let input = MuxInput {
             video: &video,
@@ -341,7 +342,7 @@ mod tests {
     }
 
     /// A DVD project whose one timeline plays the file at `path`.
-    fn playing(
+    pub(in crate::prepare) fn playing(
         path: &Path,
         standard: VideoStandard,
     ) -> Result<(Project, AssetId, TimelineId), Box<dyn Error>> {

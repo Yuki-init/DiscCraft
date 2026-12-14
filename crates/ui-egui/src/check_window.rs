@@ -131,7 +131,8 @@ impl CheckCategory {
                 Self::MenuSize
             }
             "chapterOrder" | "firstChapter" | "tooManyChapters" | "emptyTimeline"
-            | "chapterPastEnd" | "chaptersShareGop" | "trimNotAtGop" => Self::Chapters,
+            | "chapterPastEnd" | "chaptersShareGop" | "chapterMoved" | "chaptersClose"
+            | "trimNotAtGop" => Self::Chapters,
             "timelineBitrateTooHigh" => Self::TimelineBitrate,
             "subtitleTextOverflow" | "subtitleCharacters" => Self::SubtitleOverflow,
             "subtitleSpacing" => Self::SubtitleSpacing,
@@ -438,6 +439,17 @@ fn problem_text(problem: &ProblemView) -> String {
         ),
         "chaptersShareGop" => tlf!(
             "Chapters {a} and {b} fall in the same GOP of the video, which goes on the disc as it is.",
+            a = number_after(&problem.message, "chapters "),
+            b = number_after(&problem.message, " and ")
+        ),
+        // M6.1117.
+        "chapterMoved" => tlf!(
+            "Chapters {a} and {b} fall in the same GOP of the video, which goes on the disc as it is: one starts at the GOP beside it.",
+            a = number_after(&problem.message, "chapters "),
+            b = number_after(&problem.message, " and ")
+        ),
+        "chaptersClose" => tlf!(
+            "Chapters {a} and {b} are less than half a second apart.",
             a = number_after(&problem.message, "chapters "),
             b = number_after(&problem.message, " and ")
         ),
@@ -961,6 +973,14 @@ mod tests {
             (
                 "chaptersShareGop",
                 "timeline 2 chapters 1 and 2 (00;00;00;00 and 00;00;00;03) fall in the same GOP of the video, which goes on the disc as it is",
+            ),
+            (
+                "chapterMoved",
+                "timeline 2 chapters 1 and 2 (00;00;00;00 and 00;00;00;03) fall in the same GOP of the video, which goes on the disc as it is: one starts at the GOP beside it",
+            ),
+            (
+                "chaptersClose",
+                "timeline 2 chapters 2 and 3 are less than half a second apart (frames: 1)",
             ),
             (
                 "trimNotAtGop",

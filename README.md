@@ -110,15 +110,20 @@ The releases carry packages built on GitHub's runners:
 | macOS (Apple silicon and Intel in one) | `.dmg` (DiscCraft.app), `disccraft-cli-…-macos-universal.zip` (the command line) |
 | Linux (x86_64, aarch64) | `.AppImage` (with `.zsync` for updates), `.flatpak`, `.deb`, `.rpm`, `.pkg.tar.zst` (Arch), `.tar.gz` |
 | Linux (riscv64) | `.deb`, `.rpm`, `.tar.gz` |
+| Source of the AppImages' runtime (see below) | `disccraft-…-appimage-runtime-source.tar.gz`. Not needed to run DiscCraft |
 
 **Only the Windows x64 build is verified.** The others are built and packaged automatically and nothing more; nobody has
 opened their window or checked a disc they made. Nothing is signed with a developer certificate: Windows SmartScreen asks
 before the installer first runs, and macOS Gatekeeper stops the app the first time (open it from the right-click menu, or
 remove the mark with `xattr -d com.apple.quarantine`). The `.deb`, `.rpm` and Arch packages bring the libraries DiscCraft
 needs (ALSA, X11, Wayland, EGL) and recommend Vulkan and a Japanese font. The AppImage and the `.tar.gz` use the
-system's: when the window does not come up, start DiscCraft from a terminal, where it names the package that is missing.
-The AppImage starts the command line with `disccraft-cli` as its first argument. Reports of what works and what does not
-are welcome.
+system's, and bring copies of those some desktops do not have (`libxkbcommon-x11` with what it needs, `libwayland-egl`):
+when the window does not come up, start DiscCraft from a terminal, where it names the package that is missing. The
+AppImage is there under two names; the one with `linux`, the same file, is for **Help ▸ Check for Updates…**.
+The AppImage starts the command line with `disccraft-cli` as its first argument. Every AppImage begins with a small program
+that is not DiscCraft's, the AppImage runtime, which mounts the rest. It contains libfuse, changed by the runtime's authors
+and licensed under the LGPL-2.1: [NOTICE](NOTICE) has the licences, and each release the source. Reports of what works and
+what does not are welcome.
 
 ## Building and usage
 

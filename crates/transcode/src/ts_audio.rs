@@ -11,19 +11,20 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::near_units::{NearUnits, read_unit};
-use crate::placed_sound::{FrameLength, PlacedSound, Run, runs, strict_runs};
+use crate::placed_sound::{FrameLength, PlacedSound, Run, SampleRuns, runs, strict_runs};
 use craft_media::ReadSeekSource;
-use craft_media::mpegts::{Codec, File, Kind, Stream};
+use craft_media::mpegts::{Codec, File, Kind, Stream, Unit};
+use filmcraft_media::MediaSource;
 
 /// The most bytes of sound taken out of one file (about 2 hours of 8-channel 24-bit 48 kHz LPCM).
 const MAX_BYTES: u64 = 8 << 30;
 
 /// The remembered fact whether a file has a sound stream that [`is_misplayed`]. ("misplayed stream" was told before M6.991,
-/// without MPEG audio that goes from mono to stereo.)
-const MISPLAYED: &str = "misplayed stream 2";
+/// without MPEG audio that goes from mono to stereo; "misplayed stream 2" before M6.1130, without LPCM that has gaps.)
+const MISPLAYED: &str = "misplayed stream 3";
 
 /// How many frames over a file are looked at to tell whether the channels of its sounds change, and how many of each
 /// sound at least: each may be a seek of a disc.
@@ -39,7 +40,7 @@ struct Extracted {
     path: PathBuf,
     /// When they are heard.
     runs: Vec<Run>,
-    /// How many frames it has.
+    /// How many frames it has (M6.1130: LPCM's are its samples).
     frames: u64,
 }
 
@@ -116,29 +117,39 @@ pub(crate) fn all_placed(path: &Path, first: i64) -> Vec<PlacedSound> {
         .collect()
 }
 
-/// M6.854: the sound streams of `path` (its index is `file`) that the media reader does not play as they are
-/// ([`is_misplayed`]), counted from the time `first` (90 kHz; their own start without one). `None` for the others, and
-/// none at all where a stream cannot be taken out (the media reader may not count it).
-pub(crate) fn misplayed(path: &Path, file: &File, first: Option<i64>) -> Vec<Option<PlacedSound>> {
+/// M6.854: the sound streams of `path` (its index is `file`, and the media reader reads it as `media`) that the media
+/// reader does not play as they are ([`is_misplayed`]), counted from the time `first` (90 kHz; their own start without one).
+/// `None` for the others, and where a stream cannot be taken out (but for a DVD's LPCM: M6.1130).
+pub(crate) fn misplayed(
+    media: &Arc<dyn MediaSource>,
+    path: &Path,
+    file: &File,
+    first: Option<i64>,
+) -> Vec<Option<PlacedSound>> {
     if crate::media_cache::fact(MISPLAYED, path).as_deref() == Some("0") {
         return Vec::new();
     }
     let source = fs::File::open(path).ok().map(ReadSeekSource::new);
-    let Some(Ok(source)) = source.filter(|_| are_all_taken_out(file)) else {
+    let (Some(Ok(source)), Some(sounds)) = (source, listed(file, media)) else {
         return Vec::new();
     };
+    let are_all_taken_out = are_all_taken_out(file);
     let mut are_right = true;
-    let sounds = file
-        .streams
-        .iter()
+    let sounds = sounds
+        .into_iter()
         .enumerate()
-        .filter(|(_, stream)| stream.kind() == Kind::Audio)
-        .enumerate()
-        .map(|(number, (stream, _))| {
+        .map(|(number, stream)| {
             if !is_misplayed(&source, file, stream) {
                 return None;
             }
             are_right = false;
+            if let Some(lpcm) = dvd_runs(&source, file, stream) {
+                let first = first.or_else(|| lpcm.runs.first().map(|run| run.at))?;
+                return PlacedSound::of_samples(Arc::clone(media), number, &lpcm, first);
+            }
+            if !are_all_taken_out {
+                return None;
+            }
             let sound = extract(path, &source, file, (stream, number))?;
             let first = first.or_else(|| sound.runs.first().map(|run| run.at))?;
             sound.placed(first)
@@ -150,16 +161,83 @@ pub(crate) fn misplayed(path: &Path, file: &File, first: Option<i64>) -> Vec<Opt
     sounds
 }
 
+/// M6.1130: the numbers in the index `file` of the sound streams that the media reader lists for it in `media`, in its
+/// order; `None` when they cannot be told. (It does not list DTS beside other sound, as on many a concert's DVD.)
+fn listed(file: &File, media: &Arc<dyn MediaSource>) -> Option<Vec<usize>> {
+    let sounds = |is_listed: fn(&Codec) -> bool| -> Vec<usize> {
+        let sounds = file.streams.iter().enumerate();
+        sounds
+            .filter(|(_, stream)| stream.kind() == Kind::Audio && is_listed(&stream.codec))
+            .map(|(number, _)| number)
+            .collect()
+    };
+    let count = media.info().audio_streams.len();
+    let all = || sounds(|_| true);
+    let without = || sounds(|codec| !matches!(codec, Codec::Dts | Codec::TrueHd));
+    [all(), without()]
+        .into_iter()
+        .find(|sounds| sounds.len() == count)
+}
+
 /// Whether `stream` is LPCM: its packets are not all of one length, so where they are is not told by counting them.
 fn is_lpcm(stream: &Stream) -> bool {
     matches!(stream.codec, Codec::LpcmBluray | Codec::LpcmDvd)
 }
 
 /// Whether the media reader does not play the sound stream `stream` of the index `file` as it is: it cuts and stretches
-/// one whose times waver by those times (M6.854), AAC that lists its channels is silent (M6.855), and of one whose
-/// channels change it plays the first kind's only (M6.856).
+/// one whose times waver by those times (M6.854), AAC that lists its channels is silent (M6.855), of one whose channels
+/// change it plays the first kind's only (M6.856), and a DVD's LPCM it plays without its gaps (M6.1130).
 fn is_misplayed(source: &ReadSeekSource<fs::File>, file: &File, stream: usize) -> bool {
-    wavers(source, file, stream) || has_other_channels(source, file, stream)
+    wavers(source, file, stream)
+        || has_other_channels(source, file, stream)
+        || dvd_runs(source, file, stream).is_some()
+}
+
+/// M6.1130: the DVD's LPCM (a program stream's) of stream `stream` of the index `file`, in the runs that its packets' times
+/// tell, when they are several. The media reader plays it one packet after the other: after a pause of two seconds
+/// (recordings joined to one file by copying, a recorder that was paused) the sound was two seconds early from there on.
+/// (A Blu-ray's LPCM it plays by the time of each packet.) `None` as well where the clock is set anew (files joined with
+/// `copy /b`): the times say nothing there, and one recording's sound does follow the other's.
+fn dvd_runs(source: &ReadSeekSource<fs::File>, file: &File, stream: usize) -> Option<SampleRuns> {
+    let audio = file
+        .streams
+        .get(stream)
+        .filter(|audio| audio.codec == Codec::LpcmDvd && !crate::ts_clock::is_set_anew(file))?;
+    let mut stated = audio.units.iter().map(|unit| unit.pts);
+    sample_runs(source, file, stream, (0, &mut stated)).filter(|lpcm| lpcm.runs.len() > 1)
+}
+
+/// M6.1130: the LPCM of stream `stream` of the index `file` from unit number `from` on, which are heard at `times`, in the
+/// runs that those tell; `None` for other sound.
+fn sample_runs(
+    source: &ReadSeekSource<fs::File>,
+    file: &File,
+    stream: usize,
+    (from, times): (usize, &mut dyn Iterator<Item = Option<i64>>),
+) -> Option<SampleRuns> {
+    /// The bytes before the samples of each packet of a Blu-ray's.
+    const HEADER: u32 = 4;
+    let audio = file.streams.get(stream)?;
+    let (header, sample, rate) = match audio.codec {
+        Codec::LpcmDvd => {
+            let format = audio.lpcm?;
+            (
+                0,
+                format.channels.checked_mul(format.bits)?,
+                format.sample_rate,
+            )
+        }
+        Codec::LpcmBluray => {
+            let first = read_unit(source, file, stream, from).ok()?;
+            let format = disccraft_m2tsmux::read_bd_lpcm_header(&first)?;
+            let stored = u32::from(format.stored) * u32::from(format.sample_bytes);
+            (HEADER, stored * 8, format.rate)
+        }
+        _ => return None,
+    };
+    let units = audio.units.get(from..)?;
+    let bits = |unit: &Unit| u64::from(unit.size.saturating_sub(header)) * 8;
+    SampleRuns::of(units.iter().map(bits).zip(times), u64::from(sample), rate)
 }
 
 /// What a sound frame says of its channels.
@@ -235,21 +313,6 @@ fn wavers(source: &ReadSeekSource<fs::File>, file: &File, stream: usize) -> bool
     let times = filled_in(&stated);
     let length = frame_length(source, file, stream);
     runs(&times, length) != strict_runs(&times, length)
-}
-
-/// The runs of the frames of stream `stream` of the index `file` that are heard at `times`.
-fn runs_of(
-    source: &ReadSeekSource<fs::File>,
-    file: &File,
-    stream: usize,
-    times: &[Option<i64>],
-) -> Vec<Run> {
-    let length = frame_length(source, file, stream);
-    if file.streams.get(stream).is_some_and(is_lpcm) {
-        strict_runs(times, length)
-    } else {
-        runs(times, length)
-    }
 }
 
 /// M6.853: the raw Dolby Digital files that the first `streams` sounds of `path` have been taken out into.
@@ -398,16 +461,27 @@ fn extract(
     if ahead > 0 {
         out = out.with_extension(format!("{ahead}.{extension}"));
     }
-    let extracted = |path: PathBuf| Extracted {
-        path,
-        runs: runs_of(source, file, stream, &kept)
-            .into_iter()
-            .map(|run| Run {
-                frame: run.frame.saturating_add(ahead),
-                ..run
-            })
-            .collect(),
-        frames: u64::try_from(audio.units.len().saturating_sub(first)).unwrap_or(u64::MAX),
+    let extracted = |path: PathBuf| {
+        // (M6.1130: LPCM's packets are not all of one length, and their times were counted as if they were.)
+        if let Some(lpcm) = sample_runs(source, file, stream, (heard, &mut kept.iter().copied())) {
+            return Extracted {
+                path,
+                runs: lpcm.runs,
+                frames: lpcm.samples,
+            };
+        }
+        let length = frame_length(source, file, stream);
+        Extracted {
+            path,
+            runs: runs(&kept, length)
+                .into_iter()
+                .map(|run| Run {
+                    frame: run.frame.saturating_add(ahead),
+                    ..run
+                })
+                .collect(),
+            frames: u64::try_from(audio.units.len().saturating_sub(first)).unwrap_or(u64::MAX),
+        }
     };
     let _held = EXTRACTING
         .lock()

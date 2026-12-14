@@ -344,13 +344,24 @@ const THUMBNAIL_EDGE: u32 = 128;
 const THUMBNAIL_BLOB: &str = "thumb";
 /// The same of a video whose pictures are shown mirrored (M6.959: they were remembered as they are coded).
 const MIRRORED_THUMBNAIL_BLOB: &str = "thumbm";
+/// Those two of a video of HDR or wide colours (M6.1096: they were remembered in an ordinary video's).
+const WIDE_THUMBNAIL_BLOBS: [&str; 2] = ["thumbw", "thumbmw"];
+/// Those of an HDR film of more light than most (M6.1123: its brightest parts were white).
+const BRIGHT_THUMBNAIL_BLOBS: [&str; 2] = ["thumbb", "thumbmb"];
 
 /// The name the thumbnail of the video at `path` is remembered under.
 fn thumbnail_kind(path: &Path) -> &'static str {
-    if disccraft_transcode::is_mirrored(path) {
-        MIRRORED_THUMBNAIL_BLOB
+    let [upright, mirrored] = if disccraft_transcode::is_bright_film(path) {
+        BRIGHT_THUMBNAIL_BLOBS
+    } else if disccraft_transcode::has_wide_colours(path) {
+        WIDE_THUMBNAIL_BLOBS
     } else {
-        THUMBNAIL_BLOB
+        [THUMBNAIL_BLOB, MIRRORED_THUMBNAIL_BLOB]
+    };
+    if disccraft_transcode::is_mirrored(path) {
+        mirrored
+    } else {
+        upright
     }
 }
 
@@ -480,8 +491,11 @@ fn run_thumbnail(session: &mut Session, params: &Value) -> CommandResult {
     }
     if video {
         // Made once and remembered between runs (a long file takes seconds to open). A failure is remembered
-        // too, but only as this build's: a newer build's decoder may read the file, so it tries again.
-        if let Some(blob) = disccraft_transcode::cached_blob(thumbnail_kind(path), path) {
+        // too, but only as this build's: a newer build's decoder may read the file, so it tries again. (M6.1096: one whose
+        // colours are not known yet is opened first, on a thread of its own.)
+        let known = wait(params) || disccraft_transcode::colours_known(path);
+        let kept = || disccraft_transcode::cached_blob(thumbnail_kind(path), path);
+        if let Some(blob) = known.then(kept).flatten() {
             if let Some(thumbnail) = thumbnail_from_blob(id, &blob) {
                 return Ok(thumbnail);
             }

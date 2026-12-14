@@ -535,8 +535,8 @@ impl SourceTracks {
         (0..streams.max(undecoded.len()))
             .filter(usable)
             .filter(|stream| *stream < streams)
-            // (M6.1075: the second of two mono tracks is heard with the first.)
-            .filter(|stream| !disccraft_transcode::is_second_of_pair(path, *stream))
+            // (M6.1075: the mono tracks that are one sound are all heard with the first of them.)
+            .filter(|stream| !disccraft_transcode::is_heard_with_another(path, *stream))
             .collect()
     }
 }
@@ -1603,7 +1603,12 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
     // Video transcoded for a DVD (or an SD Blu-ray) is cut on any frame too (M6.409): the build starts a GOP there.
     // M6.1033: what is left of the clip decides it, which may leave out the part it is transcoded for (a GOP longer than a
     // DVD allows), or take it in.
-    let planned = project_trimmed_to(&session.project, (timeline, clip), (asked, out_edge), &path);
+    let planned = project_trimmed_to(
+        &session.project,
+        ((timeline, clip), (start, length)),
+        (asked, out_edge),
+        &path,
+    );
     let transcoded = transcoded_for_sd(&planned, asset);
     let gops = gops_of(&mut session.gops, &planned, asset, &path);
     // On an HD Blu-ray, MPEG-2 that goes on it as it is starts on the I picture of a GOP, not on the pictures an open one
@@ -1701,38 +1706,12 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
             .then(|| narrow(new_end))
             .transpose()?,
     };
-    // What leaves the timeline (a trim that lengthens the clip leaves nothing; the chapters after it move back
-    // by that much instead).
-    let end_tick = Tick(start.0.saturating_add(length.0));
-    let cut = if out_edge {
-        let kept = rate.tick_of(new_end.saturating_sub(old_start)).0;
-        let new_end_tick = Tick(start.0.saturating_add(kept));
-        (
-            new_end_tick,
-            Tick(end_tick.0.saturating_sub(new_end_tick.0)),
-            false,
-        )
-    } else {
-        (
-            start,
-            rate.tick_of(new_start.saturating_sub(old_start)),
-            true,
-        )
-    };
-    if cut.1.0 < 0 {
-        // The clip grows (a trim taken back): what follows makes room.
-        let by = Tick(cut.1.0.saturating_neg());
-        let from = if out_edge { end_tick } else { start };
-        session
-            .project
-            .grow_timeline_video(timeline, clip, (from, by), !out_edge)
-            .map_err(|error| error.to_string())?;
-    }
-    let cut = (cut.1.0 > 0).then_some(((cut.0, cut.1), cut.2));
-    session
-        .project
-        .trim_timeline_video(timeline, clip, trim, cut)
-        .map_err(|error| error.to_string())?;
+    set_trim(
+        &mut session.project,
+        (timeline, clip),
+        (start, length),
+        (trim, out_edge.then_some(new_end)),
+    )?;
     // Its linked sound is cut as it is, and the sound of the clips after it moves up with them (M6.379). (The project
     // moves the chapters and the subtitles, M6.820.)
     let mapping: Vec<Option<usize>> = (0..before.len()).map(Some).collect();
@@ -1743,46 +1722,97 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
     ]))
 }
 
+/// Trims clip `clip` of `timeline`, which is at `place` on it (its start and its length), with its out point moved to a frame
+/// of its file or, without one, its in point. What leaves the timeline goes with the chapters in it, and what comes back makes
+/// room.
+fn set_trim(
+    project: &mut disccraft_project::Project,
+    (timeline, clip): (TimelineId, usize),
+    place: (Tick, Tick),
+    (trim, out): (ClipTrim, Option<i64>),
+) -> Result<(), String> {
+    let (start, length) = place;
+    let rate = project.settings.frame_rate();
+    let old = project
+        .timeline(timeline)
+        .map(|found| found.video_trim(clip));
+    let old_start = i64::from(old.unwrap_or_default().start);
+    // What leaves the timeline (a trim that lengthens the clip leaves nothing; the chapters after it move back
+    // by that much instead).
+    let end_tick = Tick(start.0.saturating_add(length.0));
+    let cut = if let Some(new_end) = out {
+        let kept = rate.tick_of(new_end.saturating_sub(old_start)).0;
+        let new_end_tick = Tick(start.0.saturating_add(kept));
+        (
+            new_end_tick,
+            Tick(end_tick.0.saturating_sub(new_end_tick.0)),
+            false,
+        )
+    } else {
+        (
+            start,
+            rate.tick_of(i64::from(trim.start).saturating_sub(old_start)),
+            true,
+        )
+    };
+    if cut.1.0 < 0 {
+        // The clip grows (a trim taken back): what follows makes room.
+        let by = Tick(cut.1.0.saturating_neg());
+        let from = if out.is_some() { end_tick } else { start };
+        project
+            .grow_timeline_video(timeline, clip, (from, by), out.is_none())
+            .map_err(|error| error.to_string())?;
+    }
+    let cut = (cut.1.0 > 0).then_some(((cut.0, cut.1), cut.2));
+    project
+        .trim_timeline_video(timeline, clip, trim, cut)
+        .map_err(|error| error.to_string())
+}
+
 /// `project` with one edge of a clip of a timeline (its out point when the second of `edge` is set) at a frame of its file at
 /// `path`, as far as something of the clip stays: only whether the file goes on the disc as it is is asked of it. When it
 /// does once the edge is on the GOP nearest the frame, the edge is there. (An HD Blu-ray's clip is encoded where it cannot
-/// be cut: the project as it is.)
+/// be cut: the project as it is.) `place`: where the clip is on the timeline.
 fn project_trimmed_to(
     project: &disccraft_project::Project,
-    (timeline, clip): (TimelineId, usize),
+    ((timeline, clip), place): ((TimelineId, usize), (Tick, Tick)),
     (frame, out_edge): (i64, bool),
     path: &std::path::Path,
 ) -> disccraft_project::Project {
     let cut_at = |frame: i64| {
         let mut planned = project.clone();
-        if let Some(found) = planned.timeline_mut(timeline) {
-            let mut trim = found.video_trim(clip);
-            let frame = u32::try_from(frame.max(0)).unwrap_or(u32::MAX);
-            if out_edge {
-                trim.end = Some(frame.max(trim.start.saturating_add(1)));
-            } else {
-                let last = trim.end.map_or(u32::MAX, |end| end.saturating_sub(1));
-                trim.start = frame.min(last);
-            }
-            if found.video_trims.len() <= clip {
-                found.video_trims.resize(clip + 1, ClipTrim::default());
-            }
-            if let Some(slot) = found.video_trims.get_mut(clip) {
-                *slot = trim;
-            }
+        let found = planned.timeline(timeline);
+        let mut trim = found
+            .map(|found| found.video_trim(clip))
+            .unwrap_or_default();
+        let frame = u32::try_from(frame.max(0)).unwrap_or(u32::MAX);
+        if out_edge {
+            trim.end = Some(frame.max(trim.start.saturating_add(1)));
+        } else {
+            let last = trim.end.map_or(u32::MAX, |end| end.saturating_sub(1));
+            trim.start = frame.min(last);
         }
+        // (The chapters move as they will: M6.1122 asks where they are. A clip that is not there is told of later.)
+        let out = trim.end.filter(|_| out_edge).map(i64::from);
+        let _ = set_trim(&mut planned, (timeline, clip), place, (trim, out));
         planned
     };
     if disccraft_dvd::BdVideoFormat::of(project).is_some() {
         return project.clone();
     }
-    let cuts = disccraft_dvd::long_gop_cuts(project, path).into_iter();
+    let cuts = disccraft_dvd::long_gop_cuts(project, path);
+    let cuts_anywhere = cuts.is_some();
     let nearest = cuts
+        .into_iter()
         .flatten()
         .min_by_key(|cut| (cut.saturating_sub(frame).abs(), *cut));
-    nearest
+    // (M6.1122: on the frame itself where it starts a GOP, or is in one of the few long ones, which are converted.)
+    let places = [cuts_anywhere.then_some(frame), nearest]
+        .into_iter()
+        .flatten();
+    places
         .map(cut_at)
-        .filter(|planned| {
+        .find(|planned| {
             let clip = planned
                 .timeline(timeline)
                 .and_then(|found| found.videos().get(clip).copied());
@@ -1824,16 +1854,31 @@ fn gops_of(
     }
     // (M6.1082: what was counted says nothing of how long the recording was paused.)
     let on_time = gops.is_some() && disccraft_dvd::is_put_on_time(path);
-    if let Some(gops) = gops.filter(|_| !on_time) {
-        return Some(gops.counted_in(frame));
+    let gops = if let Some(gops) = gops.filter(|_| !on_time) {
+        gops.counted_in(frame)
+    } else {
+        if on_time && hd {
+            return None;
+        }
+        let (starts, frames) =
+            disccraft_dvd::container_gop_starts(path, project.settings.standard)?;
+        std::sync::Arc::new(crate::gop::Gops {
+            starts,
+            frames,
+            frame,
+        })
+    };
+    // M6.1122: the few GOPs of a DVD's video that are converted get one wherever it is cut or has a chapter.
+    let mut starts = disccraft_dvd::frames_anew(project, path);
+    if starts.is_empty() {
+        return Some(gops);
     }
-    if on_time && hd {
-        return None;
-    }
-    let (starts, frames) = disccraft_dvd::container_gop_starts(path, project.settings.standard)?;
+    starts.extend(&gops.starts);
+    starts.sort_unstable();
+    starts.dedup();
     Some(std::sync::Arc::new(crate::gop::Gops {
         starts,
-        frames,
+        frames: gops.frames,
         frame,
     }))
 }

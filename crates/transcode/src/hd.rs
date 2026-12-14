@@ -19,6 +19,7 @@ use craft_video::h264::{
 use filmcraft_frame::{Chroma, PixelData, VideoFrame};
 use filmcraft_time::Tick;
 
+use crate::decoded_room::{DecodedRoom, Needs, Work, photo_of};
 use crate::plane_colour::{PlanePicture, colour_map};
 use crate::resample::{Samples, Shrink};
 use crate::source::Source;
@@ -29,8 +30,7 @@ use std::borrow::Cow;
 mod player_buffer;
 mod stretches;
 
-pub use crate::decoded_room::set_installed_memory;
-pub use stretches::set_encodes_at_a_time;
+pub use crate::decoded_room::set_encodes_at_a_time;
 
 /// HD encoding settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1495,14 +1495,11 @@ pub fn transcode_h264_part(
     progress: &mut dyn FnMut(f32),
 ) -> Result<u64, TranscodeError> {
     validate_options(options)?;
-    let source = Source::open(input)?
+    let (source, _reading) = crate::readers::to_convert(input)?;
+    let source = source
         .on_a_disc_of((options.fps_num, options.fps_den))
         .with_same_times();
-    let (start, length) = source_range(source.info().duration, part.range);
-    let frames = match part.pictures {
-        Some(pictures) => pictures.max(1),
-        None => frame_count(length, options)?,
-    };
+    let (start, frames) = frames_of(&source, options, part)?;
     transcode_part(
         &source,
         out,
@@ -1511,6 +1508,42 @@ pub fn transcode_h264_part(
         scan_file,
         progress,
     )
+}
+
+/// How many HD encodes of the processor's work at a time (Preferences ▸ Memory, the processor's threads): more than that
+/// wait for one another.
+#[must_use]
+pub fn encodes_at_a_time() -> usize {
+    crate::decoded_room::hd_at_a_time()
+}
+
+/// M6.1097: whether the encode of `part` of `input` is best made by itself, as it fills the computer: it is encoded in
+/// stretches, several at a time, or by the graphics card. Any other keeps a few of the processor's threads busy.
+#[must_use]
+pub fn fills_the_computer(input: &Path, options: &HdOptions, part: &HdPart) -> bool {
+    if hardware_encoder().is_some() && options.codec != HdCodec::Mpeg2 {
+        return true;
+    }
+    let Ok(source) = Source::open(input) else {
+        return true;
+    };
+    let frames = frames_of(&source, options, part);
+    frames.is_ok_and(|(_, frames)| !stretches::of(frames, options).is_empty())
+        && stretches::several(&source, options)
+}
+
+/// Where `part` begins in `source`, and how many pictures it is encoded as.
+fn frames_of(
+    source: &Source,
+    options: &HdOptions,
+    part: &HdPart,
+) -> Result<(Tick, u64), TranscodeError> {
+    let (start, length) = source_range(source.info().duration, part.range);
+    let frames = match part.pictures {
+        Some(pictures) => pictures.max(1),
+        None => frame_count(length, options)?,
+    };
+    Ok((start, frames))
 }
 
 /// The `frames` pictures of `source` from `range_start` on, encoded ([`transcode_h264_range`]), by the registered hardware
@@ -1597,9 +1630,10 @@ fn transcode_part(
         }
     }
 
-    // M6.1050: the processor's H.264 in stretches, several at a time, unless it is as short as one.
+    // M6.1050: the processor's H.264 in stretches, several at a time, unless it is as short as one, or (M6.1054) the computer
+    // too small for two at a time.
     let stretches = stretches::of(frames, options);
-    if !stretches.is_empty() {
+    if !stretches.is_empty() && stretches::several(source, options) {
         let video = stretches::Video {
             source,
             start: range_start,
@@ -1799,7 +1833,8 @@ pub fn keep_h264_to_the_buffer(
     if fits_the_buffer(&units, options) {
         return Ok(false);
     }
-    let source = Source::open(input)?
+    let (source, _reading) = crate::readers::to_convert(input)?;
+    let source = source
         .on_a_disc_of((options.fps_num, options.fps_den))
         .with_same_times();
     let (start, _) = source_range(source.info().duration, part.range);
@@ -2075,11 +2110,17 @@ fn gpu_pass(
     // The first picture says the colours and the shape. M12.58: colours the processor's path renders through RGB
     // (HDR, BT.2020) go by a table of that conversion; those it converts in the planes stay there.
     let first = source.video_frame(range_start)?;
-    let colours = match colour_map(first.color) {
+    // M6.1123: those of a film of more light than most are converted behind the source, and here by a table for its light.
+    let coded_one = source.coded_picture(range_start)?;
+    let (nits, samples) = match &coded_one {
+        Some((nits, picture)) => (Some(*nits), picture),
+        None => (None, &first),
+    };
+    let colours = match colour_map(samples.color) {
         Some(None) => None,
         Some(Some(_)) => return Ok(None),
         None => {
-            let bits = match &first.data {
+            let bits = match &samples.data {
                 PixelData::Yuv8 {
                     chroma: Chroma::C420,
                     alpha: None,
@@ -2093,7 +2134,7 @@ fn gpu_pass(
                 } => *bits,
                 _ => return Ok(None),
             };
-            let Some(table) = crate::colour_table::colour_table(first.color, bits) else {
+            let Some(table) = crate::colour_table::colour_table(samples.color, bits, nits) else {
                 return Ok(None);
             };
             Some(GpuColours {
@@ -2374,6 +2415,8 @@ fn encode_range<W: Write>(
     packets: &mut PacketWriter<'_, W>,
     progress: &mut dyn FnMut(f32),
 ) -> Result<(), TranscodeError> {
+    let _room = DecodedRoom::of(needs(source, options))?;
+    let _photo = photo_of(source);
     // M6.575: the hardware encoder's NV12 is packed on the decoding thread too.
     let packing = encoder.packing(options);
     each_planes(
@@ -2381,13 +2424,7 @@ fn encode_range<W: Write>(
         (options, fields),
         packing,
         &mut |frame_index, planes, packed| {
-            encode_planes(
-                encoder,
-                (planes, packed.as_deref()),
-                frame_index,
-                options,
-                packets,
-            )?;
+            encode_planes(encoder, (planes, packed), frame_index, options, packets)?;
             report_progress(progress, frame_index, frames);
             crate::check_stop()
         },
@@ -2402,6 +2439,8 @@ fn scan_range(
     (options, fields): (&HdOptions, Option<FieldsFrom>),
     progress: &mut dyn FnMut(f32),
 ) -> Result<HdScan, TranscodeError> {
+    let _room = DecodedRoom::of(needs(source, options))?;
+    let _photo = photo_of(source);
     let mut scan = HdScan::new(options, fields.map(FieldsFrom::top_first))?;
     each_planes(
         (source, range_start, frames),
@@ -2416,6 +2455,13 @@ fn scan_range(
     Ok(scan)
 }
 
+/// What a conversion of `source` takes of the computer, its encoder about as much memory as 100 of its pictures do (measured,
+/// as a stretch: 700 MB from 1080p to 1080p, 1.6 GB from 4K to 720p).
+fn needs(source: &Source, options: &HdOptions) -> Needs {
+    let picture = u64::from(options.width) * u64::from(options.height) * 3 / 2;
+    Needs::of(source, Work::Hd, picture.saturating_mul(100))
+}
+
 /// `frames` pictures of `source` from `range_start` to `picture`, in display order with their numbers: each decoded,
 /// scaled and converted on a thread of its own, a few ahead of `picture`, and packed as `packing` asks (the hardware
 /// encoder's NV12).
@@ -2423,13 +2469,12 @@ fn each_planes(
     (source, range_start, frames): (&Source, Tick, u64),
     (options, fields): (&HdOptions, Option<FieldsFrom>),
     packing: Option<(usize, usize)>,
-    picture: &mut dyn FnMut(u64, &YuvPlanes, Option<Vec<u8>>) -> Result<(), TranscodeError>,
+    picture: &mut dyn FnMut(u64, &YuvPlanes, Option<&[u8]>) -> Result<(), TranscodeError>,
 ) -> Result<(), TranscodeError> {
-    let _room = crate::decoded_room::DecodedRoom::of(source)?;
     // The pictures are decoded, scaled and converted on a thread of their own, a few ahead of the encoder, so the
     // two overlap.
     let (sender, receiver) = std::sync::mpsc::sync_channel::<
-        Result<(Arc<YuvPlanes>, Option<Vec<u8>>), TranscodeError>,
+        Result<(Arc<YuvPlanes>, Option<Arc<Vec<u8>>>), TranscodeError>,
     >(PIPELINE_DEPTH);
     std::thread::scope(|scope| -> Result<(), TranscodeError> {
         let _ = scope.spawn(move || {
@@ -2441,16 +2486,22 @@ fn each_planes(
             let mut woven = (fields.is_none() || moments || options.rendering.max_quality)
                 .then(|| crate::deinterlace::Woven::of(source))
                 .flatten();
-            let mut pair = [None, None];
+            let mut made = [None, None];
+            let mut last: Option<(Arc<YuvPlanes>, Option<Arc<Vec<u8>>>)> = None;
             for frame_index in 0..frames {
                 let planes = (|| {
+                    // M6.1114: a photo is the same picture for all of its title (one of 48 megapixels was scaled again for
+                    // every one of them).
+                    if let Some(made) = last.as_ref().filter(|_| source.is_photo()) {
+                        return Ok(made.clone());
+                    }
                     let time = frame_tick(frame_index, options)?;
                     let time = Tick(time.0.saturating_add(range_start.0));
                     let planes = if fields == Some(FieldsFrom::Frames) {
-                        frame_pair_planes(source, time, options, &mut pair)?
+                        frame_pair_planes(source, time, options, &mut made)?
                     } else if let Some(woven) = woven.as_mut().filter(|_| moments) {
                         Arc::new(moment_pair_planes(source, (woven, time), options)?)
-                    } else {
+                    } else if woven.is_some() || is_mixed(source, time, options) {
                         let kept = fields.is_some();
                         Arc::new(picture_planes(
                             source,
@@ -2458,8 +2509,19 @@ fn each_planes(
                             options,
                             (kept, woven.as_mut(), Shrink::Sharp),
                         )?)
+                    } else {
+                        let place = (fields.is_some(), Shrink::Sharp);
+                        made_once(&mut made, source.video_frame(time)?, |frame| {
+                            frame_planes(frame, options, place)
+                        })?
                     };
-                    let packed = packing.map(|size| nv12_of(&planes, size)).transpose()?;
+                    let packed = match last.take() {
+                        Some((before, packed)) if Arc::ptr_eq(&before, &planes) => packed,
+                        _ => packing
+                            .map(|size| nv12_of(&planes, size).map(Arc::new))
+                            .transpose()?,
+                    };
+                    last = Some((Arc::clone(&planes), packed.clone()));
                     Ok((planes, packed))
                 })();
                 let failed = planes.is_err();
@@ -2477,7 +2539,11 @@ fn each_planes(
             let (planes, packed) = receiver
                 .recv()
                 .map_err(|_| TranscodeError::Encode("the decoder stopped early".to_string()))??;
-            picture(frame_index, &planes, packed)?;
+            picture(
+                frame_index,
+                &planes,
+                packed.as_ref().map(|packed| &packed[..]),
+            )?;
         }
         Ok(())
     })
@@ -2485,6 +2551,29 @@ fn each_planes(
 
 /// A source's picture and the stream's planes it was made.
 type MadePlanes = (Arc<VideoFrame>, Arc<YuvPlanes>);
+
+/// The planes `make` gives of `frame`, made once as long as it is one of the last two (`made`): a picture is shown again
+/// where the source has fewer of them than the stream (film's in up to four fields: M6.955; M6.1114: in two or three
+/// pictures of 720p).
+fn made_once(
+    made: &mut [Option<MadePlanes>; 2],
+    frame: Arc<VideoFrame>,
+    make: impl FnOnce(&VideoFrame) -> Result<YuvPlanes, TranscodeError>,
+) -> Result<Arc<YuvPlanes>, TranscodeError> {
+    let known = made.iter().flatten();
+    if let Some((_, planes)) = known.into_iter().find(|made| Arc::ptr_eq(&made.0, &frame)) {
+        return Ok(Arc::clone(planes));
+    }
+    let planes = Arc::new(make(&frame)?);
+    made.rotate_left(1);
+    made[1] = Some((frame, Arc::clone(&planes)));
+    Ok(planes)
+}
+
+/// Whether the picture at `time` is two of `source`'s mixed (Encore's frame blending).
+fn is_mixed(source: &Source, time: Tick, options: &HdOptions) -> bool {
+    options.rendering.frame_blend && source.between(time).is_some()
+}
 
 /// M6.785: the interlaced stream's picture at `time` whose fields are those of a progressive `source` of another rate
 /// ([`FieldsFrom::Frames`]): each made the stream's planes as a progressive picture (two frames mixed under Encore's
@@ -2499,19 +2588,13 @@ fn frame_pair_planes(
     let rate = (options.fps_num, options.fps_den);
     let times = crate::stream_fields::picture_times(source, time, rate);
     let mut planes = |time: Tick| {
-        if options.rendering.frame_blend && source.between(time).is_some() {
+        if is_mixed(source, time, options) {
             return picture_planes(source, time, options, (false, None, Shrink::Whole))
                 .map(Arc::new);
         }
-        let frame = source.video_frame(time)?;
-        let known = made.iter().flatten();
-        if let Some((_, planes)) = known.into_iter().find(|made| Arc::ptr_eq(&made.0, &frame)) {
-            return Ok(Arc::clone(planes));
-        }
-        let planes = Arc::new(whole_planes(&frame, options, Shrink::Whole)?);
-        made.rotate_left(1);
-        made[1] = Some((frame, Arc::clone(&planes)));
-        Ok(planes)
+        made_once(made, source.video_frame(time)?, |frame| {
+            whole_planes(frame, options, Shrink::Whole)
+        })
     };
     let (top, bottom) = (planes(times[0])?, planes(times[1])?);
     if Arc::ptr_eq(&top, &bottom) {
@@ -2575,9 +2658,26 @@ fn whole_planes(
     rgb_to_yuv_as(&rgb, options, false)
 }
 
-/// The stream's picture at `time` of `source`: made from the decoded frame's own planes when it is not mixed with
-/// the next one ([`plane_planes_as`]: as they are, scaled, smaller as `shrink` says, their colours moved), otherwise
-/// rendered (frames mixed, fields kept apart, or what the planes do not take) and converted.
+/// `frame`, not mixed with another, made the stream's picture: whole ([`whole_planes`], smaller as `shrink` says) or its two
+/// `fields` apart, then scaled field by field in its planes (M6.653, under "Use Maximum Render Quality") or rendered.
+fn frame_planes(
+    frame: &VideoFrame,
+    options: &HdOptions,
+    (fields, shrink): (bool, Shrink),
+) -> Result<YuvPlanes, TranscodeError> {
+    if !fields {
+        return whole_planes(frame, options, shrink);
+    }
+    if options.rendering.max_quality
+        && let Some(planes) = plane_planes_as(frame, options, (true, Shrink::Whole))
+    {
+        return Ok(planes);
+    }
+    rgb_to_yuv_as(&render_rgb_fields_frame(frame, options)?, options, true)
+}
+
+/// The stream's picture at `time` of `source`: made of the frame shown then ([`frame_planes`]) or of the moments of an
+/// interlaced one (`woven`), or rendered of two mixed and converted.
 fn picture_planes(
     source: &Source,
     time: Tick,
@@ -2591,39 +2691,24 @@ fn picture_planes(
         // M6.956: two moments mixed, not two frames of two moments each.
         return mixed_moment_planes(source, (woven, time), options);
     }
-    let mixed = options.rendering.frame_blend && source.between(time).is_some();
-    // M6.653: an interlaced picture whose fields stay apart, scaled in its planes field by field; M6.662: through its
-    // two fields' moments where its height changes.
-    if fields && !mixed && options.rendering.max_quality {
-        let frame = match woven.as_deref_mut() {
-            Some(woven) => {
-                let top_first = woven.top_first();
-                let (frame, around) = woven.around(source, time)?;
-                if let Some(planes) = moment_planes(
-                    &frame,
-                    [around[0].as_deref(), around[1].as_deref()],
-                    top_first,
-                    options,
-                ) {
-                    return Ok(planes);
-                }
-                frame
-            }
-            None => source.video_frame(time)?,
+    if !is_mixed(source, time, options) {
+        let Some(woven) = woven else {
+            return frame_planes(&*source.video_frame(time)?, options, (fields, shrink));
         };
-        if let Some(planes) = plane_planes_as(&frame, options, (true, Shrink::Whole)) {
-            return Ok(planes);
+        if !fields {
+            // M6.655: an interlaced picture whose fields do not stay apart, made the moment of the field shown at `time`.
+            return whole_planes(&*woven.picture(source, time)?, options, shrink);
         }
-    }
-    if !fields && !mixed {
-        // M6.655: an interlaced picture whose fields do not stay apart, made the moment of the field shown at `time`.
-        let frame = match woven {
-            Some(woven) => woven.picture(source, time)?,
-            None => source.video_frame(time)?,
+        // M6.662: one whose fields stay apart, through their moments where its height changes.
+        let top_first = woven.top_first();
+        let (frame, around) = woven.around(source, time)?;
+        let around = [around[0].as_deref(), around[1].as_deref()];
+        return match moment_planes(&frame, around, top_first, options) {
+            Some(planes) => Ok(planes),
+            None => frame_planes(&frame, options, (true, shrink)),
         };
-        return whole_planes(&frame, options, shrink);
     }
-    let rgb = crate::blend::picture_at(source, time, options.rendering.frame_blend, &|frame| {
+    let rgb = crate::blend::picture_at(source, time, true, &|frame| {
         if fields {
             render_rgb_fields_frame(frame, options)
         } else {
@@ -3658,7 +3743,7 @@ pub(crate) fn render_rgb_frame(
         (options.height, options.wide),
     )
     .ok_or_else(|| TranscodeError::Unsupported("invalid frame geometry".to_string()))?;
-    let rgba = frame.to_rgba8();
+    let rgba = crate::colour_table::rgba(frame);
     // Encore's "Use Maximum Render Quality": the filtered scaler.
     let rendered = if options.rendering.max_quality {
         crate::resample::render_rgb_filtered(
@@ -3696,7 +3781,7 @@ pub(crate) fn render_rgb_fields_frame(
     )
     .ok_or_else(|| TranscodeError::Unsupported("invalid frame geometry".to_string()))?;
     render_rgb_rows(
-        &frame.to_rgba8(),
+        &crate::colour_table::rgba(frame),
         (frame.width, frame.height),
         geometry,
         (options.width, options.height),
@@ -5338,6 +5423,52 @@ mod tests {
             std::process::id(),
             nanos
         ))
+    }
+
+    /// M6.1114: a photo is made the stream's picture once, not for every picture of its title, also packed for the hardware's
+    /// encoder and under "Use Frame Blending" (which mixed it with itself), and as it was.
+    #[test]
+    fn a_photo_is_scaled_once_for_its_title() {
+        let dir = disccraft_test_support::TempDir::new("transcode-photo-once").unwrap();
+        let path = dir.path().join("photo.png");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 1200, 900);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        let pixels: Vec<u8> = (0..1200 * 900 * 3).map(|at| (at * 7 % 251) as u8).collect();
+        writer.write_image_data(&pixels).unwrap();
+        writer.finish().unwrap();
+        let source = super::Source::open(&path).unwrap();
+        for frame_blend in [false, true] {
+            let mut options = test_options(640, 360);
+            options.rendering.frame_blend = frame_blend;
+            let frame = source.video_frame(Tick(0)).unwrap();
+            let rgb = super::render_rgb_frame(&frame, &options).unwrap();
+            let expected = super::rgb_to_yuv_as(&rgb, &options, false).unwrap();
+            let mut places = Vec::new();
+            super::each_planes(
+                (&source, Tick(0), 12),
+                (&options, None),
+                Some((640, 360)),
+                &mut |index, planes, packed| {
+                    if index == 0 {
+                        // (The ones behind it are made meanwhile: none takes the place of one that is gone.)
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        assert!(planes.y == expected.y && planes.u == expected.u);
+                    }
+                    places.push((planes.y.as_ptr(), packed.map(<[u8]>::as_ptr)));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(places.len(), 12);
+            places.dedup();
+            assert_eq!(
+                places.len(),
+                1,
+                "made again (frame blending: {frame_blend})"
+            );
+        }
     }
 
     /// Default options for small tests.

@@ -20,6 +20,7 @@ use disccraft_transcode::hd::{
 /// Ticks in a second (the project's time base).
 const TICKS_PER_SECOND: i64 = 254_016_000_000;
 
+use crate::at_a_time;
 use crate::at_pictures::Places;
 use crate::chapter_gops::{Encode, Title as ChapterTitle, on_chapters};
 use crate::clip_joins::in_time;
@@ -452,18 +453,14 @@ pub(crate) fn format_key(video: BdVideo, codec: HdCodec, narrow: Option<u32>) ->
     key
 }
 
-/// The HD video of `title` when the disc's titles are HD: a timeline's video or a slideshow's pictures, encoded
-/// once at `rates` (target and peak, kilobits per second: [`title_rates`]) in its format ([`title_video`]) and kept
-/// in `cache_dir` (a timeline's by the video file, its size and time, the format and the rates).
 /// The most titles made side by side ([`hd_titles`]).
 const MOST_TITLES_AT_ONCE: usize = 4;
 
 /// The HD video of every title (see [`hd_title`]), several made side by side (M6.368): the MPEG-2 encoder of a
 /// 1080i title works on one core, so titles made one after another left most of the machine idle (long H.264 is encoded in
-/// several stretches at a time by itself, M6.1050: no more of them for all the titles together than for one). One title for
-/// every eight cores, up to [`MOST_TITLES_AT_ONCE`]; the progress
-/// of each comes back here. After a title fails, no further one is started, and the first failure (in the titles'
-/// order) is returned.
+/// several stretches at a time by itself, M6.1050, and short clips are several at a time, M6.1097: no more of them for all the
+/// titles together than for one). One title for every eight cores, up to [`MOST_TITLES_AT_ONCE`]; the progress of each comes
+/// back here. The first failure is returned: no further title is started after it, and those being made are given up.
 pub(crate) fn hd_titles(
     project: &Project,
     titles: &[TitleStreams],
@@ -471,8 +468,40 @@ pub(crate) fn hd_titles(
     budget: Option<&disccraft_dvd::HdBudget>,
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<Vec<Option<HdTitle>>, BdError> {
-    let workers = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
+    let made = |title: &TitleStreams, progress: &mut dyn FnMut(&str, f32)| {
+        let rates = title_rates(project, title, budget);
+        let made = hd_title(project, title, cache_dir, rates, progress)?;
+        if let Some(made) = &made {
+            over_room::check(project, title, made)?;
+        }
+        Ok(made)
+    };
+    several_titles(project, titles, &made, progress)
+}
+
+/// M6.1097: the HD video of every title is made, several side by side as in a build, for the build that finds it in the cache.
+pub(crate) fn encode_titles(
+    project: &Project,
+    titles: &[TitleStreams],
+    cache_dir: &Path,
+    budget: Option<&disccraft_dvd::HdBudget>,
+    progress: &mut dyn FnMut(&str, f32),
+) -> Result<(), BdError> {
+    let made = |title: &TitleStreams, progress: &mut dyn FnMut(&str, f32)| {
+        let rates = title_rates(project, title, budget);
+        hd_title(project, title, cache_dir, rates, progress).map(|_| ())
+    };
+    several_titles(project, titles, &made, progress).map(|_| ())
+}
+
+/// What `made` makes of each of the `titles`, several at a time.
+fn several_titles<R: Send>(
+    project: &Project,
+    titles: &[TitleStreams],
+    made: &(dyn Fn(&TitleStreams, &mut dyn FnMut(&str, f32)) -> Result<R, BdError> + Sync),
+    progress: &mut dyn FnMut(&str, f32),
+) -> Result<Vec<R>, BdError> {
+    let workers = disccraft_transcode::threads()
         .div_euclid(8)
         .clamp(1, MOST_TITLES_AT_ONCE)
         .min(titles.len());
@@ -480,88 +509,16 @@ pub(crate) fn hd_titles(
     // be one are made first.
     let sources: Vec<TitleSource> = titles.iter().map(|title| title.source).collect();
     let order = over_room::order(project, &sources);
-    let made = |title: &TitleStreams, progress: &mut dyn FnMut(&str, f32)| {
-        let rates = title_rates(project, title, budget);
-        let made = hd_title(project, title, cache_dir, rates, progress)?;
-        if let Some(made) = &made {
-            over_room::check(project, title, made)?;
-        }
-        Ok::<_, BdError>(made)
-    };
-    let mut results: Vec<Option<Result<Option<HdTitle>, BdError>>> =
-        titles.iter().map(|_| None).collect();
-    if workers <= 1 {
-        for index in order {
-            if let Some((title, slot)) = titles.get(index).zip(results.get_mut(index)) {
-                *slot = Some(Ok(made(title, progress)?));
-            }
-        }
-        return in_turn(results);
-    }
-    enum Message {
-        Progress(String, f32),
-        Done(usize, Result<Option<HdTitle>, BdError>),
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let failed = std::sync::atomic::AtomicBool::new(false);
-    let (sender, receiver) = std::sync::mpsc::channel::<Message>();
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let sender = sender.clone();
-            let (next, failed, order, made) = (&next, &failed, &order, &made);
-            let _ = scope.spawn(move || {
-                while !failed.load(std::sync::atomic::Ordering::SeqCst) {
-                    let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let Some((index, title)) = order
-                        .get(index)
-                        .and_then(|index| Some((*index, titles.get(*index)?)))
-                    else {
-                        break;
-                    };
-                    let result = made(title, &mut |label, fraction| {
-                        let _ = sender.send(Message::Progress(label.to_owned(), fraction));
-                    });
-                    if result.is_err() {
-                        failed.store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    if sender.send(Message::Done(index, result)).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(sender);
-        for message in receiver {
-            match message {
-                Message::Progress(label, fraction) => progress(&label, fraction),
-                Message::Done(index, result) => {
-                    if let Some(slot) = results.get_mut(index) {
-                        *slot = Some(result);
-                    }
-                }
-            }
-        }
-    });
-    in_turn(results)
-}
-
-/// The titles' videos, or the first failure in their order.
-fn in_turn(
-    results: Vec<Option<Result<Option<HdTitle>, BdError>>>,
-) -> Result<Vec<Option<HdTitle>>, BdError> {
-    let mut made = Vec::with_capacity(results.len());
-    let mut missing = false;
-    for result in results {
-        match result {
-            Some(result) => made.push(result?),
-            // (Not started after another title failed.)
-            None => missing = true,
-        }
-    }
-    if missing {
-        return Err(invalid("a title was not made"));
-    }
-    Ok(made)
+    at_a_time::each(
+        (titles, &order),
+        workers,
+        &|title, report| {
+            made(title, &mut |label, fraction| {
+                report((label.to_owned(), fraction));
+            })
+        },
+        &mut |_, (label, fraction)| progress(&label, fraction),
+    )
 }
 
 /// The lock of the cache file `path` while it is made (M6.368): titles made side by side may play the same clip,
@@ -580,6 +537,9 @@ fn making(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
     )
 }
 
+/// The HD video of `title` when the disc's titles are HD: a timeline's video or a slideshow's pictures, encoded
+/// once at `rates` (target and peak, kilobits per second: [`title_rates`]) in its format ([`title_video`]) and kept
+/// in `cache_dir` (a timeline's by the video file, its size and time, the format and the rates).
 pub(crate) fn hd_title(
     project: &Project,
     title: &TitleStreams,
@@ -685,6 +645,7 @@ pub(crate) fn hd_title(
     let mut encodes = std::collections::BTreeMap::new();
     let (parts, title_codec) = {
         let mut parts = Vec::with_capacity(videos.len());
+        let mut to_encode = Vec::new();
         let mut title_codec = options.codec;
         for (clip, video) in videos.iter().enumerate() {
             if firsts.len() > clip {
@@ -782,37 +743,37 @@ pub(crate) fn hd_title(
                 mode: clip_mode(asset),
                 ..options.clone()
             };
-            let label = format!("HD: {}", asset.name);
             let range = (
                 trim_tick(trim.start, standard_rate)?,
                 trim.end
                     .map(|end| trim_tick(end, standard_rate))
                     .transpose()?,
             );
-            let units = encoded(
-                source,
-                (&es, &index, scan.as_deref()),
-                (
-                    &options,
-                    &HdPart {
-                        range,
-                        pictures: pictures.own,
-                        between: false,
-                    },
-                ),
-                &mut |fraction| progress(&label, fraction),
-            )?;
-            let _ = encodes.insert(
-                parts.len(),
-                Some(Encode {
-                    source: media.into_owned(),
-                    from: range.0,
-                    options,
-                    coding: clip_coding(asset),
-                    label,
-                }),
-            );
-            parts.push((HdSource::Encoded(es), units));
+            let encode = Encode {
+                source: source.to_path_buf(),
+                from: range.0,
+                options,
+                coding: clip_coding(asset),
+                label: format!("HD: {}", asset.name),
+            };
+            // (What it is made of, once the title's other clips are known.)
+            to_encode.push(ToEncode {
+                part: parts.len(),
+                encode: encode.clone(),
+                files: (es.clone(), index, scan),
+                own: HdPart {
+                    range,
+                    pictures: pictures.own,
+                    between: false,
+                },
+            });
+            let _ = encodes.insert(parts.len(), Some(encode));
+            parts.push((HdSource::Encoded(es), Vec::new()));
+        }
+        for (clip, units) in to_encode.iter().zip(clips_encoded(&to_encode, progress)?) {
+            if let Some((_, made)) = parts.get_mut(clip.part) {
+                *made = units;
+            }
         }
         (parts, title_codec)
     };
@@ -888,6 +849,126 @@ pub(crate) fn hd_title(
         places,
         clips,
     }))
+}
+
+/// A clip of a title that is encoded.
+struct ToEncode {
+    /// Which of the title's parts it is.
+    part: usize,
+    encode: Encode,
+    /// The cache files: the stream, its index, and where its scan is kept.
+    files: (PathBuf, PathBuf, Option<PathBuf>),
+    /// What of its source it is.
+    own: HdPart,
+}
+
+/// The access units of the `clips` of a title, each encoded unless it is in the cache. M6.1097: several at a time, but for
+/// those that fill the computer by themselves: these are made one after the other (a build that is stopped then has most of
+/// them in the cache).
+fn clips_encoded(
+    clips: &[ToEncode],
+    progress: &mut dyn FnMut(&str, f32),
+) -> Result<Vec<Vec<AccessUnit>>, BdError> {
+    let alone = |clip: &ToEncode| {
+        let (es, index, _) = &clip.files;
+        !(es.is_file() && index.is_file())
+            && disccraft_transcode::hd::fills_the_computer(
+                &clip.encode.source,
+                &clip.encode.options,
+                &clip.own,
+            )
+    };
+    let (long, short): (Vec<usize>, Vec<usize>) =
+        (0..clips.len()).partition(|clip| clips.get(*clip).is_some_and(alone));
+    // How far each is, as a share of those with its label: clips of one file are one step of the build.
+    let mut steps = Steps::of(clips);
+    let mut made: Vec<Vec<AccessUnit>> = clips.iter().map(|_| Vec::new()).collect();
+    for (numbers, at_a_time) in [
+        (short, disccraft_transcode::hd::encodes_at_a_time()),
+        (long, 1),
+    ] {
+        let some: Vec<&ToEncode> = numbers.iter().filter_map(|clip| clips.get(*clip)).collect();
+        let order: Vec<usize> = (0..some.len()).collect();
+        let units = at_a_time::each(
+            (&some, &order),
+            at_a_time,
+            &|clip, report| {
+                let (es, index, scan) = &clip.files;
+                let mut told = false;
+                let units = encoded(
+                    &clip.encode.source,
+                    (es, index, scan.as_deref()),
+                    (&clip.encode.options, &clip.own),
+                    &mut |fraction| {
+                        told = true;
+                        report((fraction, true));
+                    },
+                )?;
+                report((1.0, told));
+                Ok(units)
+            },
+            &mut |clip, (fraction, told)| {
+                if let Some(clip) = numbers.get(clip)
+                    && let Some((label, fraction)) = steps.told(*clip, fraction, told)
+                {
+                    progress(label, fraction);
+                }
+            },
+        )?;
+        for (clip, units) in numbers.iter().zip(units) {
+            if let Some(made) = made.get_mut(*clip) {
+                *made = units;
+            }
+        }
+    }
+    Ok(made)
+}
+
+/// How far the clips of a title are that are encoded at a time.
+struct Steps<'a> {
+    /// Of each: its label, how many pictures it is of, and how far it is.
+    clips: Vec<(&'a str, f64, f64)>,
+    /// The labels that something was told of.
+    begun: std::collections::BTreeSet<&'a str>,
+}
+
+impl<'a> Steps<'a> {
+    fn of(clips: &'a [ToEncode]) -> Self {
+        // (`as` is exact enough for a share.)
+        let pictures = |clip: &ToEncode| {
+            let (from, to) = clip.own.range;
+            let options = &clip.encode.options;
+            let rate = f64::from(options.fps_num) / f64::from(options.fps_den.max(1));
+            let seconds = |to: Tick| to.0.saturating_sub(from.0) as f64 / TICKS_PER_SECOND as f64;
+            let counted = clip.own.pictures.map(|pictures| pictures as f64);
+            let counted = counted.or_else(|| to.map(|to| seconds(to) * rate));
+            counted.unwrap_or(1.0).max(1.0)
+        };
+        let clips = clips
+            .iter()
+            .map(|clip| (clip.encode.label.as_str(), pictures(clip), 0.0));
+        Self {
+            clips: clips.collect(),
+            begun: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// Clip number `clip` is so far: what there is to say of it, its label and how far all the clips with it are. Nothing of
+    /// a clip that was in the cache (not `told`), when nothing was said of the others.
+    fn told(&mut self, clip: usize, fraction: f32, told: bool) -> Option<(&'a str, f32)> {
+        let (label, _, done) = self.clips.get_mut(clip)?;
+        *done = done.max(f64::from(fraction));
+        let label = *label;
+        if told {
+            let _ = self.begun.insert(label);
+        } else if !self.begun.contains(label) {
+            return None;
+        }
+        let same = || self.clips.iter().filter(|(other, ..)| *other == label);
+        let done: f64 = same().map(|(_, pictures, done)| pictures * done).sum();
+        let all: f64 = same().map(|(_, pictures, _)| pictures).sum();
+        Some((label, (done / all.max(1.0)) as f32))
+    }
 }
 
 /// The video of clips of one part of a file that goes on the disc as it is ([`kept_clips`]).
@@ -1392,6 +1473,11 @@ pub(crate) fn black_part(
     let key = hasher.finish();
     let es = disccraft_dvd::cache::file(cache_dir, &format!("hd-{key:016x}.h264"));
     let index = disccraft_dvd::cache::file(cache_dir, &format!("hd-{key:016x}.idx"));
+    // (Titles made side by side may have gaps of the same length.)
+    let lock = making(&es);
+    let _made_alone = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !(es.is_file() && index.is_file()) {
         std::fs::create_dir_all(cache_dir).map_err(|error| io_error(cache_dir, error))?;
         let es_part = es.with_extension("h264.part");
@@ -1716,8 +1802,8 @@ fn hash_wrong_pictures(
     }
 }
 
-/// Adds to an encode's name that the pictures of `source` were encoded another way round, or at other times (M6.1019), than
-/// its file says they are shown.
+/// Adds to an encode's name that the pictures of `source` were encoded another way round, at other times (M6.1019), or in
+/// other colours (M6.1096), than its file says they are shown.
 fn hash_shown_otherwise(source: &Path, hasher: &mut std::collections::hash_map::DefaultHasher) {
     use std::hash::Hash;
     // M6.847: the graphics card did not turn a Matroska file's pictures, when they are coded in the size they are shown in.
@@ -1727,6 +1813,14 @@ fn hash_shown_otherwise(source: &Path, hasher: &mut std::collections::hash_map::
     // M6.959: pictures shown mirrored were encoded as they are coded.
     if disccraft_transcode::is_mirrored(source) {
         "mirrored".hash(hasher);
+    }
+    // M6.1096: HDR and wide colours were encoded as if they were an ordinary film's.
+    if disccraft_transcode::has_wide_colours(source) {
+        "wide colours".hash(hasher);
+    }
+    // M6.1123: the brightest parts of an HDR film of more light than most were white.
+    if disccraft_transcode::is_bright_film(source) {
+        "bright film".hash(hasher);
     }
     // M6.1019: clips joined by copying were encoded with their pictures evenly spread over the file.
     if disccraft_transcode::is_joined_apart(source) {

@@ -5,7 +5,7 @@ use filmcraft_codecs::MpegSource;
 use filmcraft_codecs::{openers, reader_openers};
 use filmcraft_frame::{AudioBuffer, VideoFrame};
 use filmcraft_media::reader::{FileReader, open_reader};
-use filmcraft_media::{FrameRequest, MediaInfo, MediaSource, SharedReader};
+use filmcraft_media::{FrameRequest, MediaInfo, MediaKind, MediaSource, SharedReader};
 use filmcraft_time::{FrameRate, Tick};
 
 use crate::file_start::CutStart;
@@ -36,6 +36,9 @@ pub(crate) struct Source {
     with_the_sound: Option<Tick>,
     /// M6.1071: where two pictures are shown at the same time, for a conversion ([`Source::with_same_times`]).
     same_times: Option<Arc<SameTimes>>,
+    /// M6.1123: the brightest light of a film that has more than most, and its pictures as they are coded
+    /// ([`crate::bright_film`]).
+    bright: Option<(f32, Arc<dyn MediaSource>)>,
 }
 
 /// How an MPEG source's video is really timed where FilmCraft times it otherwise.
@@ -153,6 +156,7 @@ impl Source {
                     cut: None,
                     with_the_sound: None,
                     same_times: None,
+                    bright: None,
                 }),
                 None => Err(error),
             },
@@ -297,6 +301,26 @@ impl Source {
         self.timing.as_ref()?.timeline.as_ref()?.shown_at(time)
     }
 
+    /// Whether it is a film of more light than most ([`crate::bright_film`]).
+    pub(crate) fn is_bright(&self) -> bool {
+        self.bright.is_some()
+    }
+
+    /// M6.1123: of a film whose pictures are made BT.709's here for its brightest light ([`crate::bright_film`]), that light
+    /// (cd/m²) and the picture at `time` as it is coded, for what decodes the file itself.
+    pub(crate) fn coded_picture(
+        &self,
+        time: Tick,
+    ) -> Result<Option<(f32, Arc<VideoFrame>)>, TranscodeError> {
+        let Some((nits, media)) = &self.bright else {
+            return Ok(None);
+        };
+        let frame = media
+            .video_frame(FrameRequest::full(time))
+            .map_err(|error| TranscodeError::Decode(error.to_string()))?;
+        Ok(Some((*nits, frame)))
+    }
+
     /// Request one decoded video frame at `time`.
     pub(crate) fn video_frame(&self, time: Tick) -> Result<Arc<VideoFrame>, TranscodeError> {
         let time = self.shown.as_ref().map_or(time, |shown| shown.asked(time));
@@ -354,11 +378,16 @@ impl Source {
         Some(((frame.width, frame.height), self.own_aspect(&frame)))
     }
 
+    /// Whether it is a photo: one picture for all of its length.
+    pub(crate) fn is_photo(&self) -> bool {
+        self.info().kind == MediaKind::Still
+    }
+
     /// Where `time` falls between two of the video's frames (Encore's frame blending, M6.327): the time of the
     /// frame after it and how near it is to that one, in 256ths. `None` when it is (within an eighth of a frame)
-    /// on a frame, past the last, or the frames are not evenly spaced (soft pulldown).
+    /// on a frame, past the last, or the frames are not evenly spaced (soft pulldown). M6.1114: nor of a photo, which has one.
     pub(crate) fn between(&self, time: Tick) -> Option<(Tick, u32)> {
-        if self.has_uneven_video_timing() {
+        if self.has_uneven_video_timing() || self.is_photo() {
             return None;
         }
         // M6.769: the frames are `lead` later than FilmCraft spaces them; before the first, it alone is shown.
@@ -526,8 +555,12 @@ impl Source {
         std::panic::catch_unwind(|| {
             let mut source = Self::open_as_read(path)?;
             source.media = crate::mirrored::as_shown(path, to_the_last_picture(path, source.media));
+            if let Some(nits) = crate::bright_film::brightest(&*source.media) {
+                let shown = crate::bright_film::as_shown(Arc::clone(&source.media), nits);
+                source.bright = Some((nits, std::mem::replace(&mut source.media, shown)));
+            }
             source.media = crate::listed::listed(path, source.media);
-            source.media = crate::mono_pairs::joined(path, source.media);
+            source.media = crate::mono_tracks::joined(path, source.media);
             Ok(source)
         })
         .map(|opened| opened.map_err(|error| with_the_name(path, error)))
@@ -639,6 +672,7 @@ impl Source {
             cut: CutStart::of(path),
             with_the_sound,
             same_times: None,
+            bright: None,
         };
         validate_duration(source.info().duration)?;
         let bytes = std::fs::metadata(path).map_or(0, |file| file.len());
@@ -655,8 +689,12 @@ fn opened_mpeg(
 ) -> Result<(Arc<dyn MediaSource>, Option<Timing>), TranscodeError> {
     let mpeg = match MpegSource::open_reader(name, reader) {
         Ok(mpeg) => Arc::new(mpeg),
-        // M6.774: H.264 without an IDR picture (a recording cut out of a broadcast), read from its I pictures.
         Err(error) => {
+            // M6.1115: sound alone, all of it DTS.
+            if let Some(sound) = crate::listed::alone(name, path) {
+                return Ok((sound, None));
+            }
+            // M6.774: H.264 without an IDR picture (a recording cut out of a broadcast), read from its I pictures.
             let ((media, presented), file) = crate::open_gops::open(name, path)
                 .ok_or_else(|| TranscodeError::Decode(error.to_string()))?;
             let timing = container_timing(media.info(), &file, &presented, true);
@@ -664,6 +702,13 @@ fn opened_mpeg(
         }
     };
     let media: Arc<dyn MediaSource> = mpeg.clone();
+    // (That of a Blu-ray's clip is listed, but no time long.)
+    if media.info().video.is_none()
+        && media.info().duration <= Tick(0)
+        && let Some(sound) = crate::listed::alone(name, path)
+    {
+        return Ok((sound, None));
+    }
     let Some(file) = mpeg.file() else {
         let timing = es_timing(&*media, path);
         return Ok((media, timing));
@@ -693,7 +738,8 @@ fn opened_mpeg(
     let (media, presented) = placed
         .or_else(|| crate::field_pairs::read_as_frames(&media, file, &presented, path))
         .unwrap_or((media, presented));
-    let sounds = crate::ts_audio::misplayed(path, file, presented.first().copied().flatten());
+    let first = presented.first().copied().flatten();
+    let sounds = crate::ts_audio::misplayed(&media, path, file, first);
     let media = crate::placed_sound::steadied(media, sounds);
     let timing = container_timing(media.info(), file, &presented, is_placed);
     Ok((media, timing))

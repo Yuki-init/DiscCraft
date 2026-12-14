@@ -11,10 +11,10 @@
 # - OUT: where the packages go (default dist).
 #
 # Also writes $OUT/disccraft-$VERSION-linux-$ARCH-stage.tar.gz, the installed tree the Flatpak job repacks. Needs
-# nfpm (deb, rpm, arch) and appimagetool with its runtime (appimage; APPIMAGETOOL, APPIMAGE_RUNTIME), zsyncmake for
-# the .zsync. The packages' library dependencies are read from the programs: what they are linked to (readelf), where a
-# library the table below does not know stops the script, so that no package goes out without it, and what they open by
-# name once they run.
+# nfpm (deb, rpm, arch) and appimagetool (appimage; APPIMAGETOOL) with the runtime that appimage-runtime.sh fetches
+# (APPIMAGE_RUNTIME), zsyncmake for the .zsync. The packages' library dependencies are read from the programs: what they
+# are linked to (readelf), where a library the table below does not know stops the script, so that no package goes out
+# without it, and what they open by name once they run.
 set -euo pipefail
 
 : "${VERSION:?}" "${ARCH:?}" "${BIN_DIR:?}"
@@ -28,6 +28,10 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 base="disccraft-$VERSION-linux-$ARCH"
+# M6.1094: without "linux", as every AppImage is for Linux (the AppImage catalog asks for names like App-1.0-x86_64.AppImage).
+# The same file goes out as $base.AppImage too: DiscCraft's own updater (craft-update) takes a file only by the name
+# <app>-<version>-<os>-<arch>, in the copies people have and in this one.
+image="disccraft-$VERSION-$ARCH.AppImage"
 
 # The installed tree: programs, desktop entry, AppStream metadata, MIME type, icons, documents.
 stage="$work/stage"
@@ -94,6 +98,35 @@ for lib in $opened; do
   needs "$lib"
 done
 echo "libraries: $(echo $linked); opened by name: $(echo $opened)"
+
+# M6.1094: nothing installs libraries beside an AppImage or a .tar.gz, so those two carry a copy of what some desktops do not
+# have, in the folder lib beside the programs. DiscCraft opens a copy only where the system has no library of that name
+# (crates/platform/src/window_libraries.rs). <file>:<Debian package>, from the system this runs on (its libraries for
+# $ARCH), each with the copyright notice of the very package it comes from; NOTICE and ATTRIBUTION.md name them.
+#
+# M6.1118: libxkbcommon-x11 works only with the libxkbcommon of its own version, so the two go together, with libxcb-xkb,
+# which the first needs.
+#
+# Not carried, of the list above:
+# - libX11, libX11-xcb, libxcb, libwayland-client and libEGL belong to the system and must not be in an AppImage
+#   (https://github.com/AppImage/pkg2appimage/blob/master/excludelist).
+# - libXcursor and libXi: GTK needs both, so desktops have them. (The licence of libXcursor, and of the libXrender and
+#   libXfixes it needs, HPND-sell-variant, is not on the list of AGENTS.md either, rule 4.)
+carried="libwayland-egl.so.1:libwayland-egl1 libxcb-xkb.so.1:libxcb-xkb1 libxkbcommon.so.0:libxkbcommon0
+  libxkbcommon-x11.so.0:libxkbcommon-x11-0"
+carry() {
+  local entry file package library notice
+  for entry in $carried; do
+    file="${entry%%:*}" package="${entry#*:}"
+    library="/usr/lib/$ARCH-linux-gnu/$file" notice="/usr/share/doc/$package/copyright"
+    if [ ! -s "$library" ] || [ ! -s "$notice" ]; then
+      echo "error: the AppImage and the .tar.gz carry $file, but $library or $notice is not here: install $package" >&2
+      exit 1
+    fi
+    install -Dm644 "$library" "$1/lib/$file"
+    install -Dm644 "$notice" "$1/lib/$package.copyright"
+  done
+}
 
 # deb, rpm, arch: nfpm, from a configuration written here (the dependencies differ by build).
 nfpm_formats=()
@@ -164,13 +197,17 @@ for format in $FORMATS; do
       cp "$stage/usr/share/doc/disccraft/"* "$folder/"
       cp -r "$stage/usr/share" "$folder/share"
       rm -rf "$folder/share/doc"
+      carry "$folder"
       tar -C "$work" -czf "$OUT/$base.tar.gz" "$base"
       ;;
     appimage)
       : "${APPIMAGETOOL:?}" "${APPIMAGE_RUNTIME:?}"
+      # M6.1140: with no other runtime than the one whose source and notices go out with the AppImage.
+      bash "$here/appimage-runtime.sh" check "$ARCH" "$APPIMAGE_RUNTIME"
       appdir="$work/DiscCraft.AppDir"
       mkdir -p "$appdir"
       cp -r "$stage/usr" "$appdir/usr"
+      carry "$appdir/usr/bin"
       cp "$here/$APP_ID.desktop" "$appdir/$APP_ID.desktop"
       cp "$root/assets/app-icon/hicolor/256x256/apps/$APP_ID.png" "$appdir/$APP_ID.png"
       cp "$root/assets/app-icon/hicolor/256x256/apps/$APP_ID.png" "$appdir/.DirIcon"
@@ -188,9 +225,12 @@ EOF
       # The update information makes appimagetool write the .zsync beside the AppImage.
       (cd "$OUT" && ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" --no-appstream \
         --runtime-file "$APPIMAGE_RUNTIME" \
-        -u "gh-releases-zsync|mOqOm|DiscCraft|latest|disccraft-*-linux-$ARCH.AppImage.zsync" \
-        "$appdir" "$base.AppImage")
-      test -f "$OUT/$base.AppImage.zsync"
+        -u "gh-releases-zsync|mOqOm|DiscCraft|latest|disccraft-*-$ARCH.AppImage.zsync" \
+        "$appdir" "$image")
+      test -f "$OUT/$image.zsync"
+      # (AppImages up to 0.1.0-alpha.28 tell AppImageUpdate to look for this .zsync, which leads to $image.)
+      cp "$OUT/$image" "$OUT/$base.AppImage"
+      cp "$OUT/$image.zsync" "$OUT/$base.AppImage.zsync"
       ;;
     deb | rpm | arch) ;;
     *) echo "error: unknown format $format" >&2; exit 1 ;;

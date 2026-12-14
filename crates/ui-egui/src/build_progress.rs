@@ -29,6 +29,9 @@ pub(crate) struct ProgressWatch {
     busy: bool,
     /// What the computer was last asked to stay awake for.
     pub(crate) awake: Awake,
+    /// M6.1054: whether the window's thread was last asked to come before DiscCraft's others, and whether all of them after
+    /// the other programs'.
+    pub(crate) gives_way: (bool, bool),
     /// What the taskbar button was last told.
     told: Option<Told>,
     /// The writing's step being timed: which, when it was first seen and how far it was then.
@@ -101,6 +104,26 @@ impl DiscCraftApp {
         }
     }
 
+    /// M6.1054: while a build or a transcode runs, which uses all of the processor, its threads come after the window's, and
+    /// all of them after the other programs': not while a disc is written, which must not wait for those, nor while something
+    /// plays, as a picture cannot be decoded while a conversion that waits for another program holds the decoder's memory.
+    /// Called on the window's thread.
+    pub(crate) fn give_way(&mut self) {
+        let converting = self.build_job.is_running() || self.transcode_job.is_running();
+        let previewing = self.preview_playback.is_some() && !self.preview_paused;
+        let last = converting && !self.disc.is_writing() && !self.is_playing() && !previewing;
+        let was = std::mem::replace(&mut self.progress_watch.gives_way, (converting, last));
+        if was == (converting, last) || !crate::sandbox::allows("change DiscCraft's priority") {
+            return;
+        }
+        if was.0 != converting {
+            disccraft_platform::raise_this_thread(converting);
+        }
+        if was.1 != last {
+            let _ = disccraft_platform::give_way(last);
+        }
+    }
+
     /// While the dialog is up, the keys go nowhere (the menus' shortcuts, the Monitor's, typing in a field below):
     /// called before anything reads them.
     pub(crate) fn hold_keys(&self, ctx: &Context) {
@@ -129,6 +152,7 @@ impl DiscCraftApp {
         let running = self.job_running();
         self.update_taskbar(ctx, running);
         self.keep_awake(false);
+        self.give_way();
         if !running {
             self.progress_watch.clock = None;
             return;

@@ -11,7 +11,8 @@ pub struct LpcmStream {
     /// Bits per sample.
     pub bits: u8,
     /// The samples as a DVD's LPCM stores them: 16-bit samples big-endian and interleaved; 24-bit samples in
-    /// groups of two samples a channel, the 16 high bits of each sample first, then their low bytes.
+    /// groups of two samples a channel, the 16 high bits of each sample first, then their low bytes. Of [`parse_wav`], whole
+    /// frames of `frame_bytes`, the last one filled up with silence.
     pub data: Vec<u8>,
     /// Bytes per 1/600 s LPCM frame.
     pub frame_bytes: usize,
@@ -58,7 +59,8 @@ struct DataChunk {
 }
 
 /// Parse a WAV file into DVD LPCM data: 16, 20 or 24 bits (20 carried as 24), 48 or 96 kHz, up to 8 channels
-/// within the stream's 6.144 Mbit/s.
+/// within the stream's 6.144 Mbit/s. Samples at the end that fill no 1/600 s frame, of which the stream is made, go on with
+/// silence (M6.1121: they were left out; a Blu-ray's last unit is filled up the same way).
 pub fn parse_wav(data: &[u8]) -> Result<LpcmStream, EsError> {
     parse_wav_for(data, Disc::Dvd)
 }
@@ -71,7 +73,15 @@ pub fn parse_wav_for_bd(data: &[u8]) -> Result<LpcmStream, EsError> {
 
 fn parse_wav_for(data: &[u8], disc: Disc) -> Result<LpcmStream, EsError> {
     let (fmt, chunk) = parse_header(&super::in_memory(data), data.len(), disc)?;
-    let samples = convert_samples(data, &chunk, &fmt, disc)?;
+    let mut samples = convert_samples(data, &chunk, &fmt)?;
+    if disc == Disc::Dvd {
+        // (None is added to frames that are all whole.)
+        let whole = samples.len().checked_next_multiple_of(frame_bytes(&fmt)?);
+        samples.resize(
+            whole.ok_or_else(|| EsError("data chunk overflow".to_string()))?,
+            0,
+        );
+    }
     stream_of(&fmt, samples)
 }
 
@@ -318,15 +328,10 @@ fn parse_fmt(body: &[u8], disc: Disc) -> Result<FmtInfo, EsError> {
     })
 }
 
-fn convert_samples(
-    data: &[u8],
-    chunk: &DataChunk,
-    fmt: &FmtInfo,
-    disc: Disc,
-) -> Result<Vec<u8>, EsError> {
+fn convert_samples(data: &[u8], chunk: &DataChunk, fmt: &FmtInfo) -> Result<Vec<u8>, EsError> {
     let channels = fmt.channels;
     if fmt.bits == 24 {
-        return convert_samples_24(data, chunk, channels, disc);
+        return convert_samples_24(data, chunk, channels);
     }
     let end = chunk
         .start
@@ -358,14 +363,9 @@ fn convert_samples(
 
 /// 24-bit samples (little-endian in the WAV) in the DVD's order: for every two samples a channel (that is,
 /// `2 * channels` samples in the order they play), the two high bytes of each sample, then the low byte of each.
-/// A last single sample frame that fills no group is left out on a DVD (which takes whole LPCM frames only). On a
-/// Blu-ray, whose last unit is filled up with silence, it goes on with a silent one beside it (M6.1089, GitHub PR #138).
-fn convert_samples_24(
-    data: &[u8],
-    chunk: &DataChunk,
-    channels: u8,
-    disc: Disc,
-) -> Result<Vec<u8>, EsError> {
+/// A last single sample frame that fills no group goes on with a silent one beside it, as the last frame of a DVD and the
+/// last unit of a Blu-ray are filled up with silence (M6.1089, GitHub PR #138; M6.1121 on a DVD).
+fn convert_samples_24(data: &[u8], chunk: &DataChunk, channels: u8) -> Result<Vec<u8>, EsError> {
     let end = chunk
         .start
         .checked_add(chunk.len)
@@ -393,9 +393,7 @@ fn convert_samples_24(
     for pair in pairs.by_ref() {
         append(pair);
     }
-    if disc == Disc::BluRay
-        && let Some(last) = pairs.remainder().get(..group / 2)
-    {
+    if let Some(last) = pairs.remainder().get(..group / 2) {
         let mut pair = Vec::with_capacity(group);
         pair.extend_from_slice(last);
         pair.resize(group, 0);
@@ -456,7 +454,7 @@ mod tests {
     /// 24-bit samples go in groups of two samples a channel: the high 16 bits of each, then their low bytes.
     #[test]
     fn twenty_four_bit_samples_are_grouped() -> Result<(), EsError> {
-        // Stereo, two sample frames and a third that fills no group.
+        // Stereo, two sample frames and a third that fills no group: a silent one beside it.
         let samples = [
             0x11_22_33, 0x44_55_66, 0x77_08_99, 0x0A_BB_CC, 0x01_02_03, 0x04_05_06,
         ];
@@ -466,15 +464,17 @@ mod tests {
             (96_000, 24, 2)
         );
         assert_eq!(
-            stream.data,
+            sound_of(&stream.data),
             [
                 0x11, 0x22, 0x44, 0x55, 0x77, 0x08, 0x0A,
                 0xBB, // the high 16 bits of four samples
                 0x33, 0x66, 0x99, 0xCC, // their low bytes
+                0x01, 0x02, 0x04, 0x05, 0, 0, 0, 0, 0x03, 0x06,
             ]
         );
         // A 1/600 s frame: 160 samples a channel of 3 bytes.
         assert_eq!(stream.frame_bytes, 160 * 2 * 3);
+        assert_eq!(stream.data.len(), stream.frame_bytes);
         // 48 kHz 24-bit mono: 80 samples of 3 bytes.
         assert_eq!(
             parse_wav(&pcm_wav(48_000, 24, 1, &[1, 2]))?.frame_bytes,
@@ -482,8 +482,45 @@ mod tests {
         );
         // 16-bit at 96 kHz is plain big-endian.
         let plain = parse_wav(&pcm_wav(96_000, 16, 1, &[0x0102, 0x0304]))?;
-        assert_eq!(plain.data, [1, 2, 3, 4]);
+        assert_eq!(sound_of(&plain.data), [1, 2, 3, 4]);
         assert_eq!(plain.frame_bytes, 320);
+        Ok(())
+    }
+
+    /// `data` without the silence at its end.
+    fn sound_of(data: &[u8]) -> &[u8] {
+        let silence = data.iter().rev().take_while(|byte| **byte == 0).count();
+        &data[..data.len() - silence]
+    }
+
+    /// M6.1121: the sound of a DVD is in whole frames of 1/600 s, and what is left at its end goes on with silence: the last
+    /// 77 samples of 48,237 were lost. Nothing is added to whole frames, nor to a file without sound.
+    #[test]
+    fn the_last_frame_of_a_dvd_is_filled_up() -> Result<(), EsError> {
+        for (rate, bits, channels, in_a_frame) in [
+            (48_000, 16_u16, 2_u16, 80),
+            (48_000, 24, 2, 80),
+            (48_000, 24, 1, 80),
+            (96_000, 16, 2, 160),
+            (96_000, 24, 2, 160),
+        ] {
+            for frames in [0, 1, 3, 77, 160, 161, 237, 320] {
+                let samples: Vec<i32> = (1..=i32::from(channels) * frames)
+                    .map(|sample| sample * 0x01_23_45 % 0x7F_FF_FF)
+                    .collect();
+                let wav = |samples: &[i32]| pcm_wav(rate, bits, channels, samples);
+                let stream = parse_wav(&wav(&samples))?;
+                let whole = usize::try_from(frames)
+                    .unwrap_or_default()
+                    .div_ceil(in_a_frame);
+                let what = format!("{rate} {bits} {channels} {frames}");
+                assert_eq!(stream.data.len(), whole * stream.frame_bytes, "{what}");
+                // As if the file went on with silence.
+                let mut filled = samples;
+                filled.resize(whole * in_a_frame * usize::from(channels), 0);
+                assert!(stream == parse_wav_for_bd(&wav(&filled))?, "{what}");
+            }
+        }
         Ok(())
     }
 
@@ -585,12 +622,12 @@ mod tests {
         let stream = parse_wav(&twenty)?;
         assert_eq!(stream.bits, 24);
         assert_eq!(
-            stream.data,
+            sound_of(&stream.data),
             [
                 0x12, 0x34, 0x65, 0x43, 0x0A, 0xBC, 0x0F, 0xED, 0x50, 0x20, 0xD0, 0xC0
             ]
         );
-        assert_eq!(parse_wav_for_bd(&twenty)?.data, stream.data);
+        assert_eq!(parse_wav_for_bd(&twenty)?.data, sound_of(&stream.data));
         // The speakers of an extensible file (5.1 with side surrounds).
         let mut wav = pcm_wav(48_000, 16, 6, &[0; 6]);
         let fmt = [
@@ -685,7 +722,7 @@ mod tests {
         assert_eq!(lpcm.channels, 2);
         assert_eq!(lpcm.bits, 16);
         assert_eq!(lpcm.frame_bytes, 320);
-        assert_eq!(lpcm.data, vec![0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(sound_of(&lpcm.data), [0x01, 0x02, 0x03, 0x04]);
         Ok(())
     }
 
@@ -729,9 +766,6 @@ mod tests {
             let stream = parse_wav_for_bd(&odd)?;
             assert_eq!(stream.data.len(), 12 * count);
             assert_eq!(stream.data, parse_wav_for_bd(&padded)?.data);
-            if channels == 2 {
-                assert_eq!(parse_wav(&odd)?.data.len(), 6 * count);
-            }
         }
         Ok(())
     }

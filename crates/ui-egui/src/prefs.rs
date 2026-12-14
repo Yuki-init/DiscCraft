@@ -766,7 +766,7 @@ impl DiscCraftApp {
         note(
             ui,
             tl!(
-                "A build and Transcode Now convert several titles at once, one for every processor core. Each takes memory of its own: choose fewer to leave more for other applications."
+                "A build and Transcode Now convert several titles at once, as many as the processor and the free memory take. Each takes memory of its own: choose fewer to leave more for other applications."
             ),
         );
         if let Some(most) = chosen {

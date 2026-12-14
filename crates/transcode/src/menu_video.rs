@@ -11,11 +11,13 @@ use std::sync::Arc;
 use filmcraft_frame::VideoFrame;
 use filmcraft_time::Tick;
 
+use crate::decoded_room::{DecodedRoom, Needs};
 use crate::deinterlace::{Moment, Woven, both_moments, weave_lines};
 use crate::hd::HdOptions;
+use crate::readers::{Reading, to_convert};
 use crate::source::Source;
 use crate::stream_fields::{FieldsFrom, moments, picture_times};
-use crate::{Standard, TranscodeError};
+use crate::{FrameReader, Standard, TranscodeError};
 
 /// What the frames are made for.
 #[derive(Clone)]
@@ -74,6 +76,32 @@ pub struct MenuVideo {
     shape: Shape,
     fields: Option<FieldsFrom>,
     woven: Option<Woven>,
+    /// M6.1098: menus that are made side by side, and the window, do not move its decoder away.
+    _reading: Reading,
+}
+
+/// M6.1098: room for the videos that a moving menu shows at the same time, as long as it is held. The media reader has no more
+/// than eight decoders at a time (`crate::decoded_room`): four menus with six moving buttons each, side by side, decoded their
+/// videos again and again from their key pictures.
+pub struct MenuRoom {
+    _room: DecodedRoom,
+}
+
+impl MenuRoom {
+    /// The room for a menu with the videos `buttons` in its buttons and `background` behind them, once there is some.
+    ///
+    /// # Errors
+    ///
+    /// When the conversions are asked to stop meanwhile.
+    pub fn of<'a>(
+        buttons: impl Iterator<Item = &'a FrameReader>,
+        background: Option<&MenuVideo>,
+    ) -> Result<Self, TranscodeError> {
+        let background = background.map(|video| &video.source);
+        let sources = buttons.map(|reader| &reader.source).chain(background);
+        let room = DecodedRoom::of(Needs::of_a_menu(sources))?;
+        Ok(Self { _room: room })
+    }
 }
 
 impl MenuVideo {
@@ -85,9 +113,11 @@ impl MenuVideo {
     pub fn dvd(input: &Path, standard: Standard, wide: bool) -> Result<Self, TranscodeError> {
         // M6.828: with each picture at the time it really has, as in a title.
         let rate = crate::picture::disc_rate(standard);
-        let source = Source::open(input)?.on_a_disc_of(rate).with_same_times();
+        let (source, reading) = to_convert(input)?;
+        let source = source.on_a_disc_of(rate).with_same_times();
         let fields = FieldsFrom::of(&source, rate);
-        Ok(Self::new(source, Shape::Dvd(standard, wide), fields))
+        let shape = Shape::Dvd(standard, wide);
+        Ok(Self::new((source, reading), shape, fields))
     }
 
     /// The video `input` behind a menu of an HD Blu-ray encoded with `options`.
@@ -96,22 +126,24 @@ impl MenuVideo {
     ///
     /// When the video cannot be read.
     pub fn hd(input: &Path, options: &HdOptions) -> Result<Self, TranscodeError> {
-        let source = Source::open(input)?
+        let (source, reading) = to_convert(input)?;
+        let source = source
             .on_a_disc_of((options.fps_num, options.fps_den))
             .with_same_times();
         let fields = crate::hd::fields_from(&source, options);
         let mut options = options.clone();
         options.rendering.max_quality = true;
-        Ok(Self::new(source, Shape::Hd(options), fields))
+        Ok(Self::new((source, reading), Shape::Hd(options), fields))
     }
 
-    fn new(source: Source, shape: Shape, fields: Option<FieldsFrom>) -> Self {
+    fn new((source, reading): (Source, Reading), shape: Shape, fields: Option<FieldsFrom>) -> Self {
         let woven = Woven::of(&source);
         Self {
             source,
             shape,
             fields,
             woven,
+            _reading: reading,
         }
     }
 

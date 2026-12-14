@@ -571,6 +571,7 @@ impl DiscCraftApp {
             usize::try_from(crate::workspace::load_parallel_transcodes()).unwrap_or(0),
         );
         disccraft_platform::bound_transcodes_by_memory();
+        disccraft_platform::decode_what_is_shown_first();
         disccraft_platform::use_for_transcodes(crate::workspace::load_hardware_encoder());
         disccraft_platform::set_hardware_speed(crate::workspace::load_hardware_speed());
         disccraft_platform::use_gpu_conversion(crate::workspace::load_gpu_conversion());

@@ -143,6 +143,44 @@ fn two_mono_tracks_of_a_mov_become_one_audio_track() {
     }
 }
 
+/// M6.1108: of a MOV whose 5.1 is six mono tracks, each named for its speaker, and whose stereo mix is two more, a timeline has
+/// two tracks, and the first is converted to 5.1.
+#[test]
+fn six_mono_tracks_named_for_speakers_become_one_audio_track() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("mono-speakers").unwrap();
+    let path = dir.join("film.mov");
+    let mut made = Command::new(&ffmpeg);
+    made.args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=320x240:rate=30000/1001:duration=1");
+    let speakers = ["FL", "FR", "FC", "LFE", "SL", "SR", "DL", "DR"];
+    for speaker in speakers {
+        let tone = format!("aevalsrc='0.4*sin(2*PI*440*t)':s=48000:d=1:c={speaker}");
+        made.args(["-f", "lavfi", "-i", &tone]);
+    }
+    for input in 0..=speakers.len() {
+        made.args(["-map", &input.to_string()]);
+    }
+    made.args(["-c:v", "mpeg4", "-c:a", "pcm_s24le"]).arg(&path);
+    assert!(made.status().unwrap().success());
+    let mut session = Session::new();
+    let import = json!({"path": path.to_string_lossy()});
+    let asset = session.execute("asset.import", &import).unwrap()["asset"].clone();
+    let asset = json!({"asset": asset});
+    let probe = session.execute("asset.probe", &asset).unwrap();
+    assert_eq!(probe["audioStreams"], 8);
+    let made = session.execute("timeline.create", &asset).unwrap();
+    let timeline = disccraft_project::TimelineId(made["timeline"].as_u64().unwrap());
+    let tracks = &session.project.timeline(timeline).unwrap().audio;
+    let found: Vec<u32> = tracks.iter().map(|track| track.stream).collect();
+    assert_eq!(found, [0, 6]);
+    let channels = [0, 6].map(|stream| disccraft_transcode::converted_channels(&path, stream));
+    assert_eq!(channels, [6, 2]);
+}
+
 /// M6.1076: `asset.probe` counts the sounds of a sound file too: those of a container, and one of any other.
 #[test]
 fn the_streams_of_a_sound_file_are_counted() {
@@ -295,11 +333,16 @@ fn sound_that_cannot_be_decoded_is_refused_when_it_is_chosen() {
     let wav = make("a.wav", &["-map", "1:a"]);
     let true_hd = make("a.thd", &["-map", "1:a", "-c:a", "truehd"]);
 
+    // M6.1115: in a transport stream of its own too, which came in as a video without a picture.
+    let alone = make("b.ts", &["-map", "1:a", "-c:a", "truehd"]);
+
     let mut session = Session::new();
-    let error = session
-        .execute("asset.import", &json!({ "path": true_hd }))
-        .unwrap_err();
-    assert!(error.contains("Dolby TrueHD"), "{error}");
+    for true_hd in [true_hd, alone] {
+        let error = session
+            .execute("asset.import", &json!({ "path": true_hd }))
+            .unwrap_err();
+        assert!(error.contains("Dolby TrueHD"), "{error}");
+    }
     let mut import = |path: &str| {
         let answer = session.execute("asset.import", &json!({ "path": path }));
         answer.unwrap()["asset"].as_u64().unwrap()

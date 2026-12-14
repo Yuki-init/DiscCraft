@@ -52,6 +52,7 @@ impl DiscCraftApp {
         }
         if !self.job_running() && !self.transcode_job.is_running() {
             self.keep_awake(true);
+            self.give_way();
             return;
         }
         crate::i18n::set_current(self.language);
@@ -63,6 +64,7 @@ impl DiscCraftApp {
         let running = self.job_running();
         self.update_taskbar(ctx, running);
         self.keep_awake(true);
+        self.give_way();
         if running || self.transcode_job.is_running() {
             ctx.request_repaint_after(LOOK_AGAIN);
         }

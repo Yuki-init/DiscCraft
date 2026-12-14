@@ -1902,28 +1902,14 @@ pub(crate) fn draw_thumbnails(
         else {
             continue;
         };
-        let Some(area) = button.thumbnail_placed() else {
+        let Some((area, (w, h))) = thumbnail_size(button, (width, height)) else {
             continue;
         };
-        if disccraft_project::normalized_angle(i32::from(button.orientation.angle)) != 0 {
-            draw_turned_thumbnail(button, area, (width, height), rgb, picture);
+        let Some(scaled) = scale_thumbnail(picture, (w, h)) else {
             continue;
-        }
-        // Inside the frame only (a rectangle from a file may reach far outside it).
-        let w = area.w.min(width.saturating_sub(area.x));
-        let h = area.h.min(height.saturating_sub(area.y));
-        if w == 0 || h == 0 {
-            continue;
-        }
-        let mut scaled = vec![0u8; usize::from(w) * usize::from(h) * 3];
-        if !scale_rgb_into(
-            picture.rgb,
-            picture.width,
-            picture.height,
-            w,
-            h,
-            &mut scaled,
-        ) {
+        };
+        if turned(button) {
+            draw_turned_thumbnail(button, area, (width, height), rgb, &scaled, (w, h));
             continue;
         }
         let row_bytes = usize::from(w) * 3;
@@ -1940,33 +1926,55 @@ pub(crate) fn draw_thumbnails(
 /// The largest side a turned video thumbnail is scaled to before it is turned.
 const MAX_THUMBNAIL_SIDE: u16 = 4096;
 
-/// A video thumbnail turned with its button's content: the picture scaled to the thumbnail's size, then each frame
-/// pixel of the turned area's bounds takes the picture pixel it shows (nearest).
-fn draw_turned_thumbnail(
+/// Whether `button`'s content is turned.
+fn turned(button: &Button) -> bool {
+    disccraft_project::normalized_angle(i32::from(button.orientation.angle)) != 0
+}
+
+/// Where `button`'s video thumbnail is in a frame of `width` x `height`, and the size its picture is made; none when nothing of
+/// it is seen.
+pub(crate) fn thumbnail_size(
     button: &Button,
-    area: Rect,
     (width, height): (u16, u16),
-    rgb: &mut [u8],
+) -> Option<(Rect, (u16, u16))> {
+    let area = button.thumbnail_placed()?;
+    let (w, h) = if turned(button) {
+        (MAX_THUMBNAIL_SIDE, MAX_THUMBNAIL_SIDE)
+    } else {
+        // Inside the frame only (a rectangle from a file may reach far outside it).
+        (width.saturating_sub(area.x), height.saturating_sub(area.y))
+    };
+    let (w, h) = (area.w.min(w), area.h.min(h));
+    (w > 0 && h > 0).then_some((area, (w, h)))
+}
+
+/// `picture` made `w` x `h` (one that is that large stays as it is); none when its size does not match its bytes.
+pub(crate) fn scale_thumbnail(
     picture: &crate::ThumbnailPicture<'_>,
-) {
-    let (w, h) = (
-        area.w.min(MAX_THUMBNAIL_SIDE),
-        area.h.min(MAX_THUMBNAIL_SIDE),
-    );
-    if w == 0 || h == 0 {
-        return;
-    }
+    (w, h): (u16, u16),
+) -> Option<Vec<u8>> {
     let mut scaled = vec![0u8; usize::from(w) * usize::from(h) * 3];
-    if !scale_rgb_into(
+    scale_rgb_into(
         picture.rgb,
         picture.width,
         picture.height,
         w,
         h,
         &mut scaled,
-    ) {
-        return;
-    }
+    )
+    .then_some(scaled)
+}
+
+/// A video thumbnail turned with its button's content: each frame pixel of the turned area's bounds takes the pixel it
+/// shows (nearest) of the picture `scaled` to the thumbnail's size, `w` x `h`.
+fn draw_turned_thumbnail(
+    button: &Button,
+    area: Rect,
+    (width, height): (u16, u16),
+    rgb: &mut [u8],
+    scaled: &[u8],
+    (w, h): (u16, u16),
+) {
     let pivot = button.content_centre();
     let angle = button.orientation.angle;
     let bounds = disccraft_project::rotated_bounds_about(area, pivot, angle);

@@ -8,6 +8,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Silent frames between those of an AC-3 track that is taken out of its file (M6.1107).
+disccraft-ac3enc.workspace = true
 disccraft-mpeg2venc.workspace = true
 disccraft-photo.workspace = true
 disccraft-project.workspace = true
@@ -56,8 +58,6 @@ hevc = ["craft-video/hevc-encode", "craft-video/hevc-decode"]
 [dev-dependencies]
 # Where ffmpeg, ffprobe and the fixtures are for the tests that compare with them (M9.67).
 disccraft-test-support.workspace = true
-# Real AC-3 frames for the tests of a Blu-ray TrueHD stream's Dolby Digital (M6.736).
-disccraft-ac3enc.workspace = true
 
 [lints]
 workspace = true

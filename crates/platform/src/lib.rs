@@ -26,6 +26,7 @@ pub mod memory;
 pub mod mmc;
 pub mod nvdec;
 mod nvenc;
+pub mod priority;
 pub mod taskbar;
 #[cfg(target_os = "linux")]
 pub mod window_libraries;
@@ -48,3 +49,4 @@ pub use memory::{bound_transcodes_by_memory, installed_memory_bytes};
 pub use nvdec::{
     GpuColours, GpuMoments, GpuPlace, GpuScale, GpuSourceCodec, GpuTaps, GpuTimes, GpuTranscoder,
 };
+pub use priority::{decode_what_is_shown_first, give_way, raise_this_thread};

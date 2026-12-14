@@ -10,6 +10,7 @@
     clippy::unreachable
 )]
 
+mod at_a_time;
 mod at_pictures;
 mod chapter_gops;
 mod clip;
@@ -193,11 +194,7 @@ pub fn transcode_now(
     }
     let titles = load_title_streams_for_hd(&wanted, cache_dir, progress)
         .map_err(|error| BdError::Prepare(error.to_string()))?;
-    for title in &titles {
-        let rates = hd::title_rates(&wanted, title, hd_budget.as_ref());
-        let _ = hd::hd_title(&wanted, title, cache_dir, rates, progress)?;
-    }
-    Ok(())
+    hd::encode_titles(&wanted, &titles, cache_dir, hd_budget.as_ref(), progress)
 }
 
 /// File ▸ Render ▸ Slideshow on a Blu-ray: transcodes the slideshows (`only`: one of them) into `cache_dir` as a
@@ -228,10 +225,7 @@ pub fn render_slideshows(
     let count = wanted.slideshows.len();
     let titles = load_title_streams_for_hd(&wanted, cache_dir, progress)
         .map_err(|error| BdError::Prepare(error.to_string()))?;
-    for title in &titles {
-        let rates = hd::title_rates(&wanted, title, hd_budget.as_ref());
-        let _ = hd::hd_title(&wanted, title, cache_dir, rates, progress)?;
-    }
+    hd::encode_titles(&wanted, &titles, cache_dir, hd_budget.as_ref(), progress)?;
     Ok(count)
 }
 
@@ -1654,8 +1648,7 @@ const MOST_AT_ONCE: usize = 4;
 /// Runs `work` on every item, several at once (one for every eight cores, up to [`MOST_AT_ONCE`]: an encode uses
 /// cores of its own), and returns the results in the items' order (M6.381).
 fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let workers = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
+    let workers = disccraft_transcode::threads()
         .div_euclid(8)
         .clamp(1, MOST_AT_ONCE)
         .min(items.len());

@@ -166,6 +166,56 @@ fn pictures_with_rounded_times_go_on_a_disc_one_after_the_other() {
     }
 }
 
+/// M6.1109: a telephone's MP4 and its copy in a Matroska file: every picture up to 10 ms from where it would be evenly. Each is
+/// shown once, where 29.97 a second go on a disc of as many (one in four was left out), and one is left out where 30 do.
+#[test]
+fn pictures_with_wavering_times_go_on_a_disc_one_after_the_other() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("wavering-times").unwrap();
+    for (name, rate, length, others) in [
+        ("ntsc", "30000/1001", 3003, &[][..]),
+        // (Its pictures are 3 ms late: they pass the disc's times in the second second.)
+        ("thirty", "30", 3000, &[2]),
+    ] {
+        let late = if others.is_empty() { 0 } else { 270 };
+        let made = dir.join(format!("{name}.mp4"));
+        let pictures = format!(
+            "nullsrc=s=320x180:r={rate}:d=4,format=yuv420p,geq=lum='40+25*mod(N\\,8)':cb=128:cr=128,settb=1/90000,\
+             setpts='N*{length}+if(N\\,{late}+900*sin(N*1.7)\\,0)'"
+        );
+        let status = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", &pictures])
+            .args("-f lavfi -i sine=frequency=440:sample_rate=48000:duration=4".split(' '))
+            .args(
+                "-fps_mode passthrough -enc_time_base 1/90000 -video_track_timescale 90000"
+                    .split(' '),
+            )
+            .args("-c:v libx264 -preset ultrafast -qp 10 -bf 0 -c:a ac3".split(' '))
+            .arg(&made)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name}");
+        let copied = dir.join(format!("{name}.mkv"));
+        let status = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&made)
+            .args(["-c", "copy"])
+            .arg(&copied)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name}");
+        for input in [&made, &copied] {
+            assert!(times_are_rounded(input, NTSC), "{}", input.display());
+            let found = steps(input);
+            let other: Vec<usize> = found.iter().copied().filter(|step| *step != 1).collect();
+            assert_eq!(other, others, "{}: {found:?}", input.display());
+        }
+    }
+}
+
 /// M6.955: the fields of 24 pictures a second from a Matroska file on an NTSC disc, and of a file cut out of one on a PAL
 /// disc, are not more than a millisecond early (and half of one of rounding). What such a file's own times are allowed was
 /// added to what each field is, and pictures were shown up to 2.3 ms before their time.

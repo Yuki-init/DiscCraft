@@ -9,7 +9,7 @@ use disccraft_mpeg2venc::{Frame420, rgb_to_frame420, rgb_to_frame420_fields};
 use disccraft_project::{Menu, Project};
 use disccraft_transcode::hd::{AccessUnit, H264Frames, HdOptions};
 use disccraft_transcode::{
-    MenuVideo, MenuVideoFrame, Standard, TranscodeError, TranscodeOptions, encode_frames,
+    MenuRoom, MenuVideo, MenuVideoFrame, Standard, TranscodeError, TranscodeOptions, encode_frames,
 };
 use rayon::prelude::*;
 
@@ -21,7 +21,7 @@ use crate::thumbnails::{InFields, MovingThumbnails, ThumbnailFrame, pictures, st
 pub(crate) const DVD_BITRATE: (u32, u32) = (6_000_000, 8_000_000);
 /// The pictures drawn at once, each on a thread of its own: the drawing (the texts, the shapes, the buttons' videos)
 /// takes longer than the encoder.
-const DRAWN_AT_ONCE: usize = 16;
+const DRAWN_AT_ONCE: u64 = 16;
 
 /// The most frames of a DVD's play kept for the encoder's second look at them: 30 seconds, the longest a video behind a
 /// menu loops (half a megabyte a frame). The ones after them are drawn again.
@@ -191,30 +191,35 @@ impl<'a> Play<'a> {
         };
         let mut background = path.map(|path| self.background(path)).transpose()?;
         let top_first = self.fields_over(background.as_ref());
-        let indexes: Vec<u64> = frames.collect();
-        for indexes in indexes.chunks(DRAWN_AT_ONCE) {
+        let buttons = self.moving.iter().flat_map(MovingThumbnails::read_at_once);
+        let _room = MenuRoom::of(buttons, background.as_ref())?;
+        let end = frames.end;
+        while !frames.is_empty() {
             if disccraft_transcode::stop_requested() {
                 return Err(TranscodeError::Stopped);
             }
+            let next = frames.start.saturating_add(DRAWN_AT_ONCE).min(end);
+            let indexes = frames.start..next;
+            frames.start = next;
             // The background is decoded while the buttons' videos are.
             let (backgrounds, buttons) = rayon::join(
                 || {
                     indexes
-                        .iter()
+                        .clone()
                         .map(|index| {
                             let video = background.as_mut();
-                            video.map(|video| video.frame(*index)).transpose()
+                            video.map(|video| video.frame(index)).transpose()
                         })
                         .collect::<Result<Vec<Option<MenuVideoFrame>>, TranscodeError>>()
                 },
                 || match &self.moving {
-                    Some(moving) => moving.frames_at(indexes),
-                    None => indexes.iter().map(|_| InFields::default()).collect(),
+                    Some(moving) => moving.frames_at(indexes.clone(), end),
+                    None => Ok(indexes.clone().map(|_| InFields::default()).collect()),
                 },
             );
             let drawn: Vec<Result<T, TranscodeError>> = backgrounds?
                 .into_par_iter()
-                .zip(buttons)
+                .zip(buttons?)
                 .map(|(background, (moving, later))| {
                     let background = background.map(|frame| frame.rgb()).transpose()?;
                     let buttons = self.moving.as_ref().map_or(&self.still, |_| &moving);
@@ -227,8 +232,8 @@ impl<'a> Play<'a> {
                     make(drawn)
                 })
                 .collect();
-            for (index, picture) in indexes.iter().zip(drawn) {
-                take(*index, &picture?)?;
+            for (index, picture) in indexes.zip(drawn) {
+                take(index, &picture?)?;
             }
         }
         Ok(())

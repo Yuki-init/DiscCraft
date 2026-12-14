@@ -185,12 +185,20 @@ mod tests {
     use super::{UPDATE_APP, Updates, result_window_open, running_version};
     use craft_update::updater::Status;
 
-    /// The releases' file names are found for every platform DiscCraft is published for, and nothing else.
+    /// The releases' file names are found for every platform DiscCraft is published for, and nothing else. (M6.1094: the
+    /// AppImage is there under two names. craft-update knows only the one with `linux`, also in the copies people have.)
     #[test]
     fn the_release_files_are_found_for_each_platform() {
         use craft_update::{Arch, Asset, Os, PackageKind, Platform, Release, pick_asset};
         let names = [
+            "disccraft-0.1.0-alpha.17-aarch64.AppImage",
+            "disccraft-0.1.0-alpha.17-aarch64.AppImage.zsync",
+            "disccraft-0.1.0-alpha.17-x86_64.AppImage",
+            "disccraft-0.1.0-alpha.17-x86_64.AppImage.zsync",
+            "disccraft-0.1.0-alpha.17-linux-aarch64.AppImage",
+            "disccraft-0.1.0-alpha.17-linux-aarch64.AppImage.zsync",
             "disccraft-0.1.0-alpha.17-linux-x86_64.AppImage",
+            "disccraft-0.1.0-alpha.17-linux-x86_64.AppImage.zsync",
             "disccraft-0.1.0-alpha.17-linux-x86_64.deb",
             "disccraft-0.1.0-alpha.17-linux-x86_64.flatpak",
             "disccraft-0.1.0-alpha.17-macos-universal.dmg",
@@ -228,6 +236,14 @@ mod tests {
         assert_eq!(
             picked(Os::Linux, Arch::X64, PackageKind::AppImage),
             Some("disccraft-0.1.0-alpha.17-linux-x86_64.AppImage")
+        );
+        assert_eq!(
+            picked(Os::Linux, Arch::Arm64, PackageKind::AppImage),
+            Some("disccraft-0.1.0-alpha.17-linux-aarch64.AppImage")
+        );
+        assert_eq!(
+            picked(Os::Linux, Arch::X64, PackageKind::Deb),
+            Some("disccraft-0.1.0-alpha.17-linux-x86_64.deb")
         );
         assert_eq!(
             picked(Os::MacOs, Arch::Arm64, PackageKind::Dmg),

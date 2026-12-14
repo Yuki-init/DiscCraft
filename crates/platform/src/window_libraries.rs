@@ -5,9 +5,13 @@
 //! that named no package. The packages ask for them (`packaging/linux/package.sh` has the same table); an AppImage and a
 //! `.tar.gz` cannot, so DiscCraft looks for them first and says what to install.
 //!
+//! M6.1094: those two carry copies of some of them, in the folder `lib` beside the program. A copy is opened where the
+//! system has none; winit and wgpu, which ask for the library by its name alone, then get the one that is open.
+//!
 //! `dlopen` as POSIX and the Linux manual pages describe it.
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
+use std::path::Path;
 
 /// A library, and the packages it comes in.
 #[derive(Debug, PartialEq, Eq)]
@@ -40,6 +44,14 @@ const KEYBOARD: Library = library(
     "libxkbcommon",
     "libxkbcommon",
 );
+
+/// The keyboard's copies on X11 (M6.1118), each after what it needs. `libxkbcommon-x11` works with the `libxkbcommon` of
+/// its own version alone (they share its inner structures), so the two are copies both or neither.
+const KEYBOARD_X11_COPIES: [&CStr; 3] = [
+    c"libxcb-xkb.so.1",
+    c"libxkbcommon.so.0",
+    c"libxkbcommon-x11.so.0",
+];
 
 /// What a desktop's windows are opened with.
 #[derive(Debug, PartialEq, Eq)]
@@ -112,13 +124,30 @@ fn window_system(variable: impl Fn(&str) -> bool) -> Option<WindowSystem> {
 pub fn missing_for_a_window() -> Option<String> {
     let system =
         window_system(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))?;
-    missing(&system, opens)
+    let program = std::env::current_exe().unwrap_or_default();
+    for file in copies_first(&system, opens) {
+        opens_copy(&program, file);
+    }
+    missing(&system, |file| opens(file) || opens_copy(&program, file))
+}
+
+/// The copies to open before a library of the system's is: where it has no `libxkbcommon-x11`, the copies that work with
+/// it, also when the system has a `libxkbcommon`, which may be of another version.
+fn copies_first(system: &WindowSystem, there: impl Fn(&CStr) -> bool) -> &'static [&'static CStr] {
+    if *system == X11 && !there(c"libxkbcommon-x11.so.0") {
+        &KEYBOARD_X11_COPIES
+    } else {
+        &[]
+    }
 }
 
 fn missing(system: &WindowSystem, there: impl Fn(&CStr) -> bool) -> Option<String> {
-    let drawing = if there(VULKAN) { &[] } else { system.drawing };
-    let needed = system.window.iter().chain(drawing);
-    message(needed.filter(|library| !there(library.file)))
+    let absent = |library: &&'static Library| !there(library.file);
+    let window = system.window.iter().filter(absent);
+    // Looked for with Vulkan too: without a driver for the graphics card it draws nothing, and these do.
+    let drawing: Vec<&Library> = system.drawing.iter().filter(absent).collect();
+    let told = if there(VULKAN) { Vec::new() } else { drawing };
+    message(window.chain(told))
 }
 
 fn message<'a>(missing: impl Iterator<Item = &'a Library>) -> Option<String> {
@@ -142,6 +171,21 @@ fn message<'a>(missing: impl Iterator<Item = &'a Library>) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+/// Whether the program has a copy of `file` of its own, in the folder `lib` beside it.
+fn opens_copy(program: &Path, file: &CStr) -> bool {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let Some(folder) = program.parent() else {
+        return false;
+    };
+    let copy = folder
+        .join("lib")
+        .join(std::ffi::OsStr::from_bytes(file.to_bytes()));
+    // (Only a path from the root: any other name is looked for in the system's folders.)
+    copy.is_absolute()
+        && CString::new(copy.into_os_string().into_vec()).is_ok_and(|copy| opens(&copy))
+}
+
 /// Whether `file` is there. (It stays open: the window opens it again in a moment.)
 #[allow(unsafe_code)]
 fn opens(file: &CStr) -> bool {
@@ -163,7 +207,10 @@ fn opens(file: &CStr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Library, WAYLAND, X11, library, message, missing, opens, window_system};
+    use super::{
+        KEYBOARD_X11_COPIES, Library, WAYLAND, X11, copies_first, library, message, missing, opens,
+        opens_copy, window_system,
+    };
     use std::ffi::CStr;
 
     /// M6.1091: a library that is not there is named with its package on each distribution.
@@ -210,6 +257,85 @@ mod tests {
             without(X11, &[c"libvulkan.so.1", c"libEGL.so.1"]),
             ["libEGL.so.1"]
         );
+    }
+
+    /// M6.1094: what draws without Vulkan is looked for (and so opened) with Vulkan too, which may have no driver.
+    #[test]
+    fn the_libraries_that_draw_without_vulkan_are_always_looked_for() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let told = missing(&WAYLAND, |file| {
+            asked.borrow_mut().push(file.to_owned());
+            file != c"libwayland-egl.so.1"
+        });
+        assert_eq!(told, None);
+        let asked = asked.into_inner();
+        for Library { file, .. } in WAYLAND.window.iter().chain(WAYLAND.drawing) {
+            assert!(
+                asked.iter().any(|name| name.as_c_str() == *file),
+                "{file:?}"
+            );
+        }
+    }
+
+    /// M6.1094: a library the system does not have is taken from the folder `lib` beside the program, and is there by
+    /// its name alone from then on (as winit and wgpu ask for it).
+    #[test]
+    fn a_copy_beside_the_program_stands_in_for_the_systems() {
+        // A library no system has: a small one of the C library's, under another name of the same length.
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let c_library = maps.lines().find(|line| line.ends_with("/libc.so.6"));
+        let c_library = &c_library.unwrap()[c_library.unwrap().find('/').unwrap()..];
+        let small = std::path::Path::new(c_library).with_file_name("libutil.so.1");
+        let mut bytes = std::fs::read(small).unwrap();
+        let mut named = 0;
+        for at in 0..bytes.len().saturating_sub(12) {
+            if bytes[at..].starts_with(b"libutil.so.1\0") {
+                bytes[at..at + 12].copy_from_slice(b"libdcow.so.1");
+                named += 1;
+            }
+        }
+        assert!(named > 0);
+
+        let dir = disccraft_test_support::TempDir::new("own-libraries").unwrap();
+        let program = dir.path().join("disccraft");
+        let name = c"libdcow.so.1";
+        assert!(!opens(name) && !opens_copy(&program, name));
+        std::fs::create_dir(dir.path().join("lib")).unwrap();
+        std::fs::write(dir.path().join("lib/libdcow.so.1"), bytes).unwrap();
+        assert!(!opens(name));
+        assert!(opens_copy(&program, name));
+        assert!(opens(name));
+        assert!(!opens_copy(std::path::Path::new(""), name));
+    }
+
+    /// M6.1118: without a `libxkbcommon-x11` of the system's, its copy comes with the copy of `libxkbcommon`, the one it
+    /// works with, also where the system has that one; with one, the system's two are used.
+    #[test]
+    fn the_x11_keyboards_two_libraries_are_copies_both_or_neither() {
+        let without_x11 = |file: &CStr| file != c"libxkbcommon-x11.so.0";
+        let copies = copies_first(&X11, without_x11);
+        let place = |name: &CStr| copies.iter().position(|file| *file == name).unwrap();
+        // (A copy opens only once what it needs is open.)
+        assert!(place(c"libxkbcommon.so.0") < place(c"libxkbcommon-x11.so.0"));
+        assert!(place(c"libxcb-xkb.so.1") < place(c"libxkbcommon-x11.so.0"));
+        assert!(copies_first(&X11, |_| true).is_empty());
+        assert!(copies_first(&WAYLAND, without_x11).is_empty());
+    }
+
+    /// M6.1118: the AppImage and the `.tar.gz` carry those copies.
+    #[test]
+    fn the_packages_carry_the_copies() {
+        let script = include_str!("../../../packaging/linux/package.sh");
+        let (_, carried) = script.split_once("\ncarried=\"").unwrap();
+        let (carried, _) = carried.split_once('"').unwrap();
+        let carried: Vec<&str> = carried
+            .split_whitespace()
+            .filter_map(|entry| entry.split(':').next())
+            .collect();
+        for file in KEYBOARD_X11_COPIES {
+            assert!(carried.contains(&file.to_str().unwrap()), "{file:?}");
+        }
+        assert!(carried.contains(&"libwayland-egl.so.1"));
     }
 
     /// M6.1091: the packages (`packaging/linux/package.sh`) ask for every library the window needs, by the same names.

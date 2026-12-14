@@ -28,6 +28,8 @@ use crate::ts_streams;
 const DTS: &str = "DTS";
 const TRUE_HD: &str = "Dolby TrueHD";
 const MLP: &str = "MLP";
+/// What the media reader calls a sound it does not know.
+const UNNAMED: &str = "unknown";
 /// How much of a file is looked at for what it is.
 const HEAD: u64 = 4096;
 /// How many samples are decoded to see whether a sound decodes.
@@ -142,7 +144,9 @@ pub fn undecoded_streams(path: &Path) -> Vec<Option<String>> {
     if is_known {
         return Vec::new();
     }
-    if let Some(told) = crate::media_cache::fact(FACT, path) {
+    // (M6.1111: one that had no name is looked at again.)
+    let told = crate::media_cache::fact(FACT, path);
+    if let Some(told) = told.filter(|told| !told.split(BETWEEN).any(|name| name == UNNAMED)) {
         let names = told.split(BETWEEN);
         return names
             .map(|name| (!name.is_empty()).then(|| name.to_owned()))
@@ -214,7 +218,8 @@ fn decodes(path: &Path, media: &dyn MediaSource, stream: usize) -> Result<bool, 
 
 /// What to call the sound of `stream`, which does not decode.
 fn name_of(path: &Path, media: &dyn MediaSource, stream: usize) -> String {
-    if let Some(kind) = in_mp4(path, stream) {
+    let in_mp4 = in_mp4(path, stream);
+    if let Some((Some(kind), _)) = in_mp4 {
         return kind.to_owned();
     }
     let codec = media
@@ -222,6 +227,11 @@ fn name_of(path: &Path, media: &dyn MediaSource, stream: usize) -> String {
         .audio_streams
         .get(stream)
         .map_or("", |stream| &*stream.codec);
+    if let Some((_, format)) = in_mp4
+        && codec == UNNAMED
+    {
+        return name_of_format(format);
+    }
     let name = codec.to_ascii_lowercase();
     if name.contains("dts") {
         DTS.to_owned()
@@ -234,18 +244,49 @@ fn name_of(path: &Path, media: &dyn MediaSource, stream: usize) -> String {
     }
 }
 
+/// M6.1111: what to call a sound of an MP4 or QuickTime file that the media reader does not know, by the four characters of
+/// its sample entry (the MP4 Registration Authority's list of codecs, and QuickTime's own).
+fn name_of_format(format: [u8; 4]) -> String {
+    let name = match &format {
+        // The telephones' (3GPP TS 26.244, 3GPP2 C.S0050).
+        b"samr" => "AMR",
+        b"sawb" => "AMR-WB",
+        b"sawp" => "AMR-WB+",
+        b"sqcp" | b"Qclp" => "QCELP",
+        b"sevc" => "EVRC",
+        b"apac" => "Apple Positional Audio (APAC)",
+        b"QDM2" | b"QDMC" => "QDesign Music",
+        b"MAC3" | b"MAC6" => "MACE",
+        _ => {
+            let code: String = format
+                .iter()
+                .map(|byte| char::from(*byte))
+                .filter(|sign| sign.is_ascii_graphic() && *sign != '|')
+                .collect();
+            return if code.is_empty() {
+                UNNAMED.to_owned()
+            } else {
+                code
+            };
+        }
+    };
+    name.to_owned()
+}
+
 /// The kind of the sound `stream` of an MP4 or QuickTime file by its first sample: DTS there is often described as AAC
-/// (an `mp4a` entry whose object type says otherwise).
-fn in_mp4(path: &Path, stream: usize) -> Option<&'static str> {
+/// (an `mp4a` entry whose object type says otherwise). And the four characters it is described by.
+fn in_mp4(path: &Path, stream: usize) -> Option<(Option<&'static str>, [u8; 4])> {
     let source = craft_audio::ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
     let file = isobmff::open(&source).ok()?;
-    let (track, _) = file
+    let (track, found) = file
         .tracks
         .iter()
         .enumerate()
         .filter(|(_, track)| track.kind == isobmff::TrackKind::Audio)
         .nth(stream)?;
-    kind_of(&file.read_sample(&source, track, 0).ok()?)
+    let format = found.entries.first()?.format.0;
+    let first = file.read_sample(&source, track, 0).ok();
+    Some((first.and_then(|first| kind_of(&first)), format))
 }
 
 /// What sound the transport stream at `path` has that is not even listed, so that its video plays without it: Dolby
@@ -260,6 +301,14 @@ pub fn unlisted_sound(path: &Path) -> Option<&'static str> {
         .into_iter()
         .find(|sound| !sound.is_listed());
     unlisted.map(|sound| sound.kind)
+}
+
+/// M6.1115: [`unlisted_sound`] of the file at `path` when that is all it has: no disc can be made of it. `None` for any
+/// other file.
+#[must_use]
+pub fn undecoded_alone(path: &Path) -> Option<&'static str> {
+    let kind = unlisted_sound(path)?;
+    (crate::holds_sound_alone(path) && crate::audio_stream_count(path) == 0).then_some(kind)
 }
 
 /// What DiscCraft uses of a sound stream that the media reader does not list.
@@ -346,6 +395,11 @@ pub(crate) fn listed_sound(path: &Path) -> Vec<(u16, Carried)> {
         .iter()
         .filter_map(|sound| Some((sound.pid, sound.listed()?)))
         .collect()
+}
+
+/// Whether the transport stream at `path` has any of that sound, whatever it says it is (M6.1115).
+pub(crate) fn has_private_sound(path: &Path) -> bool {
+    !private_sound(path).is_empty()
 }
 
 /// The sound streams of the transport stream at `path` that the media reader does not list, in its programme's order.
@@ -462,25 +516,41 @@ mod tests {
             ("j.thd", &["truehd"], &[Some(TRUE_HD)], None),
             ("k.mlp", &["mlp"], &[Some(MLP)], None),
             ("l.wav", &["pcm_s16le"], &[None], None),
+            // M6.1111: an old telephone's, which was "unknown sound".
+            ("m.3gp", &["libopencore_amrnb"], &[Some("AMR")], None),
         ];
         for &(name, codecs, expected, unlisted) in cases {
             let file = dir.join(name);
             let mut command = Command::new(&ffmpeg);
             command.args(["-v", "error", "-nostdin", "-y"]);
-            let has_video = matches!(name.rsplit('.').next(), Some("mkv" | "mp4" | "vob" | "ts"));
+            let is_of_telephone = name.ends_with(".3gp");
+            let has_video = matches!(
+                name.rsplit('.').next(),
+                Some("mkv" | "mp4" | "vob" | "ts" | "3gp")
+            );
             command.args(["-f", "lavfi", "-i", "sine=440:r=48000:d=1"]);
             if has_video {
                 command.args(["-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=1"]);
-                command.args(["-map", "1:v", "-c:v", "mpeg2video"]);
+                let codec = if is_of_telephone {
+                    "libx264"
+                } else {
+                    "mpeg2video"
+                };
+                command.args(["-map", "1:v", "-c:v", codec]);
             }
             for (index, codec) in codecs.iter().enumerate() {
                 command.args(["-map", "0:a", &format!("-c:a:{index}"), codec]);
             }
-            let made = command
-                .args(["-ac", "2", "-strict", "-2"])
-                .arg(&file)
-                .status()
-                .unwrap();
+            if is_of_telephone {
+                command.args(["-ar", "8000", "-ac", "1"]);
+            } else {
+                command.args(["-ac", "2"]);
+            }
+            let made = command.args(["-strict", "-2"]).arg(&file).status().unwrap();
+            if is_of_telephone && !made.success() {
+                eprintln!("skipped {name}: an ffmpeg without its encoder");
+                continue;
+            }
             assert!(made.success(), "{name}");
             let found: Vec<Option<String>> = (0..codecs.len())
                 .map(|stream| undecoded_sound(&file, stream))
@@ -488,6 +558,21 @@ mod tests {
             let found: Vec<Option<&str>> = found.iter().map(Option::as_deref).collect();
             assert_eq!(found.get(..expected.len()), Some(expected), "{name}");
             assert_eq!(unlisted_sound(&file), unlisted, "{name}");
+        }
+    }
+
+    /// M6.1111: a sound the media reader has no name for is called by the characters the file describes it with.
+    #[test]
+    fn a_sound_without_a_name_is_called_by_its_code() {
+        for (format, name) in [
+            (b"samr", "AMR"),
+            (b"sawb", "AMR-WB"),
+            (b"apac", "Apple Positional Audio (APAC)"),
+            (b"Opus", "Opus"),
+            (b"ab |", "ab"),
+            (&[0, 1, 0xFF, b'\n'], "unknown"),
+        ] {
+            assert_eq!(name_of_format(*format), name, "{format:?}");
         }
     }
 

@@ -4150,6 +4150,9 @@ fn mismatch_text(mismatch: disccraft_build::BdMismatch) -> String {
         BdMismatch::Mirrored => {
             tl!("Shown mirrored (a phone's front camera): mirrored as it is transcoded").to_owned()
         }
+        BdMismatch::Colours => {
+            tl!("Other colors than a Blu-ray video's (HDR, BT.2020, full range and so on): converted as it is transcoded").to_owned()
+        }
         BdMismatch::Changes => {
             tl!("The pictures change their size, shape, frame rate or scanning on the way").to_owned()
         }

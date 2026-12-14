@@ -1,9 +1,15 @@
 //! The pictures of a menu's video thumbnails (Encore's `(%)` layers) on a disc: each thumbnail's still picture
 //! (its chapter's poster frame), read from its video.
 
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
 use crate::prepare::video_frames;
 use disccraft_menu::ThumbnailPicture;
 use disccraft_project::{Menu, Project};
+use disccraft_transcode::{FrameReader, TranscodeError};
 use rayon::prelude::*;
 
 /// One thumbnail's decoded picture (RGB24).
@@ -20,6 +26,17 @@ pub struct ThumbnailFrame {
 }
 
 impl ThumbnailFrame {
+    /// Makes it `size` large, as it is drawn, when that is smaller.
+    fn fit(&mut self, size: (u16, u16)) {
+        if usize::from(size.0) * usize::from(size.1) * 3 >= self.rgb.len() {
+            return;
+        }
+        if let Some(rgb) = disccraft_menu::fitted_thumbnail(&self.picture(), size) {
+            self.rgb = rgb;
+            (self.width, self.height) = (usize::from(size.0), usize::from(size.1));
+        }
+    }
+
     /// The picture for the menu renderer.
     pub fn picture(&self) -> ThumbnailPicture<'_> {
         ThumbnailPicture {
@@ -43,7 +60,7 @@ pub fn still_thumbnails(project: &Project, menu: &Menu) -> Vec<ThumbnailFrame> {
                 return still_frame(project, thumbnail.button, thumbnail.source.asset);
             }
             let asset = project.assets.get(&thumbnail.source.asset)?;
-            let reader = disccraft_transcode::FrameReader::open(&asset.media_file())
+            let reader = FrameReader::open(&asset.media_file())
                 .ok()?
                 .on_a_disc_of(crate::prepare::disc_rate(project.settings.standard))
                 .with_same_times();
@@ -92,15 +109,35 @@ pub(crate) fn pictures(frames: &[ThumbnailFrame]) -> Vec<ThumbnailPicture<'_>> {
 pub(crate) struct MovingThumbnails {
     thumbnails: Vec<MovingThumbnail>,
     stills: Vec<ThumbnailFrame>,
+    /// M6.1098: the pictures of a menu with more than [`READ_AT_ONCE`] videos, read ahead.
+    ahead: Mutex<Ahead>,
 }
+
+/// M6.1098: pictures read ahead of the menu.
+#[derive(Default)]
+struct Ahead {
+    /// The menu's frame the first of them are for.
+    next: u64,
+    /// Those of each thumbnail.
+    pictures: Vec<VecDeque<Shown>>,
+    /// Whether the last thumbnails were read last: the next ones then begin with them, whose decoders are still where they
+    /// were.
+    last_ones_last: bool,
+}
+
+/// A thumbnail's picture in the two fields of a frame; the second only of one whose fields are two moments. None where it
+/// cannot be read.
+type Shown = [Option<ThumbnailFrame>; 2];
 
 struct MovingThumbnail {
     button: usize,
     /// M6.815: with a decoder of its own, so that the buttons of one video's chapters do not move one decoder back and
-    /// forth for every frame. Past [`OWN_DECODERS`] the one all readers of the file share.
-    reader: disccraft_transcode::FrameReader,
+    /// forth for every frame. Only thumbnails that are not read at the same time share one ([`READ_AT_ONCE`]).
+    reader: Arc<FrameReader>,
     /// The least its pictures are made, in pixels: its place in the menu.
     least: (u32, u32),
+    /// The size it is drawn at; none when nothing of it is seen.
+    drawn: Option<(u16, u16)>,
     /// Where it starts and loops back to, in seconds of its video.
     start: f64,
     /// How many of the disc's frames one play of it is ([`frames_of`]).
@@ -132,8 +169,22 @@ pub(crate) fn starts_again(
     end - source.start.seconds().max(0.0) < seconds
 }
 
-/// The most thumbnails played with a decoder of their own (one of 1080p holds some tens of MB).
-const OWN_DECODERS: usize = 12;
+/// M6.1098: the most videos of a menu's buttons that are read at a time, each with a decoder of its own. With that of the
+/// background it is as many as the media reader reads without dropping one's decoder (`disccraft_transcode::decoded_room`):
+/// twelve videos, a few frames of each in turns, were decoded again from their key pictures each time, seven times over.
+const READ_AT_ONCE: usize = 7;
+/// The frames that a thumbnail's pictures are read for before they are made smaller.
+const STEP: usize = 16;
+/// The most frames read ahead.
+const MOST_AHEAD: usize = 900;
+
+/// The memory for the pictures read ahead, bytes.
+fn memory_ahead() -> u64 {
+    match disccraft_transcode::memory_for_conversions() {
+        0 => 256 << 20,
+        bytes => (bytes / 8).clamp(64 << 20, 1 << 30),
+    }
+}
 
 impl MovingThumbnails {
     /// Opens the videos of `menu`'s thumbnails for a disc of `rate` (numerator, denominator) frames a second, each two
@@ -145,41 +196,57 @@ impl MovingThumbnails {
             .filter(|thumbnail| thumbnail.source.still)
             .filter_map(|thumbnail| still_frame(project, thumbnail.button, thumbnail.source.asset))
             .collect();
-        let thumbnails = all
-            .into_iter()
-            .filter(|thumbnail| !thumbnail.source.still)
-            .enumerate()
-            .filter_map(|(index, thumbnail)| {
-                let asset = project.assets.get(&thumbnail.source.asset)?;
-                let open = if index < OWN_DECODERS {
-                    disccraft_transcode::FrameReader::open_own
-                } else {
-                    disccraft_transcode::FrameReader::open
-                };
-                let reader = open(&asset.media_file())
-                    .ok()?
-                    .on_a_disc_of(rate)
-                    .with_same_times();
-                let start = thumbnail.source.start.seconds().max(0.0);
-                // Only the part the timeline plays (M6.863).
-                let whole = reader.duration_seconds();
-                let end = thumbnail
-                    .source
-                    .end
-                    .map_or(whole, |end| end.seconds().min(whole));
-                Some(MovingThumbnail {
-                    button: thumbnail.button,
-                    fields: interlaced && reader.has_two_moments(rate),
-                    late: reader.field_lateness(),
-                    reader,
-                    least: (u32::from(thumbnail.rect.w), u32::from(thumbnail.rect.h)),
-                    start,
-                    frames: frames_of(end - start, rate),
-                    rate,
-                })
-            })
-            .collect();
-        Self { thumbnails, stills }
+        let mut thumbnails: Vec<MovingThumbnail> = Vec::new();
+        // Each file's readers, and how many of them those have that are read at the same time.
+        let mut readers: HashMap<PathBuf, (Vec<Arc<FrameReader>>, usize)> = HashMap::new();
+        for thumbnail in all.into_iter().filter(|found| !found.source.still) {
+            let Some(asset) = project.assets.get(&thumbnail.source.asset) else {
+                continue;
+            };
+            if thumbnails.len().is_multiple_of(READ_AT_ONCE) {
+                for (_, taken) in readers.values_mut() {
+                    *taken = 0;
+                }
+            }
+            let file = asset.media_file().into_owned();
+            let (opened, taken) = readers.entry(file.clone()).or_default();
+            let reader = match opened.get(*taken) {
+                Some(reader) => reader.clone(),
+                None => {
+                    let Ok(reader) = FrameReader::open_own(&file) else {
+                        continue;
+                    };
+                    let reader = Arc::new(reader.on_a_disc_of(rate).with_same_times());
+                    opened.push(reader.clone());
+                    reader
+                }
+            };
+            *taken = taken.saturating_add(1);
+            let start = thumbnail.source.start.seconds().max(0.0);
+            // Only the part the timeline plays (M6.863).
+            let whole = reader.duration_seconds();
+            let end = thumbnail
+                .source
+                .end
+                .map_or(whole, |end| end.seconds().min(whole));
+            let button = menu.buttons.get(thumbnail.button);
+            thumbnails.push(MovingThumbnail {
+                button: thumbnail.button,
+                fields: interlaced && reader.has_two_moments(rate),
+                late: reader.field_lateness(),
+                reader,
+                least: (u32::from(thumbnail.rect.w), u32::from(thumbnail.rect.h)),
+                drawn: button.and_then(|button| disccraft_menu::thumbnail_size(project, button)),
+                start,
+                frames: frames_of(end - start, rate),
+                rate,
+            });
+        }
+        Self {
+            thumbnails,
+            stills,
+            ahead: Mutex::default(),
+        }
     }
 
     /// Whether the two fields of a frame show two moments of any of them.
@@ -187,27 +254,100 @@ impl MovingThumbnails {
         self.thumbnails.iter().any(|thumbnail| thumbnail.fields)
     }
 
-    /// The thumbnails' pictures in each of the menu's frames `indexes`, in that order. The thumbnails are read beside
-    /// each other, each a few pictures at a time.
-    pub(crate) fn frames_at(&self, indexes: &[u64]) -> Vec<InFields> {
-        let played: Vec<Vec<[Option<ThumbnailFrame>; 2]>> = self
-            .thumbnails
-            .par_iter()
-            .map(|thumbnail| thumbnail.frames_at(indexes))
-            .collect();
-        let mut pictures: Vec<[Vec<ThumbnailFrame>; 2]> = indexes
-            .iter()
-            .map(|_| [self.stills.clone(), self.stills.clone()])
-            .collect();
-        for frames in played {
-            for ([first, second], [one, other]) in pictures.iter_mut().zip(frames) {
-                first.extend(one);
-                second.extend(other);
-            }
+    /// The readers of the videos that are read at the same time.
+    pub(crate) fn read_at_once(&self) -> impl Iterator<Item = &FrameReader> {
+        let most = self.thumbnails.iter().take(READ_AT_ONCE);
+        most.map(|thumbnail| thumbnail.reader.as_ref())
+    }
+
+    /// The thumbnails' pictures in each of the menu's frames `frames`, in that order, of a menu that goes on to the frame
+    /// `end`. The thumbnails are read beside each other, each a few pictures at a time; of more than [`READ_AT_ONCE`] so
+    /// many, for as many frames ahead as there is memory for, then the next ones.
+    ///
+    /// # Errors
+    ///
+    /// When the conversions are asked to stop.
+    pub(crate) fn frames_at(
+        &self,
+        frames: Range<u64>,
+        end: u64,
+    ) -> Result<Vec<InFields>, TranscodeError> {
+        let asked = usize::try_from(frames.end.saturating_sub(frames.start)).unwrap_or(usize::MAX);
+        if self.thumbnails.len() <= READ_AT_ONCE {
+            let read = self
+                .thumbnails
+                .par_iter()
+                .map(|thumbnail| thumbnail.shown(frames.clone()).into())
+                .collect();
+            return Ok(self.together(&mut Ahead::of(read), asked));
         }
-        pictures
-            .into_iter()
-            .map(|[first, second]| {
+        let mut ahead = std::mem::take(&mut *self.ahead());
+        let there = ahead.pictures.iter().map(VecDeque::len).min().unwrap_or(0);
+        if ahead.next != frames.start || there < asked {
+            // (What is left of them goes first.)
+            ahead.pictures.clear();
+            ahead = self.read_ahead(frames.start, asked, end, ahead.last_ones_last)?;
+        }
+        let shown = self.together(&mut ahead, asked);
+        ahead.next = frames.end;
+        *self.ahead() = ahead;
+        Ok(shown)
+    }
+
+    fn ahead(&self) -> MutexGuard<'_, Ahead> {
+        self.ahead.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reads the pictures of the frames from `first` on, `asked` at least, up to `end`: [`READ_AT_ONCE`] thumbnails after the
+    /// others, the last ones first when `backwards`.
+    fn read_ahead(
+        &self,
+        first: u64,
+        asked: usize,
+        end: u64,
+        backwards: bool,
+    ) -> Result<Ahead, TranscodeError> {
+        let bytes: u64 = self.thumbnails.iter().map(MovingThumbnail::bytes).sum();
+        let held = usize::try_from(memory_ahead() / bytes.max(1)).unwrap_or(usize::MAX);
+        // A whole number of times what is asked for, so that nothing is left over at the end of them.
+        let asked = asked.max(1);
+        let frames = (held.min(MOST_AHEAD) / asked).max(1).saturating_mul(asked);
+        let last = first.saturating_add(u64::try_from(frames).unwrap_or(u64::MAX));
+        let frames = first..last.min(end.max(first));
+        let mut groups: Vec<(usize, &[MovingThumbnail])> =
+            self.thumbnails.chunks(READ_AT_ONCE).enumerate().collect();
+        if backwards {
+            groups.reverse();
+        }
+        let mut read = Vec::with_capacity(groups.len());
+        for (number, group) in groups {
+            let pictures: Result<Vec<VecDeque<Shown>>, TranscodeError> = group
+                .par_iter()
+                .map(|thumbnail| thumbnail.read_ahead(frames.clone()))
+                .collect();
+            read.push((number, pictures?));
+        }
+        read.sort_by_key(|(number, _)| *number);
+        Ok(Ahead {
+            next: first,
+            pictures: read
+                .into_iter()
+                .flat_map(|(_, pictures)| pictures)
+                .collect(),
+            last_ones_last: !backwards,
+        })
+    }
+
+    /// The pictures of the next `frames` frames, taken out of `ahead`: those of all thumbnails together.
+    fn together(&self, ahead: &mut Ahead, frames: usize) -> Vec<InFields> {
+        (0..frames)
+            .map(|_| {
+                let [mut first, mut second] = [self.stills.clone(), self.stills.clone()];
+                for (thumbnail, pictures) in self.thumbnails.iter().zip(&mut ahead.pictures) {
+                    let [one, other] = pictures.pop_front().unwrap_or_default();
+                    second.extend(if thumbnail.fields { other } else { one.clone() });
+                    first.extend(one);
+                }
                 let moved = first != second;
                 (first, moved.then_some(second))
             })
@@ -215,14 +355,53 @@ impl MovingThumbnails {
     }
 }
 
+impl Ahead {
+    fn of(pictures: Vec<VecDeque<Shown>>) -> Self {
+        Self {
+            pictures,
+            ..Self::default()
+        }
+    }
+}
+
 impl MovingThumbnail {
-    /// Its picture in the two fields of each of the menu's frames `indexes`; none where it cannot be read.
-    fn frames_at(&self, indexes: &[u64]) -> Vec<[Option<ThumbnailFrame>; 2]> {
+    /// The bytes of its pictures in one frame of the menu, read ahead.
+    fn bytes(&self) -> u64 {
+        let (width, height) = self.drawn.unwrap_or_default();
+        u64::from(width) * u64::from(height) * if self.fields { 6 } else { 3 }
+    }
+
+    /// M6.1098: its pictures in the menu's frames `frames`, made as small as they are drawn.
+    fn read_ahead(&self, frames: Range<u64>) -> Result<VecDeque<Shown>, TranscodeError> {
+        let Some(size) = self.drawn else {
+            return Ok(frames.map(|_| Shown::default()).collect());
+        };
+        let mut read = VecDeque::new();
+        let mut first = frames.start;
+        while first < frames.end {
+            if disccraft_transcode::stop_requested() {
+                return Err(TranscodeError::Stopped);
+            }
+            let next = first.saturating_add(STEP as u64).min(frames.end);
+            let mut shown = self.shown(first..next);
+            shown
+                .par_iter_mut()
+                .flatten()
+                .flatten()
+                .for_each(|picture| picture.fit(size));
+            read.extend(shown);
+            first = next;
+        }
+        Ok(read)
+    }
+
+    /// Its pictures in the menu's frames `frames`.
+    fn shown(&self, frames: Range<u64>) -> Vec<Shown> {
         let half = f64::from(self.rate.1) / f64::from(self.rate.0.max(1)) / 2.0;
-        let times: Vec<f64> = indexes
-            .iter()
+        let times: Vec<f64> = frames
+            .clone()
             .flat_map(|index| {
-                let frame = self.start + loop_time(*index, self.frames, self.rate);
+                let frame = self.start + loop_time(index, self.frames, self.rate);
                 if self.fields {
                     vec![frame + self.late, frame + half + self.late]
                 } else {
@@ -243,15 +422,10 @@ impl MovingThumbnail {
                     height: usize::try_from(height).ok()?,
                 })
             });
-        indexes
-            .iter()
+        frames
             .map(|_| {
                 let first = pictures.next().flatten();
-                let second = if self.fields {
-                    pictures.next().flatten()
-                } else {
-                    first.clone()
-                };
+                let second = self.fields.then(|| pictures.next().flatten()).flatten();
                 [first, second]
             })
             .collect()
@@ -282,9 +456,11 @@ fn loop_time(index: u64, frames: u64, (num, den): (u32, u32)) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{MovingThumbnails, frames_of, loop_time, still_thumbnails};
+    use super::{MovingThumbnails, READ_AT_ONCE, frames_of, loop_time, still_thumbnails};
     use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
     use disccraft_project::{Link, Project};
+    use std::collections::VecDeque;
+    use std::sync::Arc;
 
     /// An NTSC elementary stream of flat pictures of these lumas.
     fn video(lumas: impl Iterator<Item = u8>) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -385,14 +561,90 @@ mod tests {
         // Moving: the last one's clip ends at picture 30, 6 pictures on; then 24 again.
         let moving = MovingThumbnails::open(&project, &menu, (30_000, 1001), false);
         let last: Vec<f64> = moving
-            .frames_at(&[0, 5, 6])
+            .frames_at(0..7, 7)?
             .iter()
-            .filter_map(|(first, second)| {
+            .enumerate()
+            .filter(|(index, _)| [0, 5, 6].contains(index))
+            .filter_map(|(_, (first, second))| {
                 assert!(second.is_none());
                 Some(luma(&first.iter().find(|found| found.button == 2)?.rgb))
             })
             .collect();
         near(last, &[188.0, 198.0, 188.0]);
+        Ok(())
+    }
+
+    /// M6.1098: of a menu with more moving buttons than are read at the same time, each shows its own pictures, and those of
+    /// the next frames are read ahead, as small as they are drawn, so that a decoder goes on where it is.
+    #[test]
+    fn the_videos_of_many_buttons_are_read_ahead() -> Result<(), Box<dyn std::error::Error>> {
+        const BUTTONS: u16 = 9;
+        let dir = disccraft_test_support::TempDir::new("many-thumbnails")?;
+        let film = dir.path().join("film.m2v");
+        // Lighter by 2 a picture.
+        std::fs::write(&film, video((0..90).map(|n| 40 + 2 * n))?)?;
+        let mut project = Project::default();
+        let asset = project.add_asset(&film)?;
+        let timeline = project.add_timeline(asset, None)?;
+        let rate = project.settings.frame_rate();
+        let menu = project.add_menu(None)?;
+        for number in 0..BUTTONS {
+            // Every fifth picture a chapter.
+            let chapter = u32::from(number);
+            if chapter > 0 {
+                let _ = project.add_chapter(timeline, rate.tick_of(5 * i64::from(number)), None)?;
+            }
+            let area = Some(disccraft_project::Rect {
+                x: 60 + 200 * (number % 3),
+                y: 60 + 120 * (number / 3),
+                w: 120,
+                h: 90,
+            });
+            let link = Link::Timeline {
+                id: timeline,
+                chapter,
+            };
+            let button = project.add_button(menu, String::new(), area, link)?;
+            project
+                .menu_mut(menu)
+                .and_then(|menu| menu.buttons.get_mut(button))
+                .ok_or("no button")?
+                .thumbnail = Some(disccraft_project::ThumbnailArea::WHOLE);
+        }
+        let menu = project.menu(menu).ok_or("no menu")?.clone();
+        let moving = MovingThumbnails::open(&project, &menu, (30_000, 1001), false);
+        // (Two of them take turns at a reader with two others.)
+        let reader = |at: usize| moving.thumbnails.get(at).map(|one| one.reader.clone());
+        let same = |one, other| {
+            let readers = reader(one).zip(reader(other));
+            readers.is_some_and(|(one, other)| Arc::ptr_eq(&one, &other))
+        };
+        assert!(same(0, READ_AT_ONCE) && same(1, READ_AT_ONCE + 1) && !same(0, 1));
+
+        let left = || moving.ahead().pictures.iter().map(VecDeque::len).min();
+        for (frames, then) in [
+            (0..16, 24),
+            (16..32, 8),
+            (32..40, 0),
+            (3..19, 21),
+            (30..35, 5),
+        ] {
+            let shown = moving.frames_at(frames.clone(), 40)?;
+            assert_eq!(shown.len() as u64, frames.end - frames.start);
+            for (frame, (pictures, second)) in frames.clone().zip(shown) {
+                assert!(second.is_none());
+                assert_eq!(pictures.len(), usize::from(BUTTONS));
+                for (number, picture) in pictures.iter().enumerate() {
+                    assert_eq!((picture.button, picture.width), (number, 120));
+                    let middle = picture.rgb.get(45 * 120 * 3).copied().unwrap_or(0);
+                    let luma = f64::from(middle) * 219.0 / 255.0 + 16.0;
+                    let expected = 40.0 + 2.0 * (5 * number) as f64 + 2.0 * frame as f64;
+                    let near = (luma - expected).abs() < 1.6;
+                    assert!(near, "{number} in {frame}: {luma}, not {expected}");
+                }
+            }
+            assert_eq!(left(), Some(then), "after {frames:?}");
+        }
         Ok(())
     }
 

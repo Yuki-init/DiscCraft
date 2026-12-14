@@ -101,14 +101,19 @@ ALSA の開発用パッケージ（Debian / Ubuntu の `libasound2-dev`、Fedora
 | macOS（Apple シリコンと Intel を 1 つに） | `.dmg`（DiscCraft.app）、`disccraft-cli-…-macos-universal.zip`（コマンドライン） |
 | Linux（x86_64、aarch64） | `.AppImage`（更新用の `.zsync` つき）、`.flatpak`、`.deb`、`.rpm`、`.pkg.tar.zst`（Arch）、`.tar.gz` |
 | Linux（riscv64） | `.deb`、`.rpm`、`.tar.gz` |
+| AppImage のランタイムのソース（下を参照） | `disccraft-…-appimage-runtime-source.tar.gz`。DiscCraft を使うのには要らない |
 
 **動作を確認しているのは Windows（x64）のビルドだけ。** ほかは自動でビルドしてパッケージにしただけで、画面を出して使った
 ことも、作ったディスクを確かめたこともない。開発者の証明書での署名はしていないので、Windows ではインストーラーの初回に
 SmartScreen が確認を求め、macOS では初回に Gatekeeper に止められる（右クリックの「開く」か、
 `xattr -d com.apple.quarantine` で外す）。`.deb`、`.rpm`、Arch のパッケージは、DiscCraft に要るライブラリ（ALSA、X11、
-Wayland、EGL）も一緒に入れ、Vulkan と日本語の書体を推奨する。AppImage と `.tar.gz` はシステムのものを使う。ウィンドウが
-出ないときは端末から起動すると、足りないパッケージを知らせる。AppImage は最初の引数に `disccraft-cli` を付けると
-コマンドラインが動く。動いた / 動かなかったの報告を歓迎する。
+Wayland、EGL）も一緒に入れ、Vulkan と日本語の書体を推奨する。AppImage と `.tar.gz` はシステムのものを使い、
+入っていないことのあるもの（`libxkbcommon-x11` とそれに要るもの、`libwayland-egl`）は写しを持っている。
+ウィンドウが出ないときは端末から起動すると、足りないパッケージを知らせる。
+AppImage は 2 つの名前で置いている。`linux` の付くほうも同じファイルで、**ヘルプ ▸ 更新を確認…** が使う。
+AppImage は最初の引数に `disccraft-cli` を付けるとコマンドラインが動く。どの AppImage の先頭にも、残りをマウントする、DiscCraft の
+ものではない小さなプログラム（AppImage のランタイム）が付いている。その中に、ランタイムの作者が変えた、LGPL-2.1 の libfuse が入っている。
+ライセンスは [NOTICE](NOTICE) に、ソースは各リリースにある。動いた / 動かなかったの報告を歓迎する。
 
 ## ビルドと使い方
 

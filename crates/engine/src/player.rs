@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use disccraft_transcode::{AudioReader, FRAME_SNAP_SECONDS, FrameReader};
+use disccraft_transcode::{AudioReader, FRAME_SNAP_SECONDS, FrameReader, front};
 
 use crate::time_stretch::TimeStretch;
 
@@ -299,14 +299,14 @@ impl std::fmt::Debug for FrameSource {
 }
 
 impl FrameSource {
-    /// Opens a video file.
+    /// Opens a video file to show pictures of it ([`FrameReader::open_to_show`]).
     ///
     /// # Errors
     ///
     /// When the file cannot be read as a video.
     pub fn open(path: &std::path::Path) -> Result<Self, String> {
         Ok(Self {
-            reader: FrameReader::open(path).map_err(|error| error.to_string())?,
+            reader: FrameReader::open_to_show(path).map_err(|error| error.to_string())?,
             path: path.to_path_buf(),
         })
     }
@@ -415,7 +415,8 @@ impl FrameSource {
 
 /// The name a Timeline viewer picture is remembered under (letters and digits, as the cache asks): its size and
 /// where it was looked for, in milliseconds; and that the video at `path` is shown mirrored (M6.959: its pictures were
-/// remembered as they are coded).
+/// remembered as they are coded) or has HDR or wide colours (M6.1096: they were remembered in an ordinary video's). Opens
+/// the file when its colours are not known yet.
 fn timeline_picture_kind(
     path: &std::path::Path,
     (seconds, until): (f64, f64),
@@ -434,8 +435,15 @@ fn timeline_picture_kind(
     } else {
         ""
     };
+    let wide = if disccraft_transcode::is_bright_film(path) {
+        "b"
+    } else if disccraft_transcode::has_wide_colours(path) {
+        "w"
+    } else {
+        ""
+    };
     format!(
-        "tlpic{width}x{height}a{}b{}{mirrored}",
+        "tlpic{width}x{height}a{}b{}{mirrored}{wide}",
         ms(seconds),
         ms(until)
     )
@@ -561,7 +569,10 @@ impl FrameLoader {
         let worker = Arc::clone(&state);
         let spawned = thread::Builder::new()
             .name("disccraft-frames".to_string())
-            .spawn(move || load_frames(&worker));
+            .spawn(move || {
+                front::raise();
+                load_frames(&worker);
+            });
         if spawned.is_err()
             && let Ok(mut state) = state.0.lock()
         {
@@ -641,7 +652,7 @@ fn load_frames(shared: &(Mutex<LoaderState>, std::sync::Condvar)) {
                 source = Some((open, request.fps));
             }
             match &source {
-                Some((open, _)) => open.frame(request.seconds, request.size),
+                Some((open, _)) => front::in_front(|| open.frame(request.seconds, request.size)),
                 None => Err("the video is not open".to_string()),
             }
         }))
@@ -774,6 +785,7 @@ impl Player {
         let worker = thread::Builder::new()
             .name("disccraft-player".to_string())
             .spawn(move || {
+                front::raise();
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     play(
                         &path,
@@ -906,6 +918,7 @@ fn start_audio(
     let worker = thread::Builder::new()
         .name("disccraft-player-audio".to_string())
         .spawn(move || {
+            front::raise();
             let result = catch_unwind(AssertUnwindSafe(|| {
                 decode_audio(&audio, from, &worker_feed.shared, &worker_stop)
             }));
@@ -1142,7 +1155,7 @@ fn play(
     #[cfg(test)]
     tests::slow_open(path);
     // M6.846: the pictures the disc shows, also of a file whose times are rounded.
-    let reader = match FrameReader::open(path) {
+    let reader = match FrameReader::open_to_show(path) {
         Ok(reader) => reader.at_disc_fps(fps),
         Err(error) if sound => {
             return play_sound_only(
@@ -1159,11 +1172,11 @@ fn play(
     // Pictures a second: the frames, or (M6.574) their fields, two a frame.
     let rate = if fields.is_some() { fps * 2.0 } else { fps };
     let picture_at = |index: i64| {
-        match (size, fields) {
+        front::in_front(|| match (size, fields) {
             (Some(size), Some(top_first)) => reader.disc_field(index, (fps, top_first), size),
             (Some((width, height)), None) => reader.frame_sized(index as f64 / fps, width, height),
             (None, _) => reader.frame(index as f64 / fps),
-        }
+        })
         .map_err(|error| error.to_string())
     };
     let end = reader.duration_seconds();

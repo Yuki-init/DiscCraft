@@ -111,10 +111,15 @@ which computer builds it).
 - **Installed RAM**
 - **Transcodes at a time**: Automatic (number of processor cores) or a specific number. Builds and "Transcode Now"
   convert multiple titles simultaneously, using memory for each conversion; reduce the number if you want to leave
-  memory for other applications. Of videos in H.264, HEVC, VP8, VP9 and AV1, no more than eight are converted at a time,
-  as more take longer. H.264 that the processor makes for a Blu-ray in one pass is converted in stretches when
-  the clip is 20 seconds or longer: as many at a time as this number, up to eight (about 0.7 GB of memory each for 1080p),
-  and in no more than half of the installed memory.
+  memory for other applications. On Automatic, videos in H.264, HEVC, VP8, VP9 and AV1 are converted for a DVD one at a
+  time for every eight threads of the processor, at least two and no more than eight, as more take longer; choose a number,
+  and it is that many, up to eight. Of any video, no more are converted at a time than fit in half of the installed memory and in three
+  quarters of what is free when the conversion starts. H.264 that the processor makes for a Blu-ray in one pass is
+  converted in stretches when the clip is 20 seconds or longer: one at a time for every four threads, up to this number
+  and up to eight (about 0.7 GB of memory each for 1080p). With fewer than eight threads, or with 1 here, the clip is
+  converted in one piece. The other clips of a title (shorter ones, and those in two passes) are converted several at a
+  time, as many as there would be stretches. While DiscCraft converts, Windows gives DiscCraft's window and what plays in it
+  the processor first, and the other programs too, unless something plays in DiscCraft.
 - **Use the hardware encoder for HD H.264** (Windows. Selectable only when a graphics card encoder is found. Off by
   default): Encodes Blu-ray 1080p and 720p H.264 using hardware instead of the processor. Interlaced H.264 (1080i, and
   an SD Blu-ray's 480i and 576i) is encoded by hardware only on an NVIDIA graphics card that can encode fields (the

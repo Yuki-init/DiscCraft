@@ -628,6 +628,17 @@ fn motion_cache_key(
     {
         "side bars".hash(&mut hasher);
     }
+    // M6.1096: a background of HDR or wide colours was drawn as an ordinary film's.
+    if let MenuBackground::Video { asset, .. } = &menu.background
+        && let Some(asset) = context.project.assets.get(asset)
+        && disccraft_transcode::has_wide_colours(&asset.media_file())
+    {
+        "wide colours".hash(&mut hasher);
+        // M6.1123: the brightest parts of an HDR film of more light than most were white.
+        if disccraft_transcode::is_bright_film(&asset.media_file()) {
+            "bright film".hash(&mut hasher);
+        }
+    }
     // M6.838: a background's first picture was the one before its file's cut.
     if let MenuBackground::Video { asset, .. } = &menu.background
         && let Some(asset) = context.project.assets.get(asset)
@@ -669,6 +680,19 @@ fn hash_button_videos(
     let seconds = menu.motion_seconds().unwrap_or(u32::MAX);
     for thumbnail in menu_thumbnails(project, menu) {
         let source = &thumbnail.source;
+        // M6.1096: a picture of HDR or wide colours was drawn as an ordinary film's (also one that does not move).
+        let wide = |asset: &disccraft_project::Asset| {
+            disccraft_transcode::has_wide_colours(&asset.media_file())
+        };
+        if project.assets.get(&source.asset).is_some_and(wide) {
+            (thumbnail.button, "wide colours").hash(hasher);
+        }
+        let bright = |asset: &disccraft_project::Asset| {
+            disccraft_transcode::is_bright_film(&asset.media_file())
+        };
+        if project.assets.get(&source.asset).is_some_and(bright) {
+            (thumbnail.button, "bright film").hash(hasher);
+        }
         // M6.863: a button's video was the timeline's first whatever clip plays at the chapter, from its file's head.
         let before = source.on_timeline.and_then(|(timeline, time)| {
             let first = project.timeline(timeline)?.video;

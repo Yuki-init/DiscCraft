@@ -216,6 +216,20 @@ pub fn render_disc_menu(
     render(project, menu, pictures)
 }
 
+/// M6.1098: the size at which the picture of the video thumbnail of `button` is drawn in a menu of `project`; none when nothing
+/// of it is seen. A picture that is made so large ahead ([`fitted_thumbnail`]) gives the same menu and takes less room.
+#[must_use]
+pub fn thumbnail_size(project: &Project, button: &disccraft_project::Button) -> Option<(u16, u16)> {
+    draw::thumbnail_size(button, frame_size(&project.settings)).map(|(_, size)| size)
+}
+
+/// M6.1098: the pixels (RGB24) of `picture` at `size` ([`thumbnail_size`]), as the menu is drawn with it; none when its size
+/// does not match its bytes.
+#[must_use]
+pub fn fitted_thumbnail(picture: &ThumbnailPicture<'_>, size: (u16, u16)) -> Option<Vec<u8>> {
+    draw::scale_thumbnail(picture, size)
+}
+
 /// Renders a menu for an editor like [`render_menu_preview`], with `pictures`.
 ///
 /// # Errors
@@ -2688,6 +2702,72 @@ mod tests {
             x0 >= 270 && x1 < 330 && y0 >= 130 && y1 < 330,
             "{x0}..{x1} x {y0}..{y1}"
         );
+        Ok(())
+    }
+
+    /// M6.1098: a picture that was made as large as it is drawn before gives the menu it gives itself: upright, partly outside
+    /// the frame, and turned.
+    #[test]
+    fn a_fitted_thumbnail_is_drawn_as_the_picture_itself() -> Result<(), Box<dyn Error>> {
+        let mut project = Project::default();
+        let menu_id = project.add_menu(None)?;
+        let places = [(40, 30, 0), (620, 390, 0), (300, 200, 20)];
+        for (x, y, angle) in places {
+            let (w, h) = (150, 115);
+            let link = disccraft_project::Link::NotSet;
+            let number = project.add_button(menu_id, String::new(), None, link)?;
+            let menu = project.menu_mut(menu_id).ok_or("menu")?;
+            let button = menu.buttons.get_mut(number).ok_or("button")?;
+            button.rect = Rect { x, y, w, h };
+            button.thumbnail = Some(disccraft_project::ThumbnailArea::WHOLE);
+            button.orientation.angle = angle;
+        }
+        let menu = project.menu(menu_id).ok_or("menu")?.clone();
+        let (width, height) = (333_usize, 211_usize);
+        let rgb: Vec<u8> = (0..width * height * 3)
+            .map(|at| ((at * 7919) ^ (at >> 5)) as u8)
+            .collect();
+        let sizes: Vec<(u16, u16)> = menu
+            .buttons
+            .iter()
+            .filter_map(|button| super::thumbnail_size(&project, button))
+            .collect();
+        assert_eq!(sizes, [(150, 115), (100, 90), (150, 115)]);
+        let whole: Vec<super::ThumbnailPicture<'_>> = (0..places.len())
+            .map(|button| super::ThumbnailPicture {
+                button,
+                rgb: &rgb,
+                width,
+                height,
+            })
+            .collect();
+        let made: Option<Vec<Vec<u8>>> = whole
+            .iter()
+            .zip(&sizes)
+            .map(|(picture, size)| super::fitted_thumbnail(picture, *size))
+            .collect();
+        let made = made.ok_or("fitted")?;
+        let fitted: Vec<super::ThumbnailPicture<'_>> = made
+            .iter()
+            .zip(&sizes)
+            .enumerate()
+            .map(|(button, (rgb, (w, h)))| super::ThumbnailPicture {
+                button,
+                rgb,
+                width: usize::from(*w),
+                height: usize::from(*h),
+            })
+            .collect();
+        let draw = |thumbnails: &[super::ThumbnailPicture<'_>]| {
+            let background = None;
+            let pictures = super::MenuPictures {
+                background,
+                thumbnails,
+            };
+            super::render_disc_menu(&project, &menu, pictures).map(|drawn| drawn.rgb)
+        };
+        let shown = draw(&whole)?;
+        assert!(shown == draw(&fitted)? && shown != draw(&[])?);
         Ok(())
     }
 

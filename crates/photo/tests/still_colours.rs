@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use craft_cms::Builtin;
 use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, encode};
 use disccraft_photo::{
-    Image8, OwnStill, load_image, load_menu_background, own_still, picture_size, small_picture,
+    Image8, OwnStill, WideColours, is_heif_of_other_light, load_image, load_menu_background,
+    own_still, picture_size, small_picture,
 };
 use disccraft_test_support::TempDir;
 
@@ -638,4 +639,99 @@ fn a_png_s_numbers_for_its_colours_count() {
             }
         }
     }
+}
+
+/// The colours of `many_colours.avif`, 6 x 4 squares of 32 pixels: twelve greys from black to white, and these.
+const MANY: [[f32; 3]; 12] = [
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+    [1.0, 1.0, 0.0],
+    [0.0, 1.0, 1.0],
+    [1.0, 0.0, 1.0],
+    [0.75, 0.5, 0.4],
+    [0.5, 0.35, 0.25],
+    [0.2, 0.4, 0.7],
+    [0.8, 0.65, 0.55],
+    [0.35, 0.6, 0.3],
+    [0.15, 0.15, 0.25],
+];
+
+/// M6.1096: a still that gives its colours by a video's code points has those of a film with the same ones and the same
+/// numbers ([`WideColours`], which films go through too): HDR (it was cut off at the reference white), wide colours, and
+/// BT.709's curve, which is none of an ordinary film's (a HEIC or an AVIF picture was shown brighter by it: 62 for 46).
+/// What was made of one that looked otherwise is made again.
+#[test]
+fn a_still_has_the_colours_of_a_film() {
+    use filmcraft_color::{ColorInfo, Primaries, Transfer};
+    let greys = (0..12_u8).map(|grey| [f32::from(grey) / 11.0; 3]);
+    let numbers: Vec<[f32; 3]> = greys.chain(MANY).collect();
+    let avif = std::fs::read(data("many_colours.avif")).unwrap();
+    let codes = avif.windows(4).position(|kind| kind == b"nclx").unwrap() + 4;
+    let dir = TempDir::new("photo-as-a-film").unwrap();
+    let bt709 = (1, Primaries::Bt709);
+    let bt2020 = (9, Primaries::Bt2020);
+    let p3 = (12, Primaries::P3D65);
+    for ((code, primaries), (curve, transfer), anew) in [
+        (bt709, (1, Transfer::Bt709), true),
+        (bt709, (13, Transfer::Srgb), false),
+        ((6, Primaries::Bt601_525), (6, Transfer::Bt709), true),
+        (bt2020, (14, Transfer::Bt709), true),
+        (p3, (13, Transfer::Srgb), false),
+        (bt2020, (16, Transfer::Pq), true),
+        (p3, (16, Transfer::Pq), true),
+        (bt2020, (18, Transfer::Hlg), true),
+        (p3, (18, Transfer::Hlg), true),
+    ] {
+        let film = WideColours::of(ColorInfo {
+            primaries,
+            transfer,
+            ..ColorInfo::SRGB_FULL
+        });
+        let shown = |numbers| film.as_ref().map_or(numbers, |film| film.shown(numbers));
+        let own: Vec<[f32; 3]> = numbers
+            .iter()
+            .map(|n| shown(*n).map(|n| n * 255.0))
+            .collect();
+        let what = format!("{code}/{curve}");
+        // (Its numbers are of 10 bits, and a coded picture's.)
+        let mut noted = avif.clone();
+        noted[codes..codes + 4].copy_from_slice(&[0, code, 0, curve]);
+        let path = file(&dir, &format!("{code}-{curve}.avif"), &noted);
+        assert_eq!(is_heif_of_other_light(&path), anew, "{what}");
+        let image = load_image(&path).unwrap();
+        assert_eq!((image.width, image.height), (192, 128));
+        for (at, own) in own.iter().enumerate() {
+            let (x, y) = (at % 6 * 32 + 16, at / 6 * 32 + 16);
+            let pixel = &image.rgba[(y * 192 + x) * 4..][..4];
+            let near = own
+                .iter()
+                .zip(pixel)
+                .all(|(own, got)| (own - f32::from(*got)).abs() < 3.0);
+            assert!(
+                near && pixel[3] == 255,
+                "{what}: {pixel:?} for {own:?}, colour {at}"
+            );
+        }
+        // A PNG's, of 8 bits (its light by BT.709's curve and those like it are its numbers already, M6.1081).
+        let eight = |numbers: &[f32; 3]| numbers.map(|number| (number * 255.0).round() as u8);
+        let stored: Vec<[u8; 3]> = numbers.iter().map(eight).collect();
+        let png = png_with(&stored, &[(b"cICP", vec![code, curve, 0, 1])]);
+        let image = load_image(&file(&dir, &format!("{code}-{curve}.png"), &png)).unwrap();
+        for (stored, pixel) in stored.iter().zip(image.rgba.as_chunks::<4>().0) {
+            let own = shown(stored.map(|number| f32::from(number) / 255.0)).map(|n| n * 255.0);
+            let near = own
+                .iter()
+                .zip(pixel)
+                .all(|(own, got)| (own - f32::from(*got)).abs() < 1.5);
+            assert!(near, "{what}: {pixel:?} for {own:?}");
+        }
+    }
+    // One with a profile goes by that, and a file cut short says nothing.
+    assert!(!is_heif_of_other_light(&data("four_colours.heic")));
+    assert!(!is_heif_of_other_light(&file(
+        &dir,
+        "cut.avif",
+        &avif[..codes]
+    )));
 }

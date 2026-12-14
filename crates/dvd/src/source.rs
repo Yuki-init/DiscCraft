@@ -140,7 +140,20 @@ pub(crate) fn load_title(
 
     validate_video(&video, standard)?;
     let first_pts = first_pts(&video)?;
-    let chapter_starts = cell_starts(timeline)?;
+    let mut chapter_starts = cell_starts(timeline)?;
+    let gops = gop_times(&video, first_pts);
+    if project.settings.kind == disccraft_project::DiscKind::Dvd {
+        // M6.1117: a GOP for each, also for two that are nearest to one.
+        chapter_starts =
+            crate::close_chapters::on_their_own(&gops, &chapter_starts).ok_or_else(|| {
+                DvdError::Invalid(format!(
+                    "timeline \"{}\" has {} chapters and its video only {} places where one can start: remove some",
+                    timeline.name,
+                    chapter_starts.len(),
+                    gops.len()
+                ))
+            })?;
+    }
     let layer_break = match crate::prepare::layer_break_time(project, timeline) {
         Some(time) => {
             // The frame's own time, where the transcode started a GOP for it.
@@ -153,8 +166,7 @@ pub(crate) fn load_title(
                 )));
             }
             Some(at_chapters_gop(
-                &video,
-                first_pts,
+                &gops,
                 &chapter_starts,
                 frame_time_27m(frame, standard),
             ))
@@ -753,19 +765,25 @@ fn first_pts(video: &VideoStream) -> Result<i64, DvdError> {
         .ok_or_else(|| DvdError::Invalid("video has no pictures".to_string()))
 }
 
-/// The layer break at `time`, or the chapter it takes the GOP of (M6.867): video that goes on the disc as it is may have
-/// no GOP of its own between the two, and two cells cannot start at one.
-fn at_chapters_gop(video: &VideoStream, first_pts: i64, chapters: &[i64], time: i64) -> i64 {
+/// When the GOPs of `video` are shown, counted from `first_pts` (27 MHz).
+fn gop_times(video: &VideoStream, first_pts: i64) -> Vec<i64> {
     let mut gops: Vec<i64> = Vec::new();
     for picture in &video.pictures {
+        let time = picture.pts.saturating_sub(first_pts);
         match gops.last_mut() {
-            Some(start) if !picture.gop_start => *start = picture.pts.min(*start),
-            _ => gops.push(picture.pts),
+            Some(start) if !picture.gop_start => *start = time.min(*start),
+            _ => gops.push(time),
         }
     }
+    gops
+}
+
+/// The layer break at `time`, or the chapter it takes the GOP of (M6.867): video that goes on the disc as it is may have
+/// no GOP of its own between the two (`gops`, [`gop_times`]), and two cells cannot start at one.
+fn at_chapters_gop(gops: &[i64], chapters: &[i64], time: i64) -> i64 {
     // (The first of equally near ones, as the multiplexer picks it.)
     let nearest = |time: i64| {
-        let away = |gop: &i64| gop.saturating_sub(first_pts).saturating_sub(time).abs();
+        let away = |gop: &i64| gop.saturating_sub(time).abs();
         gops.iter().copied().min_by_key(away)
     };
     let taken = nearest(time);
@@ -1514,7 +1532,7 @@ mod audio_end_tests {
 
 #[cfg(test)]
 mod layer_break_tests {
-    use super::{START_DTS, at_chapters_gop, with_layer_break};
+    use super::{START_DTS, at_chapters_gop, gop_times, with_layer_break};
     use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
     use disccraft_project::VideoStandard;
 
@@ -1548,7 +1566,8 @@ mod layer_break_tests {
         let frame = |frame: i64| frame * 900_900;
         let chapters = [0, frame(13)];
         // The GOPs start at 0, 15, 30 and 45.
-        let placed = |at: i64| at_chapters_gop(&video, first, &chapters, frame(at)) / 900_900;
+        let gops = gop_times(&video, first);
+        let placed = |at: i64| at_chapters_gop(&gops, &chapters, frame(at)) / 900_900;
         assert_eq!([placed(2), placed(16), placed(22)], [0, 13, 13]);
         assert_eq!([placed(23), placed(30), placed(50)], [23, 30, 50]);
         Ok(())

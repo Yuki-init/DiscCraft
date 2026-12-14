@@ -78,7 +78,7 @@ pub(crate) fn convert_placed(
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()?;
-    let rgba = frame.to_rgba8();
+    let rgba = crate::colour_table::rgba(frame);
     match converter.convert(&rgba, (frame.width, frame.height), (width, height), bt709) {
         Ok(packed) => place(&packed, (x, y, width, height), output).or_else(|| {
             FAILED.store(true, Ordering::Relaxed);

@@ -99,6 +99,20 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
             ),
         ));
     }
+    // M6.1117: chapters nearer to each other than Encore has any.
+    for (timeline, chapter, apart) in disccraft_dvd::close_chapters(project) {
+        problems.push(warning(
+            "chaptersClose",
+            format!(
+                "timeline {} chapters {} and {chapter} are less than half a second apart (frames: {apart})",
+                timeline.0,
+                chapter - 1
+            ),
+        ));
+    }
+    // (And those of them that take the GOP beside theirs in video that goes on the disc as it is.)
+    let moved = disccraft_dvd::chapters_moved(project).into_iter();
+    problems.extend(moved.map(|moved| warning(moved.code, moved.message())));
     for stop in &stops {
         let message = stop.message();
         let known = problems
@@ -151,7 +165,7 @@ pub(crate) fn warning(code: &str, message: String) -> Problem {
 #[cfg(test)]
 mod tests {
     use super::{check_project, usage};
-    use disccraft_project::{DiscKind, Link, Problem, Project, Severity};
+    use disccraft_project::{DiscKind, Link, Problem, Project, Severity, Tick, VideoStandard};
     use std::error::Error;
     use std::path::Path;
 
@@ -230,6 +244,46 @@ mod tests {
         assert!(!errors(&project).iter().any(|code| code == "tooManyTitles"));
         project.settings.kind = DiscKind::Dvd;
         assert!(errors(&project).iter().any(|code| code == "tooManyTitles"));
+        Ok(())
+    }
+
+    /// M6.1117: chapters nearer to each other than Encore has any on a DVD (15 frames on an NTSC one, 12 on a PAL one) are
+    /// pointed out, not of a Blu-ray.
+    #[test]
+    fn chapters_close_to_each_other_are_pointed_out() -> Result<(), Box<dyn Error>> {
+        for (standard, least) in [(VideoStandard::Ntsc, 15), (VideoStandard::Pal, 12)] {
+            let mut project = Project::default();
+            project.settings.standard = standard;
+            let rate = project.settings.frame_rate();
+            let asset = project.add_asset(Path::new("movie.mp4"))?;
+            let timeline = project.add_timeline(asset, None)?;
+            // Each as far behind the one before: just enough, a frame less, and a frame.
+            let mut frame = 0;
+            for apart in [least, least - 1, least, 1] {
+                frame += apart;
+                project.add_chapter(timeline, rate.tick_of(frame), None)?;
+            }
+            let said = |project: &Project| -> Vec<String> {
+                let close = check_project(project).into_iter();
+                let close = close.filter(|problem| problem.code == "chaptersClose");
+                close.map(|problem| problem.message).collect()
+            };
+            // (A file's own chapters can be within one frame.)
+            let last = Tick(rate.tick_of(frame).0 + 1_000);
+            project.add_chapter(timeline, last, None)?;
+            let name = format!("timeline {} chapters", timeline.0);
+            let near = "are less than half a second apart";
+            let expected = [
+                format!("{name} 2 and 3 {near} (frames: {})", least - 1),
+                format!("{name} 4 and 5 {near} (frames: 1)"),
+                format!("{name} 5 and 6 {near} (frames: 0)"),
+            ];
+            assert_eq!(said(&project), expected, "{standard:?}");
+            let problems = check_project(&project);
+            assert!(has_warning_code(&problems, "chaptersClose"));
+            project.settings.kind = DiscKind::BluRay;
+            assert!(said(&project).is_empty(), "{standard:?}");
+        }
         Ok(())
     }
 

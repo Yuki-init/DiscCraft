@@ -35,11 +35,15 @@ mod reduced;
 mod still;
 mod svg;
 pub mod taps;
+mod wide_colours;
 mod write;
 
 pub use reduced::{LARGE_PICTURE, ReducedPicture, reduced_picture, small_picture};
-pub use still::{OwnStill, Turn, is_flat_picture, is_turned_png, own_still};
+pub use still::{
+    OwnStill, Turn, is_flat_picture, is_heif_of_other_light, is_turned_png, own_still,
+};
 pub use svg::{is_svg, render_svg_fill, render_svg_fit};
+pub use wide_colours::{WideColours, brighter_light};
 pub use write::{
     MaskedGroup, PsdAdditions, PsdAntialias, PsdButtonAddition, PsdCaps, PsdCharStyle, PsdLayer,
     PsdScript, PsdShadow, PsdText, PsdTextAlign, SetPlace, page_group_name, write_layered_psd,

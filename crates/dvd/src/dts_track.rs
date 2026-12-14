@@ -9,7 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use disccraft_project::{AudioTrack, DiscKind, Project, VideoStandard};
-use disccraft_transcode::{DtsClip, DtsSound, SoundMoved, dts_sound};
+use disccraft_transcode::{DtsSound, SoundClip, SoundMoved, dts_sound};
 
 use crate::DvdError;
 use crate::prepare::{PreparedAudio, audio_cache_key, part_number};
@@ -35,7 +35,7 @@ pub fn disc_dts(path: &Path, stream: u32) -> Option<DtsSound> {
 
 /// The sound stream that a clip of the file at `path` plays on a track of stream `stream`: a file with fewer streams
 /// plays its first.
-fn clip_stream(path: &Path, stream: u32) -> usize {
+pub(crate) fn clip_stream(path: &Path, stream: u32) -> usize {
     let stream = stream as usize;
     if stream == 0 || disccraft_transcode::audio_stream_count(path) > stream {
         stream
@@ -45,7 +45,7 @@ fn clip_stream(path: &Path, stream: u32) -> usize {
 }
 
 /// The files of `track`'s clips, in their order.
-fn files(project: &Project, track: &AudioTrack) -> Option<Vec<PathBuf>> {
+pub(crate) fn files(project: &Project, track: &AudioTrack) -> Option<Vec<PathBuf>> {
     let clips = track.clips();
     let files = clips.iter().map(|(_, clip)| {
         let asset = project.assets.get(&clip.asset)?;
@@ -100,6 +100,37 @@ pub(crate) fn prepared(
     {
         return Ok(PreparedAudio::Dts(path.clone()));
     }
+    let write = |clips: &[SoundClip<'_>], out: &Path| {
+        disccraft_transcode::write_dts(clips, out)
+            .map_err(|err| DvdError::Unsupported(format!("DTS sound: {err}")))
+    };
+    let (path, delay) = taken_out(project, track, &files, cache_dir, (DTS, &write))?;
+    Ok(PreparedAudio::DelayedDts { path, delay })
+}
+
+/// How the sound that is taken out of its files is named in the cache: what its name is made of besides its clips, what it
+/// starts with, and its extension.
+pub(crate) type Named = (&'static str, &'static str, &'static str);
+
+/// The DTS.
+const DTS: Named = ("dts 3", "dtsseq", "dts");
+
+/// Writes parts of sound ([`taken_out`]) to a file, and tells how long after the start the first frame is heard (90 kHz).
+pub(crate) type WriteClips<'a> = &'a dyn Fn(&[SoundClip<'_>], &Path) -> Result<i64, DvdError>;
+
+/// The frames of `track`, whose clips are of `files`, written by `write` into a file of `cache_dir` that its clips name (once:
+/// a finished one is reused), and how long after the title's start the first is heard (27 MHz).
+///
+/// # Errors
+///
+/// What `write` says, and I/O errors.
+pub(crate) fn taken_out(
+    project: &Project,
+    track: &AudioTrack,
+    files: &[PathBuf],
+    cache_dir: &Path,
+    ((mark, name, extension), write): (Named, WriteClips<'_>),
+) -> Result<(PathBuf, i64), DvdError> {
     // A frame of the disc in ticks of 90 kHz.
     let frame = match project.settings.standard {
         VideoStandard::Ntsc => 3003,
@@ -107,7 +138,7 @@ pub(crate) fn prepared(
     };
     let time = |frames: u32| i64::from(frames) * frame;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    "dts 1".hash(&mut hasher);
+    mark.hash(&mut hasher);
     // M6.1070: beside pictures that close up on the disc, it is moved with them.
     let moved: Vec<_> = files
         .iter()
@@ -120,8 +151,8 @@ pub(crate) fn prepared(
         })
         .collect();
     let mut clips = Vec::with_capacity(files.len());
-    for (((_, clip), path), moved) in track.clips().iter().zip(&files).zip(&moved) {
-        let part = DtsClip {
+    for (((_, clip), path), moved) in track.clips().iter().zip(files).zip(&moved) {
+        let part = SoundClip {
             path,
             stream: clip_stream(path, track.stream),
             at: time(clip.start),
@@ -133,8 +164,8 @@ pub(crate) fn prepared(
         (key, part.stream, part.at, part.from, part.to).hash(&mut hasher);
         clips.push(part);
     }
-    let key = format!("dtsseq{:016x}", hasher.finish());
-    let out = crate::cache::file(cache_dir, &format!("{key}.dts"));
+    let key = format!("{name}{:016x}", hasher.finish());
+    let out = crate::cache::file(cache_dir, &format!("{key}.{extension}"));
     // How long after the title's start its first frame is heard (90 kHz).
     let marker = crate::cache::file(cache_dir, &format!("{key}.ok"));
     let known = fs::read_to_string(&marker).ok();
@@ -143,18 +174,15 @@ pub(crate) fn prepared(
         Some(delay) => delay,
         None => {
             fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
-            let part = crate::cache::file(cache_dir, &format!("{key}.{}.dts.part", part_number()));
-            let delay = disccraft_transcode::write_dts(&clips, &part).map_err(|err| {
+            let part = format!("{key}.{}.{extension}.part", part_number());
+            let part = crate::cache::file(cache_dir, &part);
+            let delay = write(&clips, &part).inspect_err(|_| {
                 fs::remove_file(&part).unwrap_or(());
-                DvdError::Unsupported(format!("DTS sound: {err}"))
             })?;
             fs::rename(&part, &out).map_err(|err| crate::io_error(&part, err))?;
             fs::write(&marker, delay.to_string()).map_err(|err| crate::io_error(&marker, err))?;
             delay
         }
     };
-    Ok(PreparedAudio::DelayedDts {
-        path: out,
-        delay: delay.saturating_mul(300),
-    })
+    Ok((out, delay.saturating_mul(300)))
 }

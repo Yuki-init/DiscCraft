@@ -86,8 +86,10 @@ fn for_a_dvd(
     transcode_video(clip, out, &options, progress)
 }
 
-/// Eight conversions held at a picture of theirs; the ninth does not begin, and is stopped as it waits.
+/// Eight conversions held at a picture of theirs, where more are asked for at a time; the ninth does not begin, and is stopped
+/// as it waits.
 fn no_more_than_eight_at_a_time(clip: &Path, dir: &Path) {
+    disccraft_transcode::hd::set_encodes_at_a_time(20);
     let (begun, begins) = mpsc::channel();
     let (ended, ends) = mpsc::channel();
     let mut held = Vec::new();

@@ -405,8 +405,13 @@ fn the_computer_stays_awake_for_a_job() {
     use disccraft_platform::Awake;
     let mut window = Window::new();
     let awake = |window: &Window| window.app.progress_watch.awake;
+    // M6.1054: its threads come after the window's and the other programs' for as long.
+    let gives_way = |window: &Window| window.app.progress_watch.gives_way;
     let _ = window.settle();
-    assert_eq!(awake(&window), Awake::No);
+    assert_eq!(
+        (awake(&window), gives_way(&window)),
+        (Awake::No, (false, false))
+    );
 
     let (end, ends) = std::sync::mpsc::channel::<()>();
     let options = disccraft_build::BuildOptions {
@@ -425,13 +430,20 @@ fn the_computer_stays_awake_for_a_job() {
     };
     window.app.transcode_job.start(project, options, job, true);
     let _ = window.settle();
-    assert_eq!(awake(&window), Awake::Working);
+    assert_eq!(
+        (awake(&window), gives_way(&window)),
+        (Awake::Working, (true, true))
+    );
     let _ = window.hidden_pass();
-    assert_eq!(awake(&window), Awake::Working);
+    assert_eq!(
+        (awake(&window), gives_way(&window)),
+        (Awake::Working, (true, true))
+    );
     end.send(()).unwrap();
     for _ in 0..200 {
         let _ = window.hidden_pass();
         if awake(&window) == Awake::No {
+            assert_eq!(gives_way(&window), (false, false));
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));

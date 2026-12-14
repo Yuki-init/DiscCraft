@@ -464,7 +464,8 @@ mod tests {
     )]
 
     use super::*;
-    use crate::dts::{DtsClip, dts_seconds, dts_sound, write_dts};
+    use crate::SoundClip;
+    use crate::dts::{dts_seconds, dts_sound, write_dts};
     use disccraft_psmux::es::dts;
     use disccraft_test_support::TempDir;
     use std::path::PathBuf;
@@ -620,7 +621,7 @@ mod tests {
             let seconds = dts_seconds(&path).unwrap();
             let expected = at as f64 / 90_000.0 + 94.0 * 512.0 / 48_000.0;
             assert!((seconds - expected).abs() < 1e-4, "{name}: {seconds}");
-            let clip = DtsClip {
+            let clip = SoundClip {
                 path: &path,
                 stream: 0,
                 at: 0,
@@ -705,7 +706,7 @@ mod tests {
                 (seconds - 94.0 * 512.0 / 48_000.0).abs() < 1e-4,
                 "{seconds}"
             );
-            let clip = DtsClip {
+            let clip = SoundClip {
                 path: &path,
                 stream: 0,
                 at: 0,

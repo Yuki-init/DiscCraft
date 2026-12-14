@@ -15,6 +15,7 @@ const REQUIRED_KEYS: &[&str] = &["author", "source", "license"];
 
 /// ArtCraft's allowlist (storytold/craft-contrib `standards/licences.md`, AGENTS.md rule 4), with MPL-2.0 for what is
 /// used unmodified and the public-domain reference DiscCraft's records spelt before (`LicenseRef-PublicDomain`).
+/// `MIT-open-group`, `HPND` and `X11` are DiscCraft's own addition, for the window libraries of the Linux packages.
 const ALLOWED_LICENSES: &[&str] = &[
     "ISC",
     "MIT",
@@ -36,6 +37,9 @@ const ALLOWED_LICENSES: &[&str] = &[
     "OFL-1.1",
     "Ubuntu-font-1.0",
     "Bitstream-Vera",
+    "MIT-open-group",
+    "HPND",
+    "X11",
     "LicenseRef-Public-Domain",
     "MPL-2.0",
     "LicenseRef-PublicDomain",

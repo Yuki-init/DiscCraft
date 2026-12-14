@@ -8,6 +8,9 @@
 //! end of the title), was off by as much. The last picture before such a place is shown for longer, or there is one less.
 //!
 //! M6.1104: Dolby Digital goes on as it is over a pause, too, with silent frames for as long as it lasts: it was converted.
+//!
+//! M6.1130: every kind of sound, on both discs, for recordings that are a little or far apart or on each other: LPCM was
+//! played without the gaps.
 //! ffmpeg makes the recordings (skipped without it).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -60,7 +63,7 @@ fn joined(ffmpeg: &Path, dir: &Path, codec: &str, apart: Option<f64>) -> PathBuf
         let video: Vec<&str> = video.split(' ').collect();
         run(ffmpeg, &[&inputs[..], &video, &sound, &out].concat());
     }
-    let name = apart.map_or("next".to_string(), |apart| format!("{apart:.3}"));
+    let name = apart.map_or("next".to_string(), |apart| format!("{apart:.4}"));
     let list = dir.join(format!("{codec}-{name}.txt"));
     let duration = apart.map_or(String::new(), |apart| {
         format!("duration {:.6}\n", length + apart)
@@ -156,18 +159,47 @@ fn monitor_is_white(monitor: &disccraft_transcode::FrameReader, time: f64) -> bo
 }
 
 #[test]
-fn joined_recordings_are_on_the_disc_as_the_timeline_has_them() {
+fn joined_recordings_are_on_the_dvd_as_the_timeline_has_them() {
+    let some = [None, Some(-seconds(1)), Some(0.02), Some(2.0)];
+    // (Frames of 32 ms: the distances at which their places are the farthest from their times, too.)
+    let many = [&some[..], &[Some(-0.011), Some(0.013)]].concat();
+    are_as_the_timeline_has_them(
+        DiscKind::Dvd,
+        &[
+            ("ac3", &many),
+            ("mp2", &some),
+            ("dca", &some),
+            ("pcm_s16be", &[None, Some(-0.02), Some(0.005), Some(2.0)]),
+        ],
+    );
+}
+
+#[test]
+fn joined_recordings_are_on_the_blu_ray_as_the_timeline_has_them() {
+    let some = &[Some(-seconds(1)), Some(2.0)];
+    are_as_the_timeline_has_them(
+        DiscKind::BluRay,
+        &[
+            ("ac3", some),
+            ("mp2", some),
+            ("dca", some),
+            ("pcm_s16be", some),
+        ],
+    );
+}
+
+/// That the titles of joined recordings, with each sound at each distance from one to the next of `cases`, have their tones
+/// beside their white pictures, whole and from the fourth recording on.
+fn are_as_the_timeline_has_them(kind: DiscKind, cases: &[(&str, &[Option<f64>])]) {
     let Some(ffmpeg) = ffmpeg() else {
         eprintln!("ffmpeg not found; skipping");
         return;
     };
-    let dir = TempDir::new("joined-by-copying").unwrap();
     // (M6.1070: DTS goes on a disc as it is, and a standard-definition Blu-ray has the same pictures.)
-    let (dvd, blu_ray) = (DiscKind::Dvd, DiscKind::BluRay);
-    let kinds = [("ac3", dvd), ("ac3", blu_ray), ("mp2", dvd)];
-    for (codec, kind) in kinds.into_iter().chain([("dca", dvd), ("dca", blu_ray)]) {
+    let dir = TempDir::new(&format!("joined-by-copying-{kind:?}")).unwrap();
+    for (codec, distances) in cases {
         // (A picture is 33 ms long.)
-        for apart in [None, Some(-seconds(1)), Some(0.02), Some(2.0)] {
+        for apart in distances.iter().copied() {
             let case = format!("{codec}, {kind:?}, {apart:?} apart");
             let mut project = Project::default();
             project.settings.kind = kind;
@@ -179,7 +211,7 @@ fn joined_recordings_are_on_the_disc_as_the_timeline_has_them() {
             let starts = white(&ffmpeg, &whole, &dir);
             assert_eq!(starts.len(), RECORDINGS, "{case}: {starts:?}");
 
-            if codec == "ac3" {
+            if *codec == "ac3" {
                 let one = dir.join("ac3.mpg");
                 assert!(is_not_converted(&ffmpeg, &whole, &one, &dir), "{case}");
             }
@@ -187,7 +219,7 @@ fn joined_recordings_are_on_the_disc_as_the_timeline_has_them() {
             // Each picture is there when the monitor shows it, and the title is as long as the timeline. (Whatever the
             // sound is.)
             let monitor = disccraft_transcode::FrameReader::open(&file).unwrap();
-            for start in starts.iter().filter(|_| codec == "ac3") {
+            for start in starts.iter().filter(|_| *codec == "ac3") {
                 let is_white = |pictures: f64| {
                     let time = seconds(*start) + pictures * seconds(1);
                     monitor_is_white(&monitor, time)
@@ -196,8 +228,10 @@ fn joined_recordings_are_on_the_disc_as_the_timeline_has_them() {
             }
             let length = seconds(whole.video.pictures.len());
             let due = match apart {
-                // (Its length is said by the count of its pictures.)
-                Some(apart) if apart < 0.0 => seconds(RECORDINGS * (PICTURES - 1) + 1),
+                // (The monitor counts its pictures, those on others too.)
+                Some(apart) if apart < 0.0 => {
+                    seconds(RECORDINGS * PICTURES) + (RECORDINGS - 1) as f64 * apart
+                }
                 _ => monitor.duration_seconds(),
             };
             assert!(
@@ -223,9 +257,16 @@ fn joined_recordings_are_on_the_disc_as_the_timeline_has_them() {
                 assert_eq!(found.len(), RECORDINGS - first, "{case}: {found:?}");
                 for (white, heard) in starts[first..].iter().zip(&found) {
                     let due = seconds(white - start);
-                    // Half a frame of Dolby Digital (a third of that of DTS), what is not told from a wrong time, and the decoder's 5 ms.
+                    // Half a frame of Dolby Digital (a third of that of DTS) and the decoder's 5 ms, half a frame of MPEG
+                    // audio; a packet of LPCM (10 ms: ffmpeg states its time that much late) and as much that is not told
+                    // from that; and what is not told from a wrong time.
+                    let most = match *codec {
+                        "ac3" | "dca" => 0.016 + 0.005,
+                        "mp2" => 0.012,
+                        _ => 0.010 + 0.013,
+                    };
                     assert!(
-                        (heard - due).abs() < 0.016 + 0.005 + 0.006,
+                        (heard - due).abs() < most + 0.006,
                         "{case}, from {first}: {heard} instead of {due}: {found:?}"
                     );
                 }

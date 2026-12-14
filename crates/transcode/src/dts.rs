@@ -11,32 +11,20 @@
 //! A DTS stream of a transport stream is not listed by the media reader. Those a disc carries are listed behind the
 //! streams it lists ([`crate::listed`]), so that the streams of projects made before keep their numbers.
 
-use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::fs::File;
+use std::io::{self, BufReader, Read};
+use std::path::Path;
 
-use craft_media::ReadSeekSource;
-use craft_media::isobmff;
-use craft_media::matroska::{self, OpenOptions};
 use craft_media::mpegts::{self, Codec, Kind, StreamId};
 use disccraft_psmux::es::DtsForm;
 use disccraft_psmux::es::dts::{self, Cores};
 
 use crate::TranscodeError;
-use crate::coded_words::{Unpacked, Words};
-use crate::near_units::NearUnits;
-use crate::placed_sound::{FrameLength, runs};
+use crate::placed_sound::FrameLength;
+use crate::taken_frames::{
+    CHUNK, Coding, Pieces, SECOND, SoundClip, Stream, in_matroska, in_mp4, in_stream,
+};
 use crate::undecoded::listed_sound;
-
-/// How many pieces (samples, packets) of a stream are looked at for its first core frame.
-const TRIED: usize = 16;
-/// The bytes of a DTS file read at a time.
-const CHUNK: usize = 1 << 20;
-/// The 90 kHz clock's ticks in a second.
-const SECOND: i64 = 90_000;
-/// The most silent frames written in a row: more than a day of them.
-const MOST_SILENT: i64 = 10_000_000;
 
 /// The DTS sound of a stream, by its first core frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,126 +97,31 @@ impl DtsSound {
     }
 }
 
-/// A DTS stream in its file.
-struct Stream {
-    /// How many pieces it has.
-    count: usize,
-    /// When each is heard (90 kHz from the file's start); `None`: after the one before.
-    times: Vec<Option<i64>>,
-    /// When the first one is, if it names no time.
-    starts: i64,
-    /// The first one that is heard (an edit list hides those before it).
-    heard: usize,
-    pieces: Pieces,
-}
+impl Coding for Cores {
+    type Form = DtsForm;
+    const NAME: &'static str = "DTS";
 
-/// Where the pieces of a stream are.
-enum Pieces {
-    /// A DTS file, or the part of a WAV that is one (M6.1073), read in chunks.
-    Raw {
-        file: File,
-        start: u64,
-        end: u64,
-        /// How its bits stand, when it is not the plain stream.
-        words: Option<Words>,
-    },
-    /// The samples of an MKV or an MP4 file, each behind the same bytes some Matroska files leave out.
-    Samples {
-        file: File,
-        places: Vec<(u64, u32)>,
-        prefix: Vec<u8>,
-    },
-    /// The units of a stream of a transport or program stream.
-    Units {
-        source: Box<ReadSeekSource<File>>,
-        file: Arc<mpegts::File>,
-        stream: usize,
-    },
-}
-
-/// Puts up to `size` bytes of `file` from `at` on behind those of `bytes`.
-fn append(file: &mut File, at: u64, size: u64, bytes: &mut Vec<u8>) -> io::Result<()> {
-    let _ = file.seek(SeekFrom::Start(at))?;
-    let _ = file.take(size).read_to_end(bytes)?;
-    Ok(())
-}
-
-impl Stream {
-    /// Reads the pieces that `wanted` names by their numbers, in order, and gives each to `take`, until it says to stop.
-    fn read(
-        &mut self,
-        mut wanted: impl Iterator<Item = usize>,
-        mut take: impl FnMut(usize, &[u8]) -> io::Result<bool>,
-    ) -> io::Result<()> {
-        let mut bytes = Vec::new();
-        match &mut self.pieces {
-            Pieces::Raw {
-                file,
-                start,
-                end,
-                words,
-            } => {
-                let mut unpacked = words.map(Unpacked::new);
-                let mut own = Vec::new();
-                for piece in wanted {
-                    let at = (piece as u64).saturating_mul(CHUNK as u64);
-                    let at = at.saturating_add(*start);
-                    let size = end.saturating_sub(at).min(CHUNK as u64);
-                    bytes.clear();
-                    append(file, at, size, &mut bytes)?;
-                    if let Some(unpacked) = &mut unpacked {
-                        own.clear();
-                        unpacked.take(&bytes, at.saturating_add(size) >= *end, &mut own);
-                        std::mem::swap(&mut bytes, &mut own);
-                    }
-                    if !take(piece, &bytes)? {
-                        break;
-                    }
-                }
-            }
-            Pieces::Samples {
-                file,
-                places,
-                prefix,
-            } => {
-                for piece in wanted {
-                    let Some(&(at, size)) = places.get(piece) else {
-                        break;
-                    };
-                    bytes.clear();
-                    bytes.extend_from_slice(prefix);
-                    append(file, at, u64::from(size), &mut bytes)?;
-                    if !take(piece, &bytes)? {
-                        break;
-                    }
-                }
-            }
-            Pieces::Units {
-                source,
-                file,
-                stream,
-            } => {
-                let mut units = NearUnits::new(&**source, file, *stream);
-                // (A unit that cannot be read leaves a gap, as a lost packet does.)
-                while let Some(piece) = wanted.next()
-                    && take(piece, &units.read(piece).unwrap_or_default())?
-                {}
-            }
-        }
-        Ok(())
+    fn take(&mut self, piece: &[u8], time: Option<i64>) -> Vec<(Option<i64>, Vec<u8>)> {
+        Cores::take(self, piece, time)
     }
 
-    /// Its first core frame.
-    fn first_frame(&mut self) -> Option<Vec<u8>> {
-        let mut cores = Cores::default();
-        let mut first = None;
-        let looked = self.heard..self.count.min(self.heard.saturating_add(TRIED));
-        self.read(looked, |_, bytes| {
-            first = cores.take(bytes, None).into_iter().next();
-            Ok(first.is_none())
-        })
-        .ok()?;
-        first.map(|(_, frame)| frame)
+    fn form(frame: &[u8]) -> Option<DtsForm> {
+        dts::frame_form(frame).map(|(form, _)| form)
+    }
+
+    fn length(form: DtsForm) -> FrameLength {
+        FrameLength {
+            samples: i64::from(form.frame_samples),
+            rate: i64::from(form.sample_rate),
+        }
+    }
+
+    fn silent(frame: &[u8]) -> Option<Vec<u8>> {
+        dts::silent_frame(frame)
+    }
+
+    fn opened(path: &Path, stream: usize) -> Option<Stream> {
+        opened(path, stream)
     }
 }
 
@@ -288,7 +181,7 @@ fn dts_streams(path: &Path, container: Container) -> Option<Vec<Option<DtsSound>
         let streams = streams(path, container)?.into_iter();
         Some(
             streams
-                .map(|stream| DtsSound::of(&stream?.first_frame()?))
+                .map(|stream| DtsSound::of(&stream?.first_frame::<Cores>()?))
                 .collect(),
         )
     };
@@ -360,8 +253,9 @@ fn streams(path: &Path, container: Container) -> Option<Vec<Option<Stream>>> {
                 },
             })])
         }
-        Container::Matroska => in_matroska(path),
-        Container::Mp4 => in_mp4(path),
+        Container::Matroska => in_matroska(path, |coding| coding.starts_with("A_DTS")),
+        // (DTS there is often described as AAC: its first bytes tell.)
+        Container::Mp4 => in_mp4(path, crate::undecoded::is_dts),
         Container::Transport | Container::Program => {
             let (_, file) = crate::ts_index::open(path)?;
             let sounds = file.streams.iter().enumerate();
@@ -387,121 +281,6 @@ fn opened(path: &Path, stream: usize) -> Option<Stream> {
     let (_, file) = crate::ts_index::open(path)?;
     let is_it = |stream: &mpegts::Stream| matches!(stream.id, StreamId::Pid(id) if id == *pid);
     in_stream(path, &file, file.streams.iter().position(is_it)?)
-}
-
-/// Nanoseconds in the 90 kHz clock's ticks (the nearest one).
-fn in_90k(ns: i64) -> i64 {
-    let ticks = (i128::from(ns) * 9 + 50_000).div_euclid(100_000);
-    i64::try_from(ticks).unwrap_or(i64::MAX)
-}
-
-fn in_mp4(path: &Path) -> Option<Vec<Option<Stream>>> {
-    use crate::file_start::{mp4_ns, of_mp4, track_start};
-    let source = ReadSeekSource::new(File::open(path).ok()?).ok()?;
-    let file = isobmff::open(&source).ok()?;
-    let sounds = file
-        .tracks
-        .iter()
-        .enumerate()
-        .filter(|(_, track)| track.kind == isobmff::TrackKind::Audio);
-    let video = file
-        .track_of_kind(isobmff::TrackKind::Video)
-        .or_else(|| sounds.clone().next().map(|(number, _)| number))?;
-    let start = of_mp4(&file, video)?;
-    let streams = sounds.map(|(number, track)| {
-        // (DTS there is often described as AAC: its first bytes tell.)
-        let first = file.read_sample(&source, number, 0).ok()?;
-        if !crate::undecoded::is_dts(&first) {
-            return None;
-        }
-        let shown = track_start(track)?.checked_sub(track.edit_offset)?;
-        let heard = track
-            .samples
-            .iter()
-            .position(|sample| sample.pts.saturating_add(i64::from(sample.duration)) > shown)?;
-        let time = |pts: i64| {
-            let ns = mp4_ns(pts.checked_add(track.edit_offset)?, track.timescale)?;
-            Some(in_90k(ns.checked_sub(start)?))
-        };
-        let samples = track.samples.iter();
-        Some(Stream {
-            count: track.samples.len(),
-            times: samples.clone().map(|sample| time(sample.pts)).collect(),
-            starts: 0,
-            heard,
-            pieces: Pieces::Samples {
-                file: File::open(path).ok()?,
-                places: samples.map(|sample| (sample.offset, sample.size)).collect(),
-                prefix: Vec::new(),
-            },
-        })
-    });
-    Some(streams.collect())
-}
-
-/// [`in_mp4`] of a Matroska file.
-fn in_matroska(path: &Path) -> Option<Vec<Option<Stream>>> {
-    use crate::file_start::{matroska_ns, of_matroska};
-    let options = OpenOptions {
-        index: true,
-        verify_crc: false,
-        index_limit: None,
-    };
-    let source = ReadSeekSource::new(File::open(path).ok()?).ok()?;
-    let file = matroska::open_with(source, &options).ok()?;
-    let video = file
-        .track_of_kind(matroska::TrackKind::Video)
-        .or_else(|| file.track_of_kind(matroska::TrackKind::Audio))?;
-    let start = of_matroska(&file, video)?;
-    let sounds = file
-        .tracks
-        .iter()
-        .filter(|track| track.kind == matroska::TrackKind::Audio);
-    let streams = sounds.map(|track| {
-        if !track.codec_id.starts_with("A_DTS") || !track.frames_readable() {
-            return None;
-        }
-        let delay = i64::try_from(track.codec_delay_ns).ok()?;
-        // (The frames of one block have its time.)
-        let time = |sample: &matroska::Sample| {
-            let alone = sample.lace == 0;
-            let time = alone.then(|| matroska_ns(sample.pts, track.timebase))??;
-            Some(in_90k(time.checked_add(delay)?.checked_sub(start)?))
-        };
-        let samples = track.samples.iter();
-        Some(Stream {
-            count: track.samples.len(),
-            times: samples.clone().map(time).collect(),
-            starts: 0,
-            heard: 0,
-            pieces: Pieces::Samples {
-                file: File::open(path).ok()?,
-                places: samples.map(|sample| (sample.offset, sample.size)).collect(),
-                prefix: track.stripped_header().unwrap_or_default().to_vec(),
-            },
-        })
-    });
-    Some(streams.collect())
-}
-
-/// The stream `stream` of the index `file` of the transport or program stream at `path`.
-fn in_stream(path: &Path, file: &Arc<mpegts::File>, stream: usize) -> Option<Stream> {
-    let units = &file.streams.get(stream)?.units;
-    let start = crate::leading::video_start_90k(file)
-        .or_else(|| units.iter().find_map(|unit| unit.pts))
-        .unwrap_or(0);
-    let time = |unit: &mpegts::Unit| unit.pts?.checked_sub(start);
-    Some(Stream {
-        count: units.len(),
-        times: units.iter().map(time).collect(),
-        starts: 0,
-        heard: 0,
-        pieces: Pieces::Units {
-            source: Box::new(ReadSeekSource::new(File::open(path).ok()?).ok()?),
-            file: Arc::clone(file),
-            stream,
-        },
-    })
 }
 
 /// Whether the DTS file at `path` is core frames of one form one after another and nothing else, as a disc's
@@ -572,122 +351,10 @@ pub fn dts_seconds(path: &Path) -> Option<f64> {
             Ok(true)
         })
         .ok()?;
-    let length = frame_length(sound.form).ticks(frames);
+    let length = Cores::length(sound.form).ticks(frames);
     let seconds = stream.starts.saturating_add(length) as f64 / SECOND as f64;
     crate::media_cache::remember(FACT, path, &seconds.to_string());
     (frames > 0).then_some(seconds)
-}
-
-/// When sound that its file has at a time (90 kHz from the file's start) is heard; `None`: not at all.
-pub type SoundMoved<'a> = &'a dyn Fn(i64) -> Option<i64>;
-
-/// A part of a file's DTS sound, and where it goes (90 kHz).
-#[derive(Clone, Copy)]
-pub struct DtsClip<'a> {
-    /// The file.
-    pub path: &'a Path,
-    /// The number of its sound stream.
-    pub stream: usize,
-    /// Where the part starts in what is written.
-    pub at: i64,
-    /// Where it starts in the file.
-    pub from: i64,
-    /// Where it ends there; `None`: with the sound.
-    pub to: Option<i64>,
-    /// M6.1070: when its sound is heard that is moved with the pictures beside it; `from` and `to` are of the moved sound.
-    pub moved: Option<SoundMoved<'a>>,
-}
-
-/// A core frame taken out: where it goes, and where it is in the file the frames were taken out into.
-struct Taken {
-    at: i64,
-    place: u64,
-    bytes: usize,
-}
-
-/// How long the frames of `form` are.
-fn frame_length(form: DtsForm) -> FrameLength {
-    FrameLength {
-        samples: i64::from(form.frame_samples),
-        rate: i64::from(form.sample_rate),
-    }
-}
-
-/// The frames of `clip` that are heard, written to `out` (which has `written` bytes) one after another.
-fn take_out(
-    clip: &DtsClip<'_>,
-    form: DtsForm,
-    out: &mut impl Write,
-    written: &mut u64,
-) -> Result<Vec<Taken>, TranscodeError> {
-    let fail =
-        |message: &str| TranscodeError::Decode(format!("{}: {message}", clip.path.display()));
-    let mut stream =
-        opened(clip.path, clip.stream).ok_or_else(|| fail("its DTS sound cannot be read"))?;
-    // Pieces far from the part are not read.
-    let near = clip.from.saturating_sub(2 * SECOND)
-        ..clip.to.map_or(i64::MAX, |to| to.saturating_add(2 * SECOND));
-    let times = std::mem::take(&mut stream.times);
-    let placed = |time: i64| clip.moved.map_or(Some(time), |moved| moved(time));
-    let mut last = None;
-    let is_near: Vec<bool> = times
-        .iter()
-        .map(|time| {
-            last = time.and_then(placed).or(last);
-            last.is_none_or(|time| near.contains(&time))
-        })
-        .collect();
-    let wanted = |piece: &usize| is_near.get(*piece).copied().unwrap_or(true);
-    let mut cores = Cores::default();
-    let mut heard: Vec<Option<i64>> = Vec::new();
-    let mut places: Vec<(u64, usize)> = Vec::new();
-    let mut other_form = false;
-    let pieces = (stream.heard..stream.count).filter(wanted);
-    stream
-        .read(pieces, |piece, bytes| {
-            let time = times.get(piece).copied().flatten();
-            for (time, frame) in cores.take(bytes, time) {
-                if dts::frame_form(&frame).is_none_or(|(own, _)| own != form) {
-                    other_form = true;
-                    return Ok(false);
-                }
-                out.write_all(&frame)?;
-                heard.push(time);
-                places.push((*written, frame.len()));
-                *written = written.saturating_add(frame.len() as u64);
-            }
-            Ok(true)
-        })
-        .map_err(|error| crate::io_error(clip.path, error))?;
-    if other_form {
-        return Err(fail(
-            "its DTS sound changes its channels or its sampling frequency on the way, which a disc cannot carry",
-        ));
-    }
-    // (A DTS file says no times: its frames follow each other from its start on.)
-    if let Some(first) = heard.first_mut() {
-        let _ = first.get_or_insert(stream.starts);
-    }
-    let length = frame_length(form);
-    let runs = runs(&heard, length);
-    let mut taken = Vec::with_capacity(places.len());
-    for (number, (place, bytes)) in (0_u64..).zip(places) {
-        let run = runs.partition_point(|run| run.frame <= number);
-        let Some(run) = run.checked_sub(1).and_then(|run| runs.get(run)) else {
-            continue;
-        };
-        let since = i64::try_from(number.saturating_sub(run.frame)).unwrap_or(i64::MAX);
-        let Some(time) = placed(run.at.saturating_add(length.ticks(since))) else {
-            continue;
-        };
-        // A frame is in the part that has its middle.
-        let middle = time.saturating_add(length.ticks(1) / 2);
-        let at = clip.at.saturating_add(time.saturating_sub(clip.from));
-        if at >= 0 && middle >= clip.from && clip.to.is_none_or(|to| middle < to) {
-            taken.push(Taken { at, place, bytes });
-        }
-    }
-    Ok(taken)
 }
 
 /// Writes the parts `clips` (in the order they go) of DTS sound into the file `out`, as core frames one after another
@@ -699,7 +366,7 @@ fn take_out(
 ///
 /// [`TranscodeError::Unsupported`] when a part is not DTS a disc carries, or they are of more than one form; another when
 /// a file cannot be read or written.
-pub fn write_dts(clips: &[DtsClip<'_>], out: &Path) -> Result<i64, TranscodeError> {
+pub fn write_dts(clips: &[SoundClip<'_>], out: &Path) -> Result<i64, TranscodeError> {
     let refuse = |path: &Path, message: &str| {
         TranscodeError::Unsupported(format!("{}: {message}", path.display()))
     };
@@ -716,124 +383,7 @@ pub fn write_dts(clips: &[DtsClip<'_>], out: &Path) -> Result<i64, TranscodeErro
         }
     }
     let form = form.ok_or_else(|| refuse(out, "no DTS sound to write"))?;
-    // The frames are taken out first, and put where they go from there.
-    let aside = Aside::new(out);
-    let failed = |error: io::Error| crate::io_error(&aside.0, error);
-    let mut writer = BufWriter::with_capacity(CHUNK, File::create(&aside.0).map_err(failed)?);
-    let mut written = 0u64;
-    let mut taken: Vec<Taken> = Vec::new();
-    for (number, clip) in clips.iter().enumerate() {
-        let next = clips.get(number.saturating_add(1)).map(|clip| clip.at);
-        let frames = take_out(clip, form, &mut writer, &mut written)?.into_iter();
-        // Each ends where the next one starts.
-        let half = frame_length(form).ticks(1) / 2;
-        let is_before =
-            |frame: &Taken| next.is_none_or(|next| frame.at.saturating_add(half) < next);
-        taken.extend(frames.filter(is_before));
-    }
-    writer.flush().map_err(failed)?;
-    drop(writer);
-
-    let frames = File::open(&aside.0).map_err(failed)?;
-    let failed = |error: io::Error| crate::io_error(out, error);
-    let mut writer = BufWriter::with_capacity(CHUNK, File::create(out).map_err(failed)?);
-    let silent = || {
-        let clip = clips.first()?;
-        let first = opened(clip.path, clip.stream)?.first_frame()?;
-        dts::silent_frame(&first)
-    };
-    let delay = laid(&taken, frame_length(form), frames, &mut writer, silent).map_err(failed)?;
-    writer.flush().map_err(failed)?;
-    Ok(delay)
-}
-
-/// The file the frames are taken out into, which goes when it is done with.
-struct Aside(PathBuf);
-
-impl Aside {
-    fn new(out: &Path) -> Self {
-        let mut name = out.file_name().unwrap_or_default().to_os_string();
-        name.push(".frames.part");
-        Self(out.with_file_name(name))
-    }
-}
-
-impl Drop for Aside {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-/// Writes the frames `taken`, which are in `file` and of `length`, to `out`, each at its time, with the frame `silent`
-/// makes where there is none. Gives the time of the first.
-fn laid(
-    taken: &[Taken],
-    length: FrameLength,
-    file: File,
-    out: &mut impl Write,
-    silent: impl FnOnce() -> Option<Vec<u8>>,
-) -> io::Result<i64> {
-    let frame = length.ticks(1).max(1);
-    let mut silence = Silence {
-        make: Some(silent),
-        frame: Vec::new(),
-    };
-    let Some(first) = taken.first() else {
-        // Nothing is heard there: the track is there all the same.
-        silence.write(1, out)?;
-        return Ok(0);
-    };
-    let mut count = first.at.max(0) / frame;
-    let start = first.at.max(0).saturating_sub(length.ticks(count));
-    silence.write(count, out)?;
-    let mut reader = BufReader::with_capacity(CHUNK, file);
-    let mut at = 0u64;
-    let mut bytes = Vec::new();
-    for taken in taken {
-        let expected = start.saturating_add(length.ticks(count));
-        let gap = taken.at.saturating_sub(expected);
-        let missing = gap.saturating_add((frame - 1) / 2).div_euclid(frame);
-        if missing < 0 {
-            continue;
-        }
-        silence.write(missing, out)?;
-        if taken.place != at {
-            let _ = reader.seek(SeekFrom::Start(taken.place))?;
-        }
-        bytes.resize(taken.bytes, 0);
-        reader.read_exact(&mut bytes)?;
-        at = taken.place.saturating_add(taken.bytes as u64);
-        out.write_all(&bytes)?;
-        count = count.saturating_add(missing).saturating_add(1);
-    }
-    Ok(start)
-}
-
-/// A frame of silence, made when there is need of one.
-struct Silence<M> {
-    make: Option<M>,
-    frame: Vec<u8>,
-}
-
-impl<M: FnOnce() -> Option<Vec<u8>>> Silence<M> {
-    fn write(&mut self, count: i64, out: &mut impl Write) -> io::Result<()> {
-        if count <= 0 {
-            return Ok(());
-        }
-        let refuse = |message: &str| io::Error::new(io::ErrorKind::Unsupported, message.to_owned());
-        if count > MOST_SILENT {
-            return Err(refuse("DTS sound that starts more than a day in"));
-        }
-        if let Some(make) = self.make.take() {
-            self.frame = make().unwrap_or_default();
-        }
-        if self.frame.is_empty() {
-            return Err(refuse(
-                "silence cannot be written in the form of this DTS sound (its channels are not laid out as usual)",
-            ));
-        }
-        (0..count).try_for_each(|_| out.write_all(&self.frame))
-    }
+    crate::taken_frames::write::<Cores>(clips, form, out)
 }
 
 #[cfg(test)]
@@ -847,6 +397,7 @@ mod tests {
 
     use super::*;
     use disccraft_test_support::TempDir;
+    use std::fs;
     use std::process::Command;
 
     /// A frame of 48 kHz in 90 kHz ticks.
@@ -904,7 +455,7 @@ mod tests {
     fn checked(
         dir: &TempDir,
         name: &str,
-        clips: &[DtsClip<'_>],
+        clips: &[SoundClip<'_>],
         sound: &[Vec<u8>],
         heard: impl Fn(i64) -> Option<i64>,
     ) -> (i64, usize) {
@@ -955,7 +506,7 @@ mod tests {
             assert_eq!(crate::audio_stream_count(&path), 1, "{name}");
             assert_eq!(crate::unlisted_sound(&path), None, "{name}");
 
-            let whole = DtsClip {
+            let whole = SoundClip {
                 path: &path,
                 stream: 0,
                 at: 0,
@@ -966,7 +517,7 @@ mod tests {
             let (delay, count) = checked(&dir, name, &[whole], &sound, Some);
             assert_eq!((delay, count), (0, sound.len()), "{name}");
             // From second 1 to 2.5, half a second in: 47 silent frames, then 141 of its own.
-            let part = DtsClip {
+            let part = SoundClip {
                 at: SECOND / 2,
                 from: SECOND,
                 to: Some(SECOND * 5 / 2),
@@ -976,11 +527,11 @@ mod tests {
             let (_, count) = checked(&dir, name, &[part], &sound, own);
             assert!((187..=189).contains(&count), "{name}: {count}");
             // Two parts with silence between them.
-            let first = DtsClip {
+            let first = SoundClip {
                 to: Some(SECOND),
                 ..whole
             };
-            let second = DtsClip {
+            let second = SoundClip {
                 at: SECOND * 2,
                 from: SECOND * 3,
                 ..whole
@@ -992,6 +543,47 @@ mod tests {
             };
             let (_, count) = checked(&dir, name, &[first, second], &sound, own);
             assert!((280..=282).contains(&count), "{name}: {count}");
+        }
+    }
+
+    /// M6.1115: a transport stream with DTS and nothing else is a sound file, as long as that sound, and all of it comes out
+    /// of it; also one that says it is private data, as DVB has sound.
+    #[test]
+    fn dts_alone_in_a_transport_stream_is_a_sound() {
+        let Some((dir, sound)) = material("dts-alone-ts") else {
+            return;
+        };
+        let forms: [(&str, &[&str]); 3] = [
+            ("a.ts", &[]),
+            ("b.m2ts", &["-mpegts_m2ts_mode", "1"]),
+            ("c.ts", &["-mpegts_flags", "+system_b"]),
+        ];
+        for (name, options) in forms {
+            let sources = ["-i", "s.dts", "-c", "copy", "-strict", "-2"];
+            ffmpeg(&dir, &[&sources[..], options, &[name]].concat());
+            let path = dir.join(name);
+            assert!(crate::holds_sound_alone(&path), "{name}");
+            assert_eq!(crate::undecoded_alone(&path), None, "{name}");
+            assert_eq!(crate::audio_stream_count(&path), 1, "{name}");
+            let seconds = crate::probe_audio_seconds(&path).unwrap();
+            // (A frame more: the last packet may hold fewer of them than the others.)
+            assert!((4.0..4.011).contains(&seconds), "{name}: {seconds}");
+            assert_eq!(
+                crate::undecoded_sound(&path, 0).as_deref(),
+                Some("DTS"),
+                "{name}"
+            );
+            assert!(crate::source::Source::open(&path).is_err(), "{name}");
+            let whole = SoundClip {
+                path: &path,
+                stream: 0,
+                at: 0,
+                from: 0,
+                to: None,
+                moved: None,
+            };
+            let (delay, count) = checked(&dir, name, &[whole], &sound, Some);
+            assert_eq!((delay, count), (0, sound.len()), "{name}");
         }
     }
 
@@ -1013,7 +605,7 @@ mod tests {
                 let out = ["-strict", "-2", name];
                 ffmpeg(&dir, &[&arguments.concat()[..], &coding, &out].concat());
                 let path = dir.join(name);
-                let whole = DtsClip {
+                let whole = SoundClip {
                     path: &path,
                     stream: 0,
                     at: 0,
@@ -1068,7 +660,7 @@ mod tests {
             let path = dir.join(name);
             fs::write(&path, bytes).unwrap();
             assert!(!is_plain_dts(&path), "{name}");
-            let clip = DtsClip {
+            let clip = SoundClip {
                 path: &path,
                 stream: 0,
                 at: 0,

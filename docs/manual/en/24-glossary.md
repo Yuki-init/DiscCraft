@@ -72,7 +72,7 @@ p stands for progressive. These go directly onto Blu-ray discs; when placed on a
 ### AC-3 (Dolby Digital)
 
 The standard compressed audio format for DVDs and Blu-rays. Audio that does not match the disc specifications is
-converted to AC-3 during the build: 448 kbps 5.1 for sound of five to eight channels, 192 kbps stereo for the rest. Existing AC-3 files are included without conversion (on a DVD, those of up to 448 kbps).
+converted to AC-3 during the build: 448 kbps 5.1 for sound of five to eight channels, 192 kbps stereo for the rest. AC-3 files, and the AC-3 in videos, are included without conversion (on a DVD, up to 448 kbps).
 
 → [5.3 About Assets](05-assets.md#53-about-assets), [22. Limits and Rules](22-limits.md#22-limits-and-rules) · Related:
 [LPCM](#lpcm), [DTS](#dts), [Transcode](#transcode)
@@ -352,7 +352,7 @@ converted during the build.
 
 A group of frames encoded together in compressed video. In MPEG-2 files that go directly onto a disc, chapter points and
 trim cuts can only be placed at the start of a GOP, so DiscCraft snaps them to the nearest GOP boundary. A DVD allows
-GOPs of up to 18 frames (NTSC) or 15 (PAL); MPEG-2 with longer ones is transcoded for it. A Blu-ray's are up to a second
+GOPs of up to 18 frames (NTSC) or 15 (PAL); MPEG-2 with longer ones is transcoded for it (a few of them alone). A Blu-ray's are up to a second
 long, or two up to 15 Mbit/s; the project check tells of longer ones.
 
 → [6.2 Multiple Video Clips](06-timelines.md#62-multiple-video-clips) · Related: [MPEG-2](#mpeg-2), [Chapter](#chapter)

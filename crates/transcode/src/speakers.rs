@@ -261,6 +261,13 @@ pub(crate) fn of(path: &Path, stream: usize, channels: usize) -> Speakers {
     if channels < 3 {
         return usual(channels);
     }
+    // M6.1108: those a QuickTime file names for its mono tracks, or for the channels of plain samples.
+    let named = crate::mono_tracks::heard_as(path, stream)
+        .map(|group| group.speakers())
+        .or_else(|| crate::mov_channels::of_samples(path, stream));
+    if let Some(named) = named.filter(|speakers| speakers.len() == channels) {
+        return named;
+    }
     let kind = format!("speakers{stream}");
     if let Some(known) = crate::media_cache::fact(&kind, path)
         && let Some(speakers) = told(&known)
@@ -302,8 +309,12 @@ fn told(text: &str) -> Option<Speakers> {
 /// one, of any of its sound streams): it is made again. The answer is remembered.
 #[must_use]
 pub fn channels_were_misplaced(path: &Path) -> bool {
-    const FACT: &str = "misplaced channels";
-    if let Some(known) = crate::media_cache::fact(FACT, path) {
+    // (M6.1108: that a QuickTime file names the channels of its samples was not known.)
+    let fact = match crate::mov_channels::names_samples(path) {
+        true => "misplaced channels 2",
+        false => "misplaced channels",
+    };
+    if let Some(known) = crate::media_cache::fact(fact, path) {
         return known == "1";
     }
     let Ok(source) = crate::source::Source::open_audio_or_extracted(path) else {
@@ -316,7 +327,7 @@ pub fn channels_were_misplaced(path: &Path) -> bool {
         Mix::stereo(&said) != Mix::stereo(&counted)
             || ((5..=8).contains(&channels) && Mix::five_one(&said) != Mix::five_one(&counted))
     });
-    crate::media_cache::remember(FACT, path, if answer { "1" } else { "0" });
+    crate::media_cache::remember(fact, path, if answer { "1" } else { "0" });
     answer
 }
 

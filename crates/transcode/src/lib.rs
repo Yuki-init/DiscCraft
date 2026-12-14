@@ -27,6 +27,7 @@ mod leading;
 mod listed;
 mod long_groups;
 pub use long_groups::{LongGroups, long_groups};
+pub use machine::{memory_for_conversions, set_memory, threads};
 mod lost_pictures;
 pub use cut_ends::ends_in_a_picture;
 pub use field_type::{FieldType, field_type, fields_were_misread, fields_were_swapped};
@@ -38,6 +39,7 @@ pub use audio::Fold;
 mod avi;
 mod avi_mpeg;
 mod blend;
+mod bright_film;
 mod caf_packets;
 pub use caf_packets::priming_was_heard;
 mod changing_sound;
@@ -61,12 +63,15 @@ mod file_start;
 mod film_source;
 mod fine_planes;
 mod frame_grid;
+pub mod front;
 pub use file_chapters::file_chapters;
 pub use film_source::is_film;
 pub use frame_grid::{film_is_pulled_down, times_are_rounded};
 mod stream_languages;
 pub use stream_languages::audio_stream_languages;
+mod ac3_frames;
 mod bd_ac3;
+pub use ac3_frames::{Ac3Form, ac3_sound, write_ac3};
 mod bd_audio;
 mod bd_dts;
 mod bd_subtitles;
@@ -77,7 +82,7 @@ mod cut_short;
 pub use bd_ac3::extract_bd_ac3;
 pub use bd_dts::extract_bd_dts;
 pub use bd_subtitles::{BdSubtitlePart, extract_bd_subtitle};
-pub use dts::{DtsClip, DtsSound, SoundMoved, dts_seconds, dts_sound, is_plain_dts, write_dts};
+pub use dts::{DtsSound, dts_seconds, dts_sound, is_plain_dts, write_dts};
 mod embedded_subtitles;
 pub use embedded_subtitles::{
     EmbeddedFormat, EmbeddedSubtitle, are_of_one_track, embedded_subtitles,
@@ -90,13 +95,15 @@ mod h264_slice;
 pub mod h264_sps;
 pub mod h264_start;
 pub mod hd;
+mod machine;
 mod media_cache;
 mod menu_video;
-pub use menu_video::{MenuVideo, MenuVideoFrame};
+pub use menu_video::{MenuRoom, MenuVideo, MenuVideoFrame};
 mod mirrored;
-mod mono_pairs;
-pub use mono_pairs::{has_mono_pairs, is_second_of_pair};
+mod mono_tracks;
+pub use mono_tracks::{has_mono_groups, has_named_mono_groups, is_heard_with_another};
 mod mkv_probe;
+mod mov_channels;
 mod mpeg2_groups;
 pub use mpeg2_groups::{Gops, Groups, groups, read_groups_ahead};
 mod moving_slide;
@@ -125,6 +132,7 @@ mod pulldown;
 mod rate;
 mod raw_ac3;
 mod raw_mpa;
+mod readers;
 pub use raw_ac3::surrounds_were_folded;
 mod resample;
 mod same_times;
@@ -149,12 +157,15 @@ pub use flac_pcm::{BluRayFlac, is_flac};
 pub use speakers::channels_were_misplaced;
 mod source;
 pub use source::{seconds_with_the_sound_after, seconds_without_the_last_pictures};
+mod steady;
 mod still;
 pub use disccraft_photo::is_turned_png;
 pub use still::has_own_colours;
 #[cfg(test)]
 mod pool_tests;
 mod stream_fields;
+mod taken_frames;
+pub use taken_frames::{SoundClip, SoundMoved};
 #[cfg(test)]
 mod test_mkv;
 mod ts_audio;
@@ -170,10 +181,13 @@ mod turned;
 pub use turned::{card_left_it_unturned, is_mirrored, is_turned};
 mod undecoded;
 mod unusable_subtitles;
+mod wide_film;
 pub use undecoded::{
-    is_dts_alone, is_dts_file, undecoded_file, undecoded_sound, undecoded_streams, unlisted_sound,
+    is_dts_alone, is_dts_file, undecoded_alone, undecoded_file, undecoded_sound, undecoded_streams,
+    unlisted_sound,
 };
 pub use unusable_subtitles::{UnusableSubtitle, unusable_subtitles};
+pub use wide_film::{colours_known, has_wide_colours, is_bright_film};
 mod wav;
 #[cfg(target_arch = "x86_64")]
 mod wide_sums;
@@ -225,10 +239,33 @@ pub fn clear_stop() {
     STOP.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether the transcodes are asked to stop.
+/// Whether the transcodes are asked to stop, or (M6.1097) this thread's are given up ([`unless`]).
 #[must_use]
 pub fn stop_requested() -> bool {
     STOP.load(std::sync::atomic::Ordering::Relaxed)
+        || GIVEN_UP.with_borrow(|given_up| {
+            let given_up = given_up.as_ref();
+            given_up.is_some_and(|given_up| given_up.load(std::sync::atomic::Ordering::Relaxed))
+        })
+}
+
+/// What says that a thread's transcodes are given up.
+type GivenUp = Option<std::sync::Arc<std::sync::atomic::AtomicBool>>;
+
+thread_local! {
+    static GIVEN_UP: std::cell::RefCell<GivenUp> = const { std::cell::RefCell::new(None) };
+}
+
+/// M6.1097: does `work`, whose transcodes on this thread stop as with [`request_stop`] once `given_up` says so: those beside
+/// them failed, and what they make is not wanted any more.
+pub fn unless<R>(
+    given_up: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    work: impl FnOnce() -> R,
+) -> R {
+    let before = GIVEN_UP.replace(Some(std::sync::Arc::clone(given_up)));
+    let made = work();
+    let _ = GIVEN_UP.replace(before);
+    made
 }
 
 /// [`TranscodeError::Stopped`] when the transcodes are asked to stop: called once a picture by each of them.
@@ -369,7 +406,8 @@ pub fn transcode_video(
         options.max_bitrate.max(options.video_bitrate)
     };
 
-    let (source, frames, _) = title_source(input, options)?;
+    let (source, _reading) = readers::to_convert(input)?;
+    let (source, frames, _) = title_source(source, options)?;
     picture::encode_video(&source, video_out, options, max_bitrate, frames, progress)?;
     Ok(frames)
 }
@@ -391,7 +429,8 @@ pub fn transcode_pictures(
     buffer: Option<u64>,
 ) -> Result<Vec<u8>, TranscodeError> {
     const SEQUENCE_END: &[u8] = &[0, 0, 1, 0xB7];
-    let (source, frames, _) = title_source(input, options)?;
+    let (source, _reading) = readers::to_convert(input)?;
+    let (source, frames, _) = title_source(source, options)?;
     if options.video_bitrate == 0 || range.is_empty() || range.end > frames {
         return Err(TranscodeError::Unsupported(
             "the video has no such pictures".to_string(),
@@ -421,7 +460,7 @@ pub fn transcode_title_sound(
     audio_out: &Path,
     options: &TranscodeOptions,
 ) -> Result<Option<PathBuf>, TranscodeError> {
-    let (source, frames, film) = title_source(input, options)?;
+    let (source, frames, film) = title_source(source::Source::open(input)?, options)?;
     // A title's sound: 5.1 stays 5.1 (M6.725).
     audio::extract_audio(
         &source,
@@ -432,9 +471,9 @@ pub fn transcode_title_sound(
     )
 }
 
-/// `input` as a title of the disc of `options` plays it, how many pictures that has, and whether it stays film.
+/// `source` as a title of the disc of `options` plays it, how many pictures that has, and whether it stays film.
 fn title_source(
-    input: &Path,
+    source: source::Source,
     options: &TranscodeOptions,
 ) -> Result<(source::Source, u64, bool), TranscodeError> {
     let film = options.film && options.standard == Standard::Ntsc;
@@ -443,9 +482,7 @@ fn title_source(
     } else {
         picture::disc_rate(options.standard)
     };
-    let source = source::Source::open(input)?
-        .on_a_disc_of(rate)
-        .with_same_times();
+    let source = source.on_a_disc_of(rate).with_same_times();
     let duration = source.info().duration;
     let frames = picture::frame_count(duration, options.standard, film).ok_or_else(|| {
         TranscodeError::Unsupported("could not compute output frame count".to_string())
@@ -505,9 +542,13 @@ pub fn converted_channels(input: &Path, stream: usize) -> u16 {
         || ts_probe::looks_like_ps(input);
     let kind = match is_stream {
         true => format!("own channels{stream}"),
-        // (M6.1075: one was remembered of the first of two mono tracks.)
-        false if mono_pairs::pairs(input).contains(&stream) => return 2,
-        false => format!("channels{stream}"),
+        false => {
+            // (M6.1075: one was remembered of the first of several mono tracks that are one sound.)
+            if let Some(group) = mono_tracks::heard_as(input, stream) {
+                return audio::wav_channels(group.speakers().len(), Fold::FiveOne);
+            }
+            format!("channels{stream}")
+        }
     };
     let channels = match media_cache::fact(&kind, input).and_then(|text| text.parse().ok()) {
         Some(channels) => channels,
@@ -1053,6 +1094,8 @@ pub struct FrameReader {
     woven: std::sync::Mutex<Option<Option<deinterlace::Woven>>>,
     /// Where [`FrameReader::disc_field`]'s fields come from, once it is known.
     fields: std::sync::OnceLock<Option<stream_fields::FieldsFrom>>,
+    /// Keeps a conversion from using the same decoder while this one plays ([`FrameReader::open_to_show`]).
+    _reading: Option<readers::Reading>,
 }
 
 /// The pictures [`FrameReader::pictures`] has decoded at once: each is made the size asked for on a thread of its own.
@@ -1066,6 +1109,20 @@ impl FrameReader {
             last_frame: std::sync::Mutex::new(None),
             woven: std::sync::Mutex::new(None),
             fields: std::sync::OnceLock::new(),
+            _reading: None,
+        })
+    }
+
+    /// Opens a video file to play it or to show one picture of it after another: with the decoder everything in the window
+    /// shares, but not together with a conversion of the file (M6.1054).
+    pub fn open_to_show(input: &Path) -> Result<Self, TranscodeError> {
+        let (source, reading) = readers::to_show(input)?;
+        Ok(Self {
+            source,
+            last_frame: std::sync::Mutex::new(None),
+            woven: std::sync::Mutex::new(None),
+            fields: std::sync::OnceLock::new(),
+            _reading: Some(reading),
         })
     }
 
@@ -1077,6 +1134,7 @@ impl FrameReader {
             last_frame: std::sync::Mutex::new(None),
             woven: std::sync::Mutex::new(None),
             fields: std::sync::OnceLock::new(),
+            _reading: None,
         })
     }
 
@@ -1483,7 +1541,8 @@ pub fn probe_audio_seconds(input: &Path) -> Result<f64, TranscodeError> {
     if let Some(seconds) = media_cache::fact("audio", input)
         .or_else(|| told("audio", input))
         .and_then(|text| text.parse::<f64>().ok())
-        .filter(|seconds| seconds.is_finite())
+        // (M6.1115: 0 was told of a Blu-ray's clip of DTS alone.)
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
         // M6.827: sound measured as long as the picture was without its last pictures.
         .filter(|seconds| Some(*seconds) != seconds_without_the_last_pictures(input))
         // M6.859: or as the sound that runs on after it.

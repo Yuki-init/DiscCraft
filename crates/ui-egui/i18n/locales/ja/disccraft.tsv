@@ -1016,6 +1016,8 @@
 	There is no timeline or slideshow to put on the disc.	ディスクに入れるタイムラインもスライドショーもありません。
 	Chapter {n} is past the end of the video.	チャプター {n} がビデオの終わりより後にあります。
 	Chapters {a} and {b} fall in the same GOP of the video, which goes on the disc as it is.	チャプター {a} と {b} が、そのままディスクに入るビデオの同じ GOP に入っています。
+	Chapters {a} and {b} fall in the same GOP of the video, which goes on the disc as it is: one starts at the GOP beside it.	チャプター {a} と {b} が、そのままディスクに入るビデオの同じ GOP に入っています。片方は隣の GOP から始まります。
+	Chapters {a} and {b} are less than half a second apart.	チャプター {a} と {b} の間が 0.5 秒もありません。
 	Clip {n} is trimmed inside a GOP of its video, which goes on the disc as it is.	クリップ {n} が、そのままディスクに入るビデオの GOP の途中でトリムされています。
 	The video is converted for the DVD: it has a GOP of {n} frames, and a DVD takes {most} at the most.	ビデオを DVD のために変換します。{n} フレームの GOP があり、DVD の GOP は {most} フレームまでです。
 	The video goes on the disc as it is, with a GOP of {n} frames at {time}: a Blu-ray's has {most} at the most. A quality preset converts it.	ビデオはそのままディスクに入り、{time} に {n} フレームの GOP があります。Blu-ray の GOP は {most} フレームまでです。品質プリセットを選ぶと変換します。
@@ -1131,7 +1133,7 @@
 	Installed RAM:	搭載メモリー:
 	Transcodes at a time:	同時にトランスコードする数:
 	Automatic ({n})	自動 ({n})
-	A build and Transcode Now convert several titles at once, one for every processor core. Each takes memory of its own: choose fewer to leave more for other applications.	ビルドと「今すぐトランスコード」は、プロセッサーのコア 1 つに 1 つずつ、いくつものタイトルを同時に変換します。それぞれがメモリーを使うので、ほかのアプリケーションにメモリーを残すには少なくしてください。
+	A build and Transcode Now convert several titles at once, as many as the processor and the free memory take. Each takes memory of its own: choose fewer to leave more for other applications.	ビルドと「今すぐトランスコード」は、プロセッサーと空いているメモリーに合わせて、いくつものタイトルを同時に変換します。それぞれがメモリーを使うので、ほかのアプリケーションにメモリーを残すには少なくしてください。
 	Progress	進行状況
 	Nothing is being transcoded	トランスコード中の項目はありません
 	No media is being read	読み取り中のメディアはありません
@@ -1385,6 +1387,7 @@
 	Pictures are missing in the middle (lost packets or a pause)	途中のビデオが抜けています (パケットの欠けか中断)
 	The pictures start more than a second after the sound, or at a place a disc cannot start at	ビデオがオーディオより 1 秒を超えて遅れて始まるか、ディスクの先頭にできない所から始まります
 	Shown turned (a phone held upright): turned as it is transcoded	回して表示するビデオ (縦に持って撮ったスマートフォンなど): トランスコードで回します
+	Other colors than a Blu-ray video's (HDR, BT.2020, full range and so on): converted as it is transcoded	Blu-ray のビデオと違う色です (HDR、BT.2020、フルレンジなど): トランスコードで変換します
 	Shown mirrored (a phone's front camera): mirrored as it is transcoded	左右を反転して表示するビデオ (スマートフォンの前面カメラなど): トランスコードで反転します
 	A GOP of {n} frames at {time}: a DVD takes up to {most}	{time} に {n} フレームの GOP があります (DVD は {most} フレームまで)
 	Another shape (4:3 or 16:9) than its timeline's: black bars keep it	タイムラインと縦横比 (4:3 か 16:9) が違います: 黒い帯を付けて形を保ちます

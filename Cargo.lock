@@ -4263,6 +4263,7 @@ dependencies = [
  "craft-image-codecs",
  "craft-psd 0.1.0 (git+https://github.com/storytold/craft-libs?rev=799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2)",
  "disccraft-test-support",
+ "filmcraft-color 0.21.1",
  "miniz_oxide 0.8.9",
  "photocraft-algo",
  "photocraft-compose",

@@ -118,7 +118,7 @@ pub(crate) fn probe(path: &Path, standard: VideoStandard, kind: DiscKind) -> Opt
 }
 
 /// The most kbit/s of AC-3 on a disc of `kind`.
-const fn max_ac3_kbps(kind: DiscKind) -> u32 {
+pub(crate) const fn max_ac3_kbps(kind: DiscKind) -> u32 {
     match kind {
         DiscKind::BluRay => BD_MAX_AC3_KBPS,
         _ => DVD_MAX_AC3_KBPS,
@@ -950,9 +950,15 @@ fn is_never_as_it_is(path: &Path) -> bool {
 }
 
 fn h264_fits_bd_now(path: &Path, format: BdVideoFormat) -> bool {
-    if is_never_as_it_is(path) {
-        return false;
-    }
+    // M6.1112: and one of HDR or wide colours, which a player would show as it shows every other film's numbers. (Asked
+    // last: it opens the file.)
+    !is_never_as_it_is(path)
+        && coded_as_a_blu_rays(path, format)
+        && !disccraft_transcode::has_wide_colours(path)
+}
+
+/// Whether the H.264 of `path` is coded as that of a Blu-ray title of `format`.
+fn coded_as_a_blu_rays(path: &Path, format: BdVideoFormat) -> bool {
     if crate::demux_mkv::is_matroska(path) {
         return crate::demux_mkv::fits(path, format);
     }
@@ -1295,7 +1301,7 @@ fn mpeg2_es_head(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// The picture_structure of the first picture coding extension in `data` (3: a frame picture).
-fn first_picture_structure(data: &[u8]) -> Option<u8> {
+pub(crate) fn first_picture_structure(data: &[u8]) -> Option<u8> {
     data.windows(7)
         .find(|window| {
             window.starts_with(&[0, 0, 1, 0xB5]) && window.get(4).is_some_and(|byte| byte >> 4 == 8)
@@ -1490,6 +1496,8 @@ pub enum BdMismatch {
     Turned,
     /// Its pictures are shown mirrored (M6.959).
     Mirrored,
+    /// Its colours are not a Blu-ray's (M6.1112): of the full range, of another matrix than its format's, HDR or wide ones.
+    Colours,
     /// The titles play pictures of another size, shape, rate or scan than its first ones (M6.994). [`bd_mismatch`] does not
     /// say it: the clips decide it ([`crate::plays_other_kinds`]).
     Changes,
@@ -1546,6 +1554,13 @@ pub fn bd_mismatch(path: &Path, format: BdVideoFormat) -> Option<BdMismatch> {
     let probe = disccraft_transcode::probe_video(path).ok()?;
     if !same_rate(probe.fps, format.rate) {
         return Some(BdMismatch::Rate(probe.fps));
+    }
+    let matrix = sps.matrix;
+    if sps.full_range
+        || matrix.is_some_and(|matrix| !matrix_fits(matrix, format))
+        || disccraft_transcode::has_wide_colours(path)
+    {
+        return Some(BdMismatch::Colours);
     }
     let bytes = fs::metadata(path).ok()?.len();
     if probe.seconds > 0.0 {
@@ -1722,7 +1737,7 @@ pub fn demux_h264_for_bd(
     format: BdVideoFormat,
     progress: &mut dyn FnMut(f32),
 ) -> Result<Option<Passthrough>, DvdError> {
-    if is_never_as_it_is(path) {
+    if is_never_as_it_is(path) || disccraft_transcode::has_wide_colours(path) {
         return Ok(None);
     }
     if crate::demux_mkv::is_matroska(path) {

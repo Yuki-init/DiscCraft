@@ -12,6 +12,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(test)]
+mod appimage_runtime;
 mod assets;
 mod cargo_json;
 mod coverage;
