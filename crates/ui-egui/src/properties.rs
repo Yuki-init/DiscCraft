@@ -141,6 +141,11 @@ impl DiscCraftApp {
             },
             Selection::Playlist(id) => self.playlist_sheet(ui, id),
             Selection::ChapterPlaylist(id) => self.chapter_playlist_sheet(ui, id),
+            // M6.1197: a folder chosen in the Project panel: its name.
+            Selection::Folder(_) => {
+                sheet_title(ui, tl!("Folder"));
+                self.name_row(ui);
+            }
         }
     }
 
@@ -1298,13 +1303,7 @@ impl DiscCraftApp {
             );
         });
         match chosen.filter(|choice| *choice != current) {
-            Some(Some(asset)) => {
-                let seconds = match menu.background {
-                    MenuBackground::Video { seconds, .. } => seconds,
-                    _ => DEFAULT_LOOP_SECONDS,
-                };
-                self.set_background_video(menu.id, asset, seconds);
-            }
+            Some(Some(asset)) => self.set_background_video(menu.id, asset, None),
             // なし: 動かない背景に戻す。PSD から作ったメニューは PSD に（M6.402）、ほかは色に。
             Some(None) => match menu.background {
                 MenuBackground::Video {
@@ -1815,7 +1814,7 @@ impl DiscCraftApp {
             }
             Some(2) => {
                 if let Some((asset, _)) = videos.first() {
-                    self.set_background_video(menu.id, *asset, DEFAULT_LOOP_SECONDS);
+                    self.set_background_video(menu.id, *asset, None);
                 }
             }
             _ => {}
@@ -1849,7 +1848,7 @@ impl DiscCraftApp {
             prop_label(ui, tl!("Loop:"));
             let response = ui.add(
                 crate::widgets::Number::new(&mut value)
-                    .range(1..=MAX_LOOP_SECONDS)
+                    .range(1..=disccraft_project::MAX_LOOP_SECONDS)
                     .suffix(tl!(" s")),
             );
             if response.dragged() {
@@ -1860,7 +1859,7 @@ impl DiscCraftApp {
             }
         });
         if let Some(value) = chosen.filter(|value| *value != seconds) {
-            self.set_background_video(menu, asset, value);
+            self.set_background_video(menu, asset, Some(value));
         }
     }
 
@@ -2841,7 +2840,8 @@ impl DiscCraftApp {
     ) -> Option<PlaylistAct> {
         let mut act = None;
         self.pick_whip(ui, Port::PlaylistItems(id));
-        let _ = crate::widgets::menu_button(ui, "▶", |ui| {
+        let name = tl!("Add an item or remove the selected one");
+        crate::widgets::symbol_menu(ui, "▶", name, |ui| {
             crate::widgets::submenu(ui, tl!("Specify Link"), |ui| {
                 for (name, item) in playlist_candidates(&self.session.project) {
                     if ui.menu_item(name).clicked() {
@@ -2855,12 +2855,12 @@ impl DiscCraftApp {
             {
                 act = Some(PlaylistAct::Remove);
             }
-        })
-        .tip(tl!("Add an item or remove the selected one"));
+        });
         let up = pick.filter(|index| *index > 0);
         let down = pick.filter(|index| index.saturating_add(1) < entries);
         if ui
             .add_enabled(up.is_some(), crate::widgets::button("▲"))
+            .named(tl!("Up"), (up.is_some(), false))
             .tip(tl!("Up"))
             .clicked()
             && let Some(index) = up
@@ -2869,6 +2869,7 @@ impl DiscCraftApp {
         }
         if ui
             .add_enabled(down.is_some(), crate::widgets::button("▼"))
+            .named(tl!("Down"), (down.is_some(), false))
             .tip(tl!("Down"))
             .clicked()
             && let Some(index) = down
@@ -3583,7 +3584,7 @@ impl DiscCraftApp {
             crate::pickwhip::mark_link_source(ui, port, field.response.rect);
             // Encore のリンクの欄の ▶: コピー / 貼り付け / 削除、項目ごとのサブメニュー（メニューのボタン、
             // タイムラインのチャプター）、前のメニューに戻る / 停止。
-            let _ = crate::widgets::menu_button(ui, "▶", |ui| {
+            crate::widgets::symbol_menu(ui, "▶", tl!("Link"), |ui| {
                 if let Some(link) = self.link_menu(ui, current, targets, link_back_here(&port)) {
                     selected = Some(link);
                 }
@@ -3592,8 +3593,7 @@ impl DiscCraftApp {
                 if ui.menu_item(tl!("Specify Link…")).clicked() {
                     self.open_link_dialog_for(port, current);
                 }
-            })
-            .tip(tl!("Link"));
+            });
         });
         selected
     }
@@ -3722,10 +3722,12 @@ impl DiscCraftApp {
                 }
             });
         }
-        // スライドショーと再生リストはそのまま選ぶ。
+        // スライドショーと再生リスト、チャプターの再生リスト（M6.1141 まで抜けていた）はそのまま選ぶ。
         for (text, link) in targets {
-            if matches!(link, Link::Slideshow { .. } | Link::Playlist { .. })
-                && ui.menu_check(current == link, text.as_str()).clicked()
+            if matches!(
+                link,
+                Link::Slideshow { .. } | Link::Playlist { .. } | Link::ChapterPlaylist { .. }
+            ) && ui.menu_check(current == link, text.as_str()).clicked()
             {
                 chosen = Some(link.clone());
             }
@@ -4171,11 +4173,6 @@ fn capacity_name(capacity: Capacity) -> &'static str {
         Capacity::Custom { .. } => tl!("Custom"),
     }
 }
-
-/// 動画の背景にしたときのループの初めの長さ（秒）。
-pub(crate) const DEFAULT_LOOP_SECONDS: u32 = 10;
-/// モーションメニューのループの最長（秒。検査と同じ）。
-const MAX_LOOP_SECONDS: u32 = 30;
 
 /// アセットを 1 つ選ぶ行。選び直したらそのアセットを返す。
 fn asset_choice(

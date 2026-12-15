@@ -17,6 +17,7 @@ use filmcraft_frame::{Chroma, PixelData, VideoFrame};
 use filmcraft_time::{FrameRate, Tick};
 
 use crate::TranscodeError;
+use crate::film_pictures::FilmPictures;
 use crate::plane_colour::{PlanePicture, full_chroma};
 use crate::source::Source;
 use crate::stream_fields::SLACK;
@@ -331,6 +332,8 @@ pub(crate) struct Woven {
     top_first: bool,
     rate: filmcraft_time::FrameRate,
     frames: Vec<(i64, Arc<VideoFrame>)>,
+    /// M6.1154: the whole pictures of a film in it.
+    film: Option<FilmPictures>,
 }
 
 /// The decoded frames [`Woven`] keeps.
@@ -346,6 +349,14 @@ struct Place {
     end: Tick,
 }
 
+impl Place {
+    /// The middle of its time.
+    fn middle(&self) -> Tick {
+        let half = self.end.0.saturating_sub(self.start.0) / 2;
+        Tick(self.start.0.saturating_add(half))
+    }
+}
+
 impl Woven {
     /// For an interlaced `source`; none for a progressive one.
     pub(crate) fn of(source: &Source) -> Option<Self> {
@@ -355,7 +366,24 @@ impl Woven {
             top_first,
             rate,
             frames: Vec::new(),
+            film: None,
         })
+    }
+
+    /// For frames of `rate` whose top field comes first or not.
+    #[cfg(test)]
+    pub(crate) fn made(rate: FrameRate, top_first: bool) -> Self {
+        Self {
+            top_first,
+            rate,
+            frames: Vec::new(),
+            film: None,
+        }
+    }
+
+    /// M6.1154: with the pictures of `film`, which is in the source's fields, shown where they are found.
+    pub(crate) fn with_film(self, film: Option<FilmPictures>) -> Self {
+        Self { film, ..self }
     }
 
     /// The picture at `time` ([`Moment::frame`]).
@@ -369,6 +397,13 @@ impl Woven {
 
     /// What the picture at `time` is made of.
     pub(crate) fn moment(&mut self, source: &Source, time: Tick) -> Result<Moment, TranscodeError> {
+        let mut time = time;
+        if let Some(film) = &mut self.film {
+            if let Some(whole) = film.picture(source, time)? {
+                return Ok(Moment::whole(whole));
+            }
+            time = film.field_time().unwrap_or(time);
+        }
         let place = self.place_at(source, time);
         let (frame, around) = self.around(source, time)?;
         let keep_top = top_at(time.0, place.start.0, place.length, self.top_first);
@@ -464,16 +499,21 @@ impl Woven {
         self.top_first
     }
 
+    /// M6.1166: what a source whose frames are evenly spaced shows at `time` ([`Woven::moment`]): the frame, by a time in
+    /// the middle of it, and whether its second field is shown.
+    pub(crate) fn field_at(&self, time: Tick) -> (Tick, bool) {
+        let place = self.evenly(self.rate.frame_at(time));
+        let keep_top = top_at(time.0, place.start.0, place.length, self.top_first);
+        (place.middle(), keep_top != self.top_first)
+    }
+
     /// The source's frame at `place` (asked for at the middle of its time; one kept from before when it is).
     fn frame(&mut self, source: &Source, place: Place) -> Result<Arc<VideoFrame>, TranscodeError> {
-        let Place {
-            index, start, end, ..
-        } = place;
+        let index = place.index;
         if let Some((_, frame)) = self.frames.iter().find(|(kept, _)| *kept == index) {
             return Ok(Arc::clone(frame));
         }
-        let middle = Tick(start.0.saturating_add(end.0.saturating_sub(start.0) / 2));
-        let frame = source.video_frame(middle)?;
+        let frame = source.video_frame(place.middle())?;
         if self.frames.len() >= WOVEN_FRAMES {
             self.frames.remove(0);
         }

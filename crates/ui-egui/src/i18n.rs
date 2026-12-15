@@ -335,6 +335,34 @@ mod tests {
         assert_eq!(Language::En.tr("Select All"), "Select All");
     }
 
+    /// craft-i18n has the dock's panel commands and menu words by their ids (its PR #546, sent from DiscCraft): the UI
+    /// runtime's host, which has these catalogs, reads them in Japanese as soon as craft-libs asks by the id
+    /// (craft-libs issue #4004; M9.168).
+    #[test]
+    fn the_docks_commands_have_japanese_names_by_id() {
+        const LABEL: &str = "A label no catalog knows";
+        let (i18n, lang) = super::shared(Language::Ja);
+        for (id, japanese) in [
+            ("dock.auto_collapse", "アイコンパネルを自動で折りたたむ"),
+            ("dock.close_group", "タブグループを閉じる"),
+            ("dock.close_others", "グループ内の他のパネルを閉じる"),
+            ("dock.collapse_to_icons", "アイコンに折りたたむ"),
+            ("dock.float_group", "タブグループのドッキングを解除"),
+            ("dock.float_panel", "パネルのドッキングを解除"),
+            ("dock.move_group_to", "グループの移動先…"),
+            ("dock.move_panel_to", "パネルの移動先…"),
+            ("dock.step_group_down", "グループを下へ移動"),
+            ("dock.step_group_up", "グループを上へ移動"),
+            ("dock.toggle_maximize", "パネルを最大化"),
+            ("menu.panelAutoCollapse", "アイコンパネルを自動で折りたたむ"),
+            ("menu.panelCollapseToIcons", "アイコンに折りたたむ"),
+            ("menu.panelMoveTo", "パネルの移動先"),
+        ] {
+            assert_eq!(i18n.tid(lang, id, LABEL), japanese, "{id}");
+            assert_eq!(i18n.tid(craft_i18n::Lang::EN, id, LABEL), LABEL, "{id}");
+        }
+    }
+
     /// Every `tl!` literal in the sources must have a Japanese entry, so nothing shows in English
     /// by accident.
     #[test]

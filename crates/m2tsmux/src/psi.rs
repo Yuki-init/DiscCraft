@@ -12,7 +12,8 @@ pub(crate) struct PmtStream {
 }
 
 /// Compute the MPEG-2 CRC-32 used by PSI sections.
-pub(crate) fn crc32_mpeg(data: &[u8]) -> u32 {
+#[must_use]
+pub fn crc32_mpeg(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFF_u32;
 
     for &byte in data {

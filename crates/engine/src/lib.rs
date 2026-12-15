@@ -17,6 +17,7 @@
 use serde_json::Value;
 
 mod commands;
+pub mod files;
 mod gop;
 pub mod metadata;
 pub mod metadata_edit;

@@ -15,6 +15,7 @@ use std::io::Read;
 use std::path::Path;
 
 use craft_media::isobmff;
+use craft_media::mpegts::{Codec, File, Kind, StreamId};
 use filmcraft_media::reader::{FileReader, SharedReader};
 use filmcraft_media::{MediaError, MediaSource};
 use std::sync::Arc;
@@ -23,7 +24,7 @@ use crate::TICKS_PER_SECOND;
 use crate::dts::DtsSound;
 use crate::source::Source;
 use crate::true_hd_ac3::{self, Ac3Sound};
-use crate::ts_streams;
+use crate::{ps_streams, ts_streams};
 
 const DTS: &str = "DTS";
 const TRUE_HD: &str = "Dolby TrueHD";
@@ -36,6 +37,11 @@ const HEAD: u64 = 4096;
 const TRIED: usize = 2_048;
 /// How many PES packets of a stream are looked at for what it is (a Blu-ray's Dolby TrueHD has Dolby Digital between).
 const TRIED_PES: usize = 8;
+/// Where it is remembered which sounds of a file do not decode. ("undecoded sound" was told before M6.1040, without the DTS
+/// of a transport stream, and "undecoded sound 2" before M6.1072, without the Dolby Digital beside its Dolby TrueHD.)
+const FACT: &str = "undecoded sound 3";
+/// What is between their names there (names have no such character).
+const BETWEEN: char = '|';
 
 /// What the sound that starts with `bytes` is, when it is one DiscCraft has no decoder for.
 fn kind_of(bytes: &[u8]) -> Option<&'static str> {
@@ -127,14 +133,30 @@ pub(crate) fn is_dts(bytes: &[u8]) -> bool {
     kind_of(bytes) == Some(DTS)
 }
 
+/// M6.1152: whether the file at `path` has sound and none of it can be had: nothing of it decodes, nor is any DTS that a
+/// disc carries as it is. Such a video (a telephone's old `.3gp`, whose sound is AMR) is one without sound.
+#[must_use]
+pub fn nothing_decodes(path: &Path) -> bool {
+    none_of(path, &undecoded_streams(path))
+}
+
+/// [`nothing_decodes`], as far as it is known without a look into the file.
+pub(crate) fn is_known_mute(path: &Path) -> bool {
+    remembered(path, &listed_sound(path)).is_some_and(|streams| none_of(path, &streams))
+}
+
+/// Whether none of the sound `streams` of the file at `path` can be had, and there are some.
+fn none_of(path: &Path, streams: &[Option<String>]) -> bool {
+    let is_had = |stream: usize| {
+        crate::dts_sound(path, stream).is_some_and(|sound| sound.problem().is_none())
+    };
+    let mut streams = streams.iter().enumerate().peekable();
+    streams.peek().is_some() && streams.all(|(stream, kind)| kind.is_some() && !is_had(stream))
+}
+
 /// [`undecoded_sound`] of every sound stream the media reader lists of a file. The answer is remembered.
 #[must_use]
 pub fn undecoded_streams(path: &Path) -> Vec<Option<String>> {
-    // ("undecoded sound" was told before M6.1040, without the DTS of a transport stream, and "undecoded sound 2" before
-    // M6.1072, without the Dolby Digital beside its Dolby TrueHD.)
-    const FACT: &str = "undecoded sound 3";
-    // (Names have no such character.)
-    const BETWEEN: char = '|';
     // A raw Dolby Digital file decodes, and a Craft document is rendered to sound that does.
     let is_known = path.extension().is_some_and(|extension| {
         ["ac3", "eac3", "ec3", "scraft", "ecproj"]
@@ -144,20 +166,15 @@ pub fn undecoded_streams(path: &Path) -> Vec<Option<String>> {
     if is_known {
         return Vec::new();
     }
-    // (M6.1111: one that had no name is looked at again.)
-    let told = crate::media_cache::fact(FACT, path);
-    if let Some(told) = told.filter(|told| !told.split(BETWEEN).any(|name| name == UNNAMED)) {
-        let names = told.split(BETWEEN);
-        return names
-            .map(|name| (!name.is_empty()).then(|| name.to_owned()))
-            .collect();
+    let own = listed_sound(path);
+    if let Some(told) = remembered(path, &own) {
+        return told;
     }
     let Ok(source) = Source::open(path).or_else(|_| Source::open_audio_or_extracted(path)) else {
         return Vec::new();
     };
     let media = source.media();
     // (The Dolby Digital beside Dolby TrueHD is known to decode by its check words; to try it, all of the file is read.)
-    let own = listed_sound(path);
     let read = source.audio_streams().saturating_sub(own.len());
     let is_checked = |stream: usize| {
         let own = stream.checked_sub(read).and_then(|stream| own.get(stream));
@@ -183,6 +200,23 @@ pub fn undecoded_streams(path: &Path) -> Vec<Option<String>> {
         crate::media_cache::remember(FACT, path, &names.join(&BETWEEN.to_string()));
     }
     found
+}
+
+/// What [`undecoded_streams`] remembers of the file at `path`, of which DiscCraft lists the sounds `own` itself.
+fn remembered(path: &Path, own: &[(StreamId, Carried)]) -> Option<Vec<Option<String>>> {
+    // (M6.1111: one that had no name is looked at again. M6.1113: so is a program stream whose DTS was not listed.)
+    let is_known = |told: &String| {
+        let names: Vec<&str> = told.split(BETWEEN).collect();
+        let last = names.len().checked_sub(own.len());
+        let behind = last.and_then(|last| names.get(last..)).unwrap_or_default();
+        let dts = own.iter().zip(behind);
+        let mut dts = dts.filter(|((_, sound), _)| sound.dts().is_some());
+        !names.contains(&UNNAMED) && last.is_some() && dts.all(|(_, name)| *name == DTS)
+    };
+    let told = crate::media_cache::fact(FACT, path).filter(is_known)?;
+    let names = told.split(BETWEEN);
+    let names = names.map(|name| (!name.is_empty()).then(|| name.to_owned()));
+    Some(names.collect())
 }
 
 /// Whether any of `stream`'s sound decodes: at its start, or (damage there) further in. M6.1040: silence says nothing when
@@ -289,9 +323,9 @@ fn in_mp4(path: &Path, stream: usize) -> Option<(Option<&'static str>, [u8; 4])>
     Some((first.and_then(|first| kind_of(&first)), format))
 }
 
-/// What sound the transport stream at `path` has that is not even listed, so that its video plays without it: Dolby
-/// TrueHD without Dolby Digital beside it, or DTS no disc carries; and (M6.1074) what the FLV file there has that is neither
-/// AAC nor MP3. `None` for any other file.
+/// What sound the transport or (M6.1113) program stream at `path` has that is not even listed, so that its video plays
+/// without it: Dolby TrueHD without Dolby Digital beside it, or DTS no disc carries; and (M6.1074) what the FLV file there
+/// has that is neither AAC nor MP3. `None` for any other file.
 #[must_use]
 pub fn unlisted_sound(path: &Path) -> Option<&'static str> {
     if let Some(sound) = crate::flv::unread_sound(path) {
@@ -347,11 +381,12 @@ impl Carried {
     }
 }
 
-/// A sound stream of a transport stream that the media reader does not list ([`crate::ts_sound_pids`]).
+/// A sound stream of a transport stream that the media reader does not list ([`crate::ts_sound_pids`]), or (M6.1113) of a
+/// program stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PrivateSound {
-    /// The PID of its packets.
-    pid: u16,
+    /// Which packets it is in.
+    id: StreamId,
     /// What it is: DTS, Dolby TrueHD or MLP.
     kind: &'static str,
     /// What can be used of it.
@@ -374,27 +409,68 @@ impl PrivateSound {
     /// As a remembered fact.
     fn told(&self) -> String {
         let carried = self.carried.map(Carried::told).unwrap_or_default();
-        format!("{}:{}:{carried}", self.pid, self.kind)
+        let id = match self.id {
+            StreamId::Pid(pid) => pid.to_string(),
+            StreamId::Ps { sub_id, .. } => format!("{SUB_STREAM}{}", sub_id.unwrap_or_default()),
+        };
+        format!("{id}:{}:{carried}", self.kind)
     }
 
     /// [`told`](Self::told) read back.
     fn heard(told: &str) -> Option<Self> {
         let mut parts = told.split(':');
-        let pid = parts.next()?.parse().ok()?;
+        let id = parts.next()?;
+        let id = match id.strip_prefix(SUB_STREAM) {
+            Some(number) => sub_stream(number.parse().ok()?),
+            None => StreamId::Pid(id.parse().ok()?),
+        };
         let name = parts.next()?;
         let kind = [DTS, TRUE_HD, MLP].into_iter().find(|kind| *kind == name)?;
         let carried = parts.next().and_then(Carried::heard);
-        Some(Self { pid, kind, carried })
+        Some(Self { id, kind, carried })
     }
 }
 
-/// The sound streams of the transport stream at `path` that the media reader does not list and DiscCraft does, behind
-/// those it lists ([`crate::listed`]): their PIDs, and what they are. None for any other file.
-pub(crate) fn listed_sound(path: &Path) -> Vec<(u16, Carried)> {
+/// What the packets of a program stream's private sound are called in a remembered fact, before their number.
+const SUB_STREAM: char = 'p';
+
+/// The sound `number` of a program stream's private stream 1.
+const fn sub_stream(number: u8) -> StreamId {
+    StreamId::Ps {
+        stream_id: ps_streams::PRIVATE,
+        sub_id: Some(number),
+    }
+}
+
+/// The sound streams of the transport or program stream at `path` that the media reader does not list and DiscCraft does,
+/// behind those it lists ([`crate::listed`]): which packets they are in, and what they are. None for any other file.
+pub(crate) fn listed_sound(path: &Path) -> Vec<(StreamId, Carried)> {
     private_sound(path)
         .iter()
-        .filter_map(|sound| Some((sound.pid, sound.listed()?)))
+        .filter_map(|sound| Some((sound.id, sound.listed()?)))
         .collect()
+}
+
+/// M6.1113: the sound streams of the transport or program stream at `path` in the order DiscCraft numbers them, as their
+/// numbers in its index `file` (`None`: it is not in there): those the media reader lists, then those of [`listed_sound`].
+pub(crate) fn in_order(path: &Path, file: &File) -> Vec<Option<usize>> {
+    let sounds = |is_one: fn(&Codec) -> bool| {
+        let streams = file.streams.iter().enumerate();
+        let sounds =
+            streams.filter(move |(_, one)| one.kind() == Kind::Audio && is_one(&one.codec));
+        sounds.map(|(number, _)| number)
+    };
+    let mut order: Vec<Option<usize>> =
+        sounds(|codec| !matches!(codec, Codec::Dts | Codec::TrueHd))
+            .map(Some)
+            .collect();
+    let own = listed_sound(path).into_iter();
+    order.extend(own.map(|(id, _)| file.streams.iter().position(|one| one.id == id)));
+    if order.is_empty() {
+        // (DTS alone, which no disc carries: the media reader lists it.)
+        order.extend(sounds(|_| true).map(Some));
+    }
+    order
 }
 
 /// Whether the transport stream at `path` has any of that sound, whatever it says it is (M6.1115).
@@ -402,20 +478,18 @@ pub(crate) fn has_private_sound(path: &Path) -> bool {
     !private_sound(path).is_empty()
 }
 
-/// The sound streams of the transport stream at `path` that the media reader does not list, in its programme's order.
-/// None for any other file. Only the file's head is read (a Blu-ray's clips have many gigabytes); the answer is
-/// remembered.
+/// The sound streams of the transport stream at `path` that the media reader does not list, in its programme's order, and
+/// (M6.1113) the DTS of a program stream, which it does not list beside other sound. None for any other file. Only the file's
+/// head is read (a Blu-ray's clips have many gigabytes); the answer is remembered.
 fn private_sound(path: &Path) -> Vec<PrivateSound> {
     // ("private sound" was told before M6.1072, without the Dolby Digital beside Dolby TrueHD.)
     const FACT: &str = "private sound 2";
     const BETWEEN: char = '|';
-    let read = |length: u64| {
-        let mut head = Vec::new();
-        let file = std::fs::File::open(path).ok()?;
-        let _ = file.take(length).read_to_end(&mut head).ok()?;
-        Some(head)
+    let read = |length: u64| crate::programmes::head_of(path, length);
+    let is_one = |head: Vec<u8>| {
+        ts_streams::packet_layout(&head).is_some() || ps_streams::is_program_stream(&head)
     };
-    if !read(HEAD).is_some_and(|head| ts_streams::packet_layout(&head).is_some()) {
+    if !read(HEAD).is_some_and(is_one) {
         return Vec::new();
     }
     if let Some(told) = crate::media_cache::fact(FACT, path) {
@@ -435,6 +509,9 @@ fn private_sound(path: &Path) -> Vec<PrivateSound> {
 
 /// [`private_sound`] of the bytes of a file's head.
 fn private(head: &[u8]) -> Vec<PrivateSound> {
+    if ps_streams::is_program_stream(head) {
+        return dts_of_a_dvd(head);
+    }
     let Some((layout, streams)) = ts_streams::programme(head) else {
         return Vec::new();
     };
@@ -459,9 +536,36 @@ fn private(head: &[u8]) -> Vec<PrivateSound> {
             .flatten()
             .map(|sound| (TRUE_HD, Some(Carried::Ac3(sound))));
         let (kind, carried) = beside.or(found)?;
-        Some(PrivateSound { pid, kind, carried })
+        Some(PrivateSound {
+            id: StreamId::Pid(pid),
+            kind,
+            carried,
+        })
     };
     private.filter_map(sound).collect()
+}
+
+/// M6.1113: the DTS of the program stream that starts with `head`: a DVD has it in the sub-streams 0x88 to 0x8F of private
+/// stream 1.
+fn dts_of_a_dvd(head: &[u8]) -> Vec<PrivateSound> {
+    let mut found = std::collections::BTreeMap::<u8, DtsSound>::new();
+    let sounds = ps_streams::packets(head)
+        .filter(|(id, _)| *id == ps_streams::PRIVATE)
+        .filter_map(|(_, packet)| ps_streams::private_sound(packet))
+        .filter(|(number, _)| matches!(number, 0x88..=0x8F));
+    for (number, sound) in sounds {
+        if !found.contains_key(&number)
+            && let Some(sound) = DtsSound::of(sound)
+        {
+            let _ = found.insert(number, sound);
+        }
+    }
+    let sounds = found.into_iter().map(|(number, sound)| PrivateSound {
+        id: sub_stream(number),
+        kind: DTS,
+        carried: Some(Carried::Dts(sound)),
+    });
+    sounds.collect()
 }
 
 #[cfg(test)]
@@ -558,6 +662,13 @@ mod tests {
             let found: Vec<Option<&str>> = found.iter().map(Option::as_deref).collect();
             assert_eq!(found.get(..expected.len()), Some(expected), "{name}");
             assert_eq!(unlisted_sound(&file), unlisted, "{name}");
+            // M6.1152: a video is silent when none of its sound can be had (the DTS of `c`, `d` and `e` goes as it is).
+            let is_mute = name == "m.3gp";
+            if has_video {
+                assert_eq!(nothing_decodes(&file), is_mute, "{name}");
+                let probe = crate::probe_video(&file).unwrap();
+                assert_eq!(probe.has_audio, !is_mute, "{name}");
+            }
         }
     }
 

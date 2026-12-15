@@ -75,3 +75,40 @@ LGPL-2.1 は上の一覧にない。このプログラムの中の libfuse に�
 | zlib 1.3.1 | Jean-loup Gailly、Mark Adler | Zlib | [zlib](https://github.com/madler/zlib)（Alpine Linux 3.21 のパッケージ） |
 | mimalloc 2.1.7 | Microsoft Corporation、Daan Leijen | MIT | [mimalloc](https://github.com/microsoft/mimalloc)（Alpine Linux 3.21 のパッケージ） |
 | musl 1.2.5（C のライブラリ） | Rich Felker ほか | MIT | [musl](https://musl.libc.org/)（Alpine Linux 3.21 のパッケージ） |
+
+## Craft のクレートがプログラムに入れるテーマ、アイコン、フォント、表
+
+リポジトリには置かない。DiscCraft が使う Craft のクレート（craft-libs、FilmCraft、EffectCraft、egui）が、ビルドのときにプログラムに入れる。
+表示とライセンスの全文は NOTICE。Craft の版を上げたときは、その版の NOTICE と ATTRIBUTION.md、アイコンの ATTRIBUTION.md
+（`crates/ui-contract/icons/`）と比べる。
+
+| 部分 | 作者 | ライセンス | 出典 |
+|---|---|---|---|
+| テーマ Nord の色 | Sven Greb | MIT | [Nord](https://github.com/nordtheme/nord)（craft-theme） |
+| テーマ One Dark の色 | GitHub Inc. | MIT | [Atom](https://github.com/atom/atom) の one-dark-ui と one-dark-syntax（craft-theme） |
+| テーマ Gruvbox の色 | Pavel Pertsev | MIT | [Gruvbox](https://github.com/morhetz/gruvbox)（craft-theme） |
+| テーマ Solarized Light の色 | Ethan Schoonover | MIT | [Solarized](https://github.com/altercation/solarized)（craft-theme） |
+| テーマ Tokyo Night の色 | Enkia | MIT | [Tokyo Night](https://github.com/enkia/tokyo-night-vscode-theme)（craft-theme） |
+| アイコン Lucide 1.63.0 | Lucide の作者たち、Cole Bemis（Feather から来たもの） | ISC AND MIT | [Lucide](https://github.com/lucide-icons/lucide)（craft-ui-contract） |
+| アイコン Phosphor 2.0.8（Craft のアプリが描き足したものは MIT OR Apache-2.0） | Phosphor Icons | MIT | [Phosphor](https://github.com/phosphor-icons/core)（craft-ui-contract） |
+| アイコン IBM Carbon 11.119.0 | IBM Corp. | Apache-2.0 | [Carbon](https://github.com/carbon-design-system/carbon)（craft-ui-contract） |
+| アイコン Tabler Icons 3.50.0 | Paweł Kuna | MIT | [Tabler Icons](https://github.com/tabler/tabler-icons)（craft-ui-contract） |
+| フォント Inter | The Inter Project Authors | OFL-1.1 | [Inter](https://github.com/rsms/inter)（craft-ui-contract、FilmCraft、EffectCraft） |
+| フォント Noto Serif | The Noto Project Authors | OFL-1.1 | [Noto](https://github.com/notofonts/latin-greek-cyrillic)（FilmCraft、EffectCraft） |
+| フォント JetBrains Mono | The JetBrains Mono Project Authors | OFL-1.1 | [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)（FilmCraft、EffectCraft） |
+| フォント Ubuntu Light | Canonical Ltd. | Ubuntu-font-1.0 | [egui の epaint_default_fonts](https://github.com/storytold/egui) |
+| フォント Hack | Source Foundry Authors、Bitstream Inc. | MIT AND Bitstream-Vera | [Hack](https://github.com/source-foundry/Hack)（egui の epaint_default_fonts） |
+| フォント egui-icons（emoji-icon-font の 5 文字） | John Slegers | MIT | [emoji-icon-font](https://github.com/jslegers/emoji-icon-font)（egui の epaint_default_fonts） |
+| PDF の標準の 14 書体の代わりのフォント | Foxit Software Inc.、PDFium Authors | BSD-3-Clause | [PDFium](https://pdfium.googlesource.com/pdfium/)（craft-libs の hayro-interpret） |
+| PDF の日本語・中国語・韓国語の文字コードの表（CMap。絵も字形もない、文字コードの表） | Adobe | BSD-3-Clause | [cmap-resources](https://github.com/adobe-type-tools/cmap-resources)（craft-libs の hayro-cmap） |
+| CMYK の色のプロファイル CGATS001Compat-v2-micro | Clinton Ingram | CC0-1.0 | [Compact-ICC-Profiles](https://github.com/saucecontrol/Compact-ICC-Profiles)（craft-libs の hayro-interpret） |
+| 文字と地域の表（CLDR 48.2.1 など） | Unicode, Inc. | Unicode-3.0 | [ICU4X](https://github.com/unicode-org/icu4x)、craft-i18n |
+| XPM の絵の色の名前 | X.Org Foundation と X11 の作者たち | MIT | [rgb.txt](https://gitlab.freedesktop.org/xorg/app/rgb)（craft-image-codecs） |
+| Apple Lossless のデコーダー（Apple の参照実装を Rust に移して変えたもの） | Apple Inc. | Apache-2.0 | [alac](https://github.com/macosforge/alac)（craft-audio） |
+| jpeg-encoder 0.7.1（JPEG の書き出し。Independent JPEG Group の成果に基づく部分がある） | Volker Ströbel、Thomas G. Lane、Guido Vollbeding、D. R. Commander | MIT AND IJG | [jpeg-encoder](https://crates.io/crates/jpeg-encoder) |
+
+アイコンの組 Phosphor に Craft が描き足したものの中に、craft-libs が「Premiere Pro の形」「After Effects の形」にならったと書いている 22 の絵がある。
+プログラムにはデータとして入るが、DiscCraft の画面には出さない（AGENTS.md のルール 2）: `sync-lock`、`mark-in`、`mark-out`、`insert-clip`、
+`overwrite-clip`、`lift-clip`、`extract-clip`、`keyframe-linear`、`keyframe-bezier`、`keyframe-auto-bezier`、`keyframe-hold`、`keyframe-ease-in`、
+`keyframe-ease-out`、`keyframe-easy-ease`、`key-linear`、`key-linear-filled`、`key-hold`、`key-bezier`、`key-auto-bezier`、`key-continuous-bezier`、
+`key-ease-in`、`key-ease-out`。

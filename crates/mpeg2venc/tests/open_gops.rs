@@ -9,7 +9,7 @@ use disccraft_mpeg2venc::encoder::{
     CodedPicture, Encoder, EncoderConfig, Format, GopStart, pulldown_flags,
 };
 use disccraft_mpeg2venc::{
-    Frame420, Standard, close_start, hold_end, hold_start, hold_still, without_last,
+    Frame420, Standard, close_start, hold_end, hold_start, hold_still, hold_within, without_last,
     without_leading,
 };
 
@@ -674,4 +674,114 @@ fn a_gop_is_shown_without_its_last_picture() {
     assert!(without_last(&gop[..2], true).is_some());
     assert!(without_last(&gop[..1], true).is_none());
     assert!(without_last(&[], true).is_none());
+}
+
+/// M6.1190: pictures in the middle of a GOP are shown for longer ([`hold_within`]): an I or P picture by P pictures that
+/// repeat it, decoded before the next one, and a B picture (those shown before the I picture of an open GOP too) by itself
+/// again. Every picture of the stream is the same to the bit, those of the GOP are numbered in the order they are shown,
+/// and each is shown from the field after the one before.
+#[test]
+fn pictures_in_the_middle_of_a_gop_are_shown_for_longer() {
+    for film in [false, true] {
+        let sources: Vec<Frame420> = (0..48).map(|t| panning(720, 480, t)).collect();
+        let (es, pictures) = encode(&sources, (true, film), &[], 5_000_000);
+        let whole = decode(&es);
+        let starts: Vec<usize> = (0..pictures.len())
+            .filter(|&index| pictures[index].gop_start)
+            .collect();
+        // The second GOP, an open one.
+        let group = &pictures[starts[1]..starts[2]];
+        let gop: Vec<&[u8]> = group.iter().map(|one| one.data.as_slice()).collect();
+        let first = group.iter().map(|one| one.display).min().unwrap() as usize;
+        let place_of = |one: &CodedPicture| one.display as usize - first;
+        let anchors: Vec<usize> = group
+            .iter()
+            .filter(|one| !one.stats.bidirectional)
+            .map(place_of)
+            .collect();
+        let others: Vec<usize> = group
+            .iter()
+            .filter(|one| one.stats.bidirectional)
+            .map(place_of)
+            .collect();
+        let last = gop.len() - 1;
+        assert!(anchors.contains(&last) && others.contains(&0));
+        let (before, length) = (
+            pictures[..starts[1]]
+                .iter()
+                .map(|one| one.data.len())
+                .sum::<usize>(),
+            gop.iter().map(|data| data.len()).sum::<usize>(),
+        );
+        for holds in [
+            vec![(anchors[0], 1)],
+            vec![(anchors[1], 2)],
+            vec![(0, 1)],
+            vec![(others[3], 3), (others[4], 1)],
+            vec![(0, 2), (anchors[0], 1), (others[2], 1), (anchors[2], 2)],
+        ] {
+            let at = format!("{holds:?} (film: {film})");
+            let made = hold_within(&gop, gop[0], &holds).unwrap();
+            let more: usize = holds.iter().map(|(_, count)| count).sum();
+            assert_eq!(made.len(), gop.len() + more, "{at}");
+            let mut numbers: Vec<u16> = made.iter().map(|one| one.number).collect();
+            numbers.sort_unstable();
+            assert_eq!(numbers, (0..made.len() as u16).collect::<Vec<_>>(), "{at}");
+            for one in &made {
+                assert_eq!(
+                    temporal_reference(&one.data),
+                    Some(u32::from(one.number)),
+                    "{at}"
+                );
+                if let Some(own) = one.own {
+                    assert_eq!(one.data.len(), gop[own].len(), "{at}");
+                }
+            }
+
+            let mut stream = es[..before].to_vec();
+            stream.extend(made.iter().flat_map(|one| one.data.iter().copied()));
+            stream.extend_from_slice(&es[before + length..]);
+            let decoded = decode(&stream);
+            assert_eq!(decoded.len(), whole.len() + more, "{at}");
+            let mut expected = Vec::new();
+            for index in 0..whole.len() {
+                expected.push(index);
+                let place = index.checked_sub(first);
+                if let Some((_, count)) = holds.iter().find(|(held, _)| Some(*held) == place) {
+                    expected.extend(std::iter::repeat_n(index, *count));
+                }
+            }
+            let mut top = decoded[0].top_field_first;
+            for (index, (picture, own)) in decoded.iter().zip(&expected).enumerate() {
+                let same = &whole[*own];
+                assert!(
+                    picture.y == same.y && picture.cb == same.cb && picture.cr == same.cr,
+                    "picture {index}, {at}"
+                );
+                assert_eq!(picture.top_field_first, top, "picture {index}, {at}");
+                top ^= picture.repeat_first_field;
+            }
+        }
+        // Not the picture shown last (the next GOP's first ones may be shown before what repeats it), nor one that is not
+        // there.
+        assert!(hold_within(&gop, gop[0], &[(last, 1)]).is_none());
+        assert!(hold_within(&gop, gop[0], &[(last + 1, 1)]).is_none());
+        assert_eq!(hold_within(&gop, gop[0], &[]).unwrap().len(), gop.len());
+        // Where a P picture was lost, the B pictures that were to be shown before it are shown before the one decoded before
+        // them, as a decoder shows them, and are numbered so.
+        let lost = (1..gop.len())
+            .find(|at| place_of(&group[*at]) == anchors[2])
+            .unwrap();
+        let before = (0..lost)
+            .rfind(|at| !group[*at].stats.bidirectional)
+            .unwrap();
+        assert!(group[lost + 1].stats.bidirectional);
+        let mut without = gop.clone();
+        let _ = without.remove(lost);
+        let made = hold_within(&without, gop[0], &[]).unwrap();
+        let number = |own: usize| made.iter().find(|one| one.own == Some(own)).unwrap().number;
+        assert!(number(lost) < number(before));
+        assert!(place_of(&group[lost + 1]) > place_of(&group[before]));
+    }
+    assert!(hold_within(&[], &[], &[]).is_none());
 }

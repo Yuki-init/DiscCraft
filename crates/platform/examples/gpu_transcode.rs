@@ -9,6 +9,33 @@
 
 use std::io::{Read, Write};
 
+use disccraft_transcode::hd::{GpuPicture, GpuShown, GpuShows};
+
+/// Each picture is coded once, as it comes, `frame` (100 ns) after the one before.
+struct Keep {
+    frame: i64,
+    frames: u64,
+}
+
+impl GpuShows for Keep {
+    fn decoded(&mut self, _: i64, _: Vec<u8>) -> Result<Vec<GpuShown>, String> {
+        let number = self.frames;
+        self.frames += 1;
+        Ok(vec![GpuShown {
+            time: self.frame * number as i64,
+            picture: GpuPicture::Decoded(number),
+        }])
+    }
+
+    fn ended(&mut self) -> Result<Vec<GpuShown>, String> {
+        Ok(Vec::new())
+    }
+
+    fn needed(&self) -> u64 {
+        self.frames
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let (Some(input), Some(codec), Some(output)) = (args.get(1), args.get(2), args.get(3)) else {
@@ -48,16 +75,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pairs: false,
         moments: None,
         scale: None,
+        film: None,
     };
     let mut transcoder = disccraft_platform::GpuTranscoder::open(codec, &config, &place)?;
     let frame = 10_000_000i64 * i64::from(fps_den) / i64::from(fps_num);
-    let mut frames = 0i64;
-    // Each picture once, as it comes.
-    let mut keep = |_: i64, _: Option<i64>| {
-        let pts = frames * frame;
-        frames += 1;
-        vec![pts]
-    };
+    let mut keep = Keep { frame, frames: 0 };
     let mut file = std::io::BufReader::new(std::fs::File::open(input)?);
     let mut out = std::io::BufWriter::new(std::fs::File::create(output)?);
     let started = std::time::Instant::now();
@@ -76,6 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     out.flush()?;
     let seconds = started.elapsed().as_secs_f64();
+    let frames = keep.frames;
     println!(
         "{frames} frames in {seconds:.2} s = {:.1} fps",
         frames as f64 / seconds

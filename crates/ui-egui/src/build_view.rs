@@ -872,17 +872,7 @@ impl DiscCraftApp {
             }
 
             // M6.754: a build from a disc made before counts no titles (the project's are not that disc's).
-            let summary = self.last_build.as_ref().map(|report| {
-                if report.titles == 0 {
-                    return format_bytes(report.total_bytes);
-                }
-                tlf!(
-                    "Titles {titles} / chapters {chapters} / {size}",
-                    titles = report.titles,
-                    chapters = report.chapters,
-                    size = format_bytes(report.total_bytes)
-                )
-            });
+            let summary = self.last_build.as_ref().map(crate::build_done::summary_of);
 
             if let Some(summary) = summary {
                 ui.label(summary);

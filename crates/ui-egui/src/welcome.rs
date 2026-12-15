@@ -4,6 +4,7 @@ use crate::widgets::CraftMenuRows as _;
 use crate::widgets::CraftTips as _;
 use std::path::{Path, PathBuf};
 
+use crate::accessible::{Accessible as _, Item};
 use crate::i18n::tl;
 use crate::new_project::{FormAction, NewProjectForm, draw_new_project};
 use crate::widgets::DialogAnswer;
@@ -95,7 +96,7 @@ impl Welcome {
         // M9.90: the product's name in the title band with its version after it, Exit in the footer.
         let mut inner = None;
         let answer = crate::widgets::dialog("welcome", "DiscCraft")
-            .title_note(env!("CARGO_PKG_VERSION"))
+            .title_note(disccraft_project::version::number())
             .button(tl!("Exit"), DialogRole::Other)
             .show(ui, |ui| {
                 ui.set_width(DIALOG_WIDTH);
@@ -261,11 +262,15 @@ fn draw_recent(ui: &mut Ui, recent: &[PathBuf]) -> Option<WelcomeChoice> {
                 .show(ui, |ui| {
                     // Rows touch, so the list shows whole rows until it scrolls.
                     crate::theme::item_gap_y(ui, 0.0);
+                    // M6.1186: ↑ / ↓, Home and End take the keyboard from project to project (nothing is chosen in
+                    // this list: Enter opens the project, as a click does).
+                    let mut keys = crate::list_keys::Rows::new("recent_projects");
                     for path in recent {
-                        if let Some(picked) = recent_row(ui, path) {
+                        if let Some(picked) = recent_row(ui, &mut keys, path) {
                             choice = Some(picked);
                         }
                     }
+                    let _ = keys.pressed(ui.ctx(), false);
                 });
         });
 
@@ -274,12 +279,24 @@ fn draw_recent(ui: &mut Ui, recent: &[PathBuf]) -> Option<WelcomeChoice> {
 
 /// One row of the recent list: the name and when it last changed, the folder below. A project that is no longer
 /// there is dimmed and cannot be opened; any can be taken off the list from its context menu.
-fn recent_row(ui: &mut Ui, path: &Path) -> Option<WelcomeChoice> {
+fn recent_row(
+    ui: &mut Ui,
+    keys: &mut crate::list_keys::Rows,
+    path: &Path,
+) -> Option<WelcomeChoice> {
     let entry = RecentEntry::new(path);
     let exists = entry.modified.is_some();
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-    let response = response.tip(path.display().to_string());
+    let response = response
+        .item(|| {
+            let missing = || tl!("Not found").to_owned();
+            let when = entry.modified.clone().unwrap_or_else(missing);
+            let kind = crate::accessible::joined(&when, &entry.folder);
+            Item::entry(&entry.name, &kind, false)
+        })
+        .tip(path.display().to_string());
+    keys.row(ui, &response, false);
 
     let visuals = ui.visuals();
     if response.hovered() && exists {

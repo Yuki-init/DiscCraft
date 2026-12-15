@@ -413,7 +413,8 @@ fn picture(path: &str) -> ((u32, u32), Vec<[u8; 4]>) {
 
 /// M6.1025: a still menu comes in as its picture, with its time and what follows it (it was a video of one second played
 /// for ever, with sound or not), a moving one plays as often as the disc plays it and again from its loop point, and an
-/// SD menu of a 16:9 disc is 16:9 (it was 4:3).
+/// SD menu of a 16:9 disc is 16:9 (it was 4:3). M6.1180: the disc has the short loop several times in a row in its clip;
+/// the menu that comes in is the one play (it was all of them, played once).
 #[test]
 fn a_still_menu_is_still_and_a_moving_one_plays_as_often_as_on_the_disc() {
     let Some(ffmpeg) = ffmpeg() else {

@@ -13,6 +13,7 @@ use crate::widgets::CraftTips as _;
 use crate::widgets::CraftWidgets as _;
 
 use craft_ui::sections::DialogRole;
+use disccraft_project::version;
 use egui::Context;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -34,22 +35,13 @@ pub(crate) fn manual_url(language: Language) -> &'static str {
     }
 }
 
-/// The release this build was made for: `DISCCRAFT_RELEASE` when the published executables are built (for
-/// example `v0.1.0-alpha.5`); `None` for a build from the source.
-pub(crate) fn release_tag() -> Option<&'static str> {
-    option_env!("DISCCRAFT_RELEASE").filter(|tag| !tag.trim().is_empty())
-}
-
-/// The version as people see it: the package version and the release, or that it is a build from the source.
+/// The version as the window says it: the release, or that it is a build from the source, in the interface's language
+/// ([`version::text`] is what reports have).
 pub(crate) fn version_text() -> String {
-    match release_tag() {
-        Some(tag) => format!("{} ({tag})", env!("CARGO_PKG_VERSION")),
-        None => format!(
-            "{} ({})",
-            env!("CARGO_PKG_VERSION"),
-            tl!("development build")
-        ),
-    }
+    version::release().map_or_else(
+        || format!("{} ({})", version::number(), tl!("development build")),
+        str::to_owned,
+    )
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -88,7 +80,8 @@ pub fn enable_media_cache() {
 pub fn install_crash_log() {
     const NAMES: craft_platform::logs::LogNames = craft_platform::logs::LogNames::new("disccraft");
     let logger = craft_platform::logs::install(NAMES);
-    let version = env!("CARGO_PKG_VERSION");
+    // (M6.1170: a crash record said 0.1.0 of every release.)
+    let version = version::text();
     craft_platform::logs::crash::install("DiscCraft", version, None);
     let (Some(logger), Some(dir)) = (logger, logs_dir()) else {
         return;
@@ -97,7 +90,7 @@ pub fn install_crash_log() {
         Ok(path) => {
             log::info!(
                 "DiscCraft {} on {} ({})",
-                version_text(),
+                version,
                 std::env::consts::OS,
                 std::env::consts::ARCH
             );

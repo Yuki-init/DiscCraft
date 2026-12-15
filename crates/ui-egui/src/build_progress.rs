@@ -27,6 +27,8 @@ const WINDOW_TITLE: &str = "DiscCraft";
 pub(crate) struct ProgressWatch {
     /// A build or a writing ran at the last frame (its end lights the taskbar button).
     busy: bool,
+    /// The sound of the last job's end: well or not (M6.1144; none yet, or it is off).
+    pub(crate) sounded: Option<bool>,
     /// What the computer was last asked to stay awake for.
     pub(crate) awake: Awake,
     /// M6.1054: whether the window's thread was last asked to come before DiscCraft's others, and whether all of them after
@@ -258,6 +260,12 @@ impl DiscCraftApp {
         seconds_left(now.duration_since(since).as_secs_f64(), from, fraction)
     }
 
+    /// A job's result has come (M6.1144): it ran until now, seen by a frame or not. One that failed at once, before the
+    /// frame after its start, ended without its sound and the taskbar button's light.
+    pub(crate) fn job_ran(&mut self) {
+        self.progress_watch.busy = true;
+    }
+
     /// Tells the taskbar button how far the job is, when that changed; when a job has just ended, lights the button
     /// unless the window is in front.
     pub(crate) fn update_taskbar(&mut self, ctx: &Context, running: bool) {
@@ -290,6 +298,12 @@ impl DiscCraftApp {
         }
         let ended = self.progress_watch.busy && !running;
         self.progress_watch.busy = running;
+        // M6.1144: heard whether the window is in front or not. A job the user stopped ends without.
+        let well =
+            self.build_done.is_some() || matches!(self.disc.prompt, Some(WriterPrompt::NextCopy));
+        if ended && (well || failed) {
+            self.sound_the_end(!failed);
+        }
         let in_front = ctx.input(|input| input.viewport().focused) == Some(true);
         if ended && !in_front && crate::sandbox::allows("light the taskbar button") {
             let _ = taskbar::flash(WINDOW_TITLE);

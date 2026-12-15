@@ -977,8 +977,8 @@ mod tests {
         let started = std::time::Instant::now();
         // M6.692: until the import has run, not a fixed 100 ms: the folder's answer reaches the import on a later pass,
         // and on a loaded machine (the quality gate) the import had not started by then and the test read the empty
-        // folder's message. Up to 2 minutes: PhotoCraft's PSD reading starts some 30 threads a file
-        // (photocraft#19880), and in the gate the two documents took over 30 s.
+        // folder's message. Up to 2 minutes: in the gate the two documents took over 30 s to read before M9.164
+        // (photocraft#19880).
         while window.app.library_import.is_some() || window.app.user_library.sets.is_empty() {
             assert!(started.elapsed().as_secs() < 120, "{}", window.app.status);
             let _ = window.pass(Vec::new());

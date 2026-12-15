@@ -75,16 +75,18 @@ fn keeping_source_video_refuses_uhd_before_trying_to_decode_its_audio()
         "{message}"
     );
     assert!(!output.join("BDMV").exists());
-    // M6.962: its sound cannot go on the disc either. Both are said at once, in Project Check too.
-    let sound = message.find("has Dolby TrueHD sound");
-    assert!(sound > message.find("3840x2160"), "{message}");
+    // M6.1152: its only sound, Dolby TrueHD, does not stop it (M6.962 did): the title is silent, and Project Check says so.
+    assert!(!message.contains("TrueHD"), "{message}");
     let codes = |project: &Project| -> Vec<&str> {
         let stops = disccraft_dvd::build_stops(project);
         stops.iter().map(|stop| stop.code).collect()
     };
-    assert_eq!(codes(&project), ["sourceTooLarge", "undecodedSound"]);
+    assert_eq!(codes(&project), ["sourceTooLarge"]);
     project.settings.bd_source_video_only = false;
-    assert_eq!(codes(&project), ["undecodedSound"]);
+    assert_eq!(codes(&project), [""; 0]);
+    let left_out = disccraft_dvd::sound_left_out(&project);
+    let left_out: Vec<_> = left_out.into_iter().flat_map(|(_, kinds)| kinds).collect();
+    assert_eq!(left_out, ["Dolby TrueHD"]);
     Ok(())
 }
 
@@ -481,9 +483,10 @@ fn silent_wav(frames: u32) -> Vec<u8> {
     out
 }
 
-/// M6.153: a motion menu (a video background with audio and a loop point, played twice before its end action)
+/// M6.153: a motion menu (a video background with audio and a loop point, played several times before its end action)
 /// becomes a clip of MPEG-2 video and LPCM audio that ffmpeg decodes cleanly, a playlist that lists the audio and
-/// marks the loop point, and a movie object that plays it again from that mark.
+/// marks the loop point, and a movie object that plays it again from that mark. M6.1180: the clip has 30 of its short
+/// loops in a row, and those left over from the number of plays before them.
 #[test]
 fn a_motion_menu_becomes_a_clip_that_loops_with_its_sound() {
     let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg(), ffprobe()) else {
@@ -516,7 +519,8 @@ fn a_motion_menu_becomes_a_clip_that_loops_with_its_sound() {
     };
     m.audio = Some(song);
     m.loop_point = Some(Tick(TICKS_PER_SECOND));
-    m.loops = Some(MenuLoops::Times(2));
+    // Two plays, then twice the 30 in a row.
+    m.loops = Some(MenuLoops::Times(62));
     m.end_action = Link::Timeline { id: t, chapter: 0 };
     p.settings.first_play = Link::Menu {
         id: menu,
@@ -525,7 +529,8 @@ fn a_motion_menu_becomes_a_clip_that_loops_with_its_sound() {
     let out = fixtures().join("bd_motion_out");
     build_bdmv(&p, &out).unwrap();
 
-    // The menu's playlist: the audio stream, no still, and a mark at the loop point (the GOP start at 1 s).
+    // The menu's playlist: the audio stream, no still, and a mark at the loop point (the GOP start at 1 s) of the third
+    // play.
     let bdmv = out.join("BDMV");
     let playlist =
         disccraft_bdmv::mpls::read_mpls(&std::fs::read(bdmv.join("PLAYLIST/00002.mpls")).unwrap())
@@ -536,10 +541,17 @@ fn a_motion_menu_becomes_a_clip_that_loops_with_its_sound() {
     assert_eq!(item.still_mode, 0);
     assert_eq!(playlist.marks.len(), 2);
     let loop_at = playlist.marks.get(1).unwrap().time - item.in_time;
-    assert!((22_500..=45_100).contains(&loop_at), "loop mark {loop_at}");
-    // Two seconds of pictures.
+    assert!(
+        (135_000..=157_700).contains(&loop_at),
+        "loop mark {loop_at}"
+    );
+    // The two seconds of pictures, the loop of one play after them, then 30 of them.
     let length = item.out_time - item.in_time;
-    assert!((88_000..=92_000).contains(&length), "menu length {length}");
+    let part = i64::from(loop_at) - 90_090;
+    assert!(
+        (i64::from(length) - i64::from(loop_at) - 30 * part).abs() < 50,
+        "menu length {length}"
+    );
 
     // Its movie object plays it, counts one more play from the loop point's mark, then the title.
     let objects = disccraft_bdmv::mobj::read_movie_objects(

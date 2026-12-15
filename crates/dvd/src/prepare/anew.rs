@@ -320,7 +320,7 @@ pub(super) fn converted(
     std::fs::create_dir_all(cache_dir).map_err(io)?;
     let mut files = Vec::new();
     let mut file = |name: &str| {
-        let number = super::part_number();
+        let number = super::part_tag();
         let path = crate::cache::file(cache_dir, &format!("{key}.anew.{number}.{name}"));
         files.push(path.clone());
         path
@@ -332,7 +332,9 @@ pub(super) fn converted(
     }
     .write(&stream, &few, &mut file, progress)
     .and_then(|done| match done {
-        Some(part) => std::fs::rename(part, &made).map_err(io).map(|()| made),
+        Some(part) => disccraft_project::finish_cached(&part, &made)
+            .map_err(|error| crate::io_error(&made, error))
+            .map(|()| made),
         None => Ok(stream.clone()),
     });
     for file in files {

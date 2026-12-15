@@ -2,7 +2,9 @@
 //! picture and not up to a second of what is before it. The encoders start a group each second; only the groups a chapter
 //! is in are encoded again, so a chapter that moves does not have the whole clip encoded again. Each picture of the clip has
 //! a square of a brightness of its own: none is missing, twice or out of its place where the pieces meet. ffmpeg makes the clip and
-//! reads the disc (skipped without it).
+//! reads the disc (skipped without it). M6.1193: the squares are 4 levels apart (1 before): a group encoded again is fitted
+//! into the bits it had, and the quantiser of its last pictures can be too coarse to pass a step of one level. M6.1200:
+//! the squares of the two encodes still agree within 0.5 of 255 (8 bits), and a picture out of its place is 4.7 off.
 
 #![allow(
     clippy::unwrap_used,
@@ -118,7 +120,7 @@ fn steps(ffmpeg: &Path, dir: &TempDir) -> PathBuf {
         .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
         .arg(
             "nullsrc=size=320x180:rate=24000/1001,geq=\
-             lum='if(lt(X,64)*lt(Y,64),30+N,128+50*sin(X/9)*sin(Y/7))':cb=128:cr=128",
+             lum='if(lt(X,64)*lt(Y,64),30+mod(4*N,180),128+50*sin(X/9)*sin(Y/7))':cb=128:cr=128",
         )
         .args(["-frames:v", &PICTURES.to_string()])
         .args(["-c:v", "libx264", "-qp", "4", "-pix_fmt", "yuv420p"])
@@ -159,7 +161,7 @@ fn every_chapter_starts_a_group_of_pictures() {
             assert!(!regular.contains(&chapter), "{name}: {regular:?}");
             assert!(starts.contains(&chapter), "{name}: {starts:?}");
         }
-        // The same pictures, in the same places.
+        // The same pictures, in the same places, and as bright (a picture's neighbours are 4.7 of 255 off).
         assert_eq!(pictures.len() as i64, PICTURES, "{name}");
         for (at, (picture, plain)) in pictures.iter().zip(&plain).enumerate() {
             assert!(

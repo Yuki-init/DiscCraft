@@ -20,7 +20,7 @@ indicates a good location), use the same icons.
 |---|---|
 | **Button Links** | Buttons with no destination or unset links, buttons outside the frame, non-existent default buttons, buttons the arrow keys cannot reach from the button a menu opens on, menus whose links lead only to other menus |
 | **First play** | Whether First Play is set |
-| **Orphans** | Timelines and menus that cannot be reached from any item (**Orphaned timeline**, **Orphaned menu**) |
+| **Orphans** | Timelines and menus that cannot be reached from any item (**Orphaned timeline**, **Orphaned menu**); those and slideshows that are left off the disc |
 | **End actions** | Items with an unset End Action |
 | **Title Button** | Whether the Title Button is a menu |
 | **Playlists** | Empty playlists and slideshows, Chapter Playlists with no entries, slides with invalid Duration |
@@ -29,21 +29,26 @@ indicates a good location), use the same icons.
 | **Overlapping Buttons** | Buttons with overlapping Highlights, menus with too many buttons |
 | **Menu Total Size** | Menus without buttons, Duration, mixed 4:3 and 16:9 aspect ratios |
 | **Disc capacity** | Whether capacity is exceeded, whether bitrate is too low |
-| **Chapters and Trims** | More than 99 chapters, first chapter not at the beginning, incorrect order, chapters past the end of the video, chapters less than half a second apart on a DVD, chapters and trims that do not fit the GOPs of a video used as it is, an empty timeline without video (an error: drag a video onto it) |
+| **Chapters and Trims** | More than 99 chapters, first chapter not at the beginning, incorrect order, chapters past the end of the video, chapters less than half a second apart on a DVD, chapters and trims that do not fit the GOPs of a video used as it is, sound that goes on past the end of the video while **Reject audio truncation** is on, an empty timeline without video (an error: drag a video onto it) |
 | **Timeline Bitrate Too High** | Timelines on DVD where the total of video and Audio tracks used as-is exceeds 9.8 Mbps, or can only just be read from the disc together; and those whose sound (a WAV of seven or eight channels, for example) leaves converted video next to nothing. On Blu-ray, timelines with a clip whose own bit rate (**Transcode Settings**, or that of video used as it is) is more than the title's sound leaves it: the disc carries about 45 Mbps of video and sound together. An error when a clip used as it is cannot reach the player in time |
 | **Subtitle Text Overflow** | Subtitles where text does not fit within title safe margins (11 or more lines at standard NTSC size, or long lines that cannot wrap). Shows Subtitle Track and in/out times. Also subtitles with characters that no font of the computer has |
 | **Subtitle Spacing** | On Blu-ray (HD or PAL), subtitles with a gap of less than 5 frames from the previous subtitle on the same track. Not checked for DVD |
 | **Playback Type** | On DVD, Chapter Playlist entries set to **Random** or **Shuffle** with 65 or more items: DVD selects only from the first 64. (Encore plays random and shuffle Chapter Playlists in order on DVD. DiscCraft writes them as configured) |
 | **Track and title limits** | Limits such as 8 Audio tracks, 32 Subtitle tracks, 99 titles on DVD; a project without a timeline or slideshow |
-| **Media files** | Offline, missing, or unreadable files, unsupported media formats, ROM content that cannot go on the disc, video converted because its GOPs are longer than a DVD takes, video used as it is whose GOPs are longer than a Blu-ray's |
+| **Media files** | Offline, missing, or unreadable files, unsupported media formats, ROM content that cannot go on the disc, video converted because its GOPs are longer than a DVD takes, video used as it is whose GOPs are longer than a Blu-ray's, video that has more pictures a second than its Blu-ray format shows, so that some are left out |
 | **Other** | Items not covered by the above categories |
 
 An error (the circle with an ×) about a file, a chapter, a trim, a bit rate, or something empty stops the build at its
-start; before, some of them stopped it after its conversions.
+start; before, some of them stopped it after its conversions. The exception is an item nothing leads to: one that would
+stop the build (a menu without buttons, a timeline without video or whose file is missing, a slideshow without pictures)
+is left off the disc, and its errors are warnings. One that can be built goes on the disc.
 
 The **Build** button always runs checks before building. If problems are found, the **Check Project** dialog asks
 **The project has problems, so the disc may not play correctly. Do you want to look at them?**: **Show** opens the check
-window, **Ignore and Continue** builds anyway, and **Cancel** does neither.
+window, **Ignore and Continue** builds anyway, and **Cancel** does neither. Below that it names what is left off the disc:
+**Left off the disc, as nothing leads there and it would stop the build: ‹names›** (with many, the first ones
+**and ‹n› more**). When something the disc needs would stop the build, the dialog says **The disc cannot be built until
+this is put right:** with each item and its problem, and there is no **Ignore and Continue**.
 
 ## 12.1 Problems and What to Do
 
@@ -63,6 +68,7 @@ below, ‹ › marks what DiscCraft fills in (a name, a number, a path). Several
 | **Resume does nothing here: no title's Menu button nor the Title button shows this menu.** | Link the button elsewhere, or make the menu a title's remote menu or the Title button's |
 | **First Play is not set.** | Choose what the disc plays first in the disc's properties |
 | **Orphaned timeline**, **Orphaned menu** | Nothing leads to it: link a button or an end action to it, or delete it |
+| **Orphaned, and it would stop the build: it is left off the disc.** | The disc is built without it. If it belongs on the disc, put right the item's other problem and lead to it; if not, delete it |
 | **The end action is not set.** | Set its end action in the Properties panel |
 | **The end action is Resume, which only a menu can do: playback stops here.** | Choose another end action |
 | **The slideshow has no slides.** | Add pictures to it, or delete it |
@@ -71,7 +77,7 @@ below, ‹ › marks what DiscCraft fills in (a name, a number, a path). Several
 | **There are more than 99 entries.** | A chapter playlist holds 99 entries: remove some |
 | **A slide's duration must be from 0.5 seconds to 1 hour.** | Change the slide's duration |
 | **No timeline opens this pop-up menu: choose it as the Pop-up Menu in a timeline's properties.** | As it says (a Blu-ray; [16.1](16-bluray.md#161-pop-up-menus)) |
-| **Buttons overlap.** | Move or resize the buttons so that their highlights do not overlap (a DVD is not built otherwise) |
+| **Buttons overlap.** | Move or resize the buttons so that their highlights do not overlap (a DVD is not built otherwise; on a Blu-ray this is a warning) |
 | **There are too many buttons.** | Remove buttons, or spread them over pages (**Add New Page**) |
 | **The menu has no buttons.** | Add a button, or delete the menu: a menu without one cannot go on a disc |
 | **The 16:9 menu has more than 18 buttons, so on a 4:3 television the highlights are not on the buttons.** | Use 18 buttons or fewer, or make the menu 4:3 |
@@ -86,12 +92,15 @@ below, ‹ › marks what DiscCraft fills in (a name, a number, a path). Several
 | **The chapters are out of order.** | Move the chapter points into order |
 | **The timeline has no video: drag a video from the Project panel onto it.** | As it says |
 | **Chapter ‹n› is past the end of the video.** | Delete the chapter point, or move it onto the video |
+| **Audio track ‹n› goes on past the end of the video, and Reject audio truncation is on.** | Trim the end of its last clip to the end of the video, or turn **Reject audio truncation** off ([HD Blu-ray safeguards](16-bluray.md#hd-blu-ray-safeguards)): the sound past the end is then left off |
 | **Chapters ‹n› and ‹n› fall in the same GOP of the video, which goes on the disc as it is.** | There are more chapters than GOPs. Delete one of them, or give the video a transcode preset: converted video gets a GOP at each chapter |
 | **Chapters ‹n› and ‹n› fall in the same GOP of the video, which goes on the disc as it is: one starts at the GOP beside it.** | Both are on the disc, one of them up to about half a second from its place. If that is too far, delete one of them or move it further away, or give the video a transcode preset: converted video gets a GOP at each chapter |
 | **Chapters ‹n› and ‹n› are less than half a second apart.** | A DVD. Mostly one chapter set twice: delete one of them. If both are meant, nothing needs to be done: both are on the disc (Encore has at least 15 frames between two chapters on an NTSC DVD, 12 on a PAL one) |
 | **Clip ‹n› is trimmed inside a GOP of its video, which goes on the disc as it is.** | Trim the clip again (its In and Out points snap to the GOPs), or give the video a transcode preset |
 | **The video is converted for the DVD: it has a GOP of ‹n› frames, and a DVD takes ‹limit› at the most.** | Nothing needs to be done: the disc is fine. DVD-Video allows GOPs of 18 frames (NTSC) or 15 (PAL), so an MPEG-2 file with longer ones is transcoded like any other video (when they are more than a quarter of what plays, or a clip is cut inside another GOP; a few are transcoded alone, without this message), which takes time and a little of its quality. To have it on the disc as it is, make the file again with shorter GOPs, or trim the clip to a part without the long one |
 | **The video goes on the disc as it is, with a GOP of ‹n› frames at ‹time›: a Blu-ray's has ‹limit› at the most. A quality preset converts it.** | A player need not play such a video, though many do, and it can start and jump only at the start of a GOP. To be sure, choose a quality preset under **Blu-ray Transcode** in the video's Transcode Settings (it takes time and a little of the quality), make the file again with GOPs of a second, or trim the clip to a part without the long one. ‹time› is counted from the start of the file |
+| **“‹file›” has ‹n› pictures a second, and ‹format› shows ‹n›: some are left out, and movement is not smooth. All of them are shown by ‹format›.** | An HD Blu-ray. Video of 25 pictures a second does not go into 1080p 23.976 or 24: one is left out each second, which shows as a jerk where something moves across. In a menu it is the video behind it, or one that plays in its motion buttons. Choose the format at the end of the message: for the whole disc under **Blu-ray video:** in **File ▸ Project Settings…**, or for this title alone with **Dimensions** and **Frame Rate** in the video's **Transcode Settings** ([5. Assets](05-assets.md)). Menus are always made in the disc's format: choose that one for the menus, and the titles' formats in Transcode Settings. The number is that of the pictures in the file: footage of 25 pictures in a file of 60 is said to have 25. Of interlaced video it is the fields' (59.94 for 1080i 59.94). If the jerks do not matter to you, nothing is wrong with the disc |
+| **“‹file›” has ‹n› pictures a second, and ‹format› shows ‹n›: some are left out, and movement is not smooth.** | The same, with a number of pictures that no Blu-ray format fits. **Use Frame Blending** in **Transcode Settings** mixes a picture that would be left out with the one beside it (what moves is a little blurred) |
 | **The timeline's bit rate is too high.** | Lower the video's bit rate (**Transcode Settings**), or use fewer audio tracks or compressed ones. As an error: the video goes on the DVD as it is, and cannot be read from the disc in time with its sound. |
 | **“‹clip›” goes on the disc as it is and cannot be sent in time at ‹time› beside the timeline's sound, so the build stops: it takes ‹needed› Mbps, and a Blu-ray has room for ‹rate› Mbps. Convert the clip or lower its bit rate, use Dolby Digital in place of LPCM, or use fewer audio tracks.** | An error. The clip's own video is too fast for too long: a player would have to keep more of it than its memory holds, and would run out of pictures there. Give the clip a transcode preset (**Transcode Settings**): converted video stays under what the sound leaves. Or use Dolby Digital in place of LPCM, or fewer audio tracks. Only the part of the clip that plays is looked at, together with the clips beside it, and short peaks do not count |
 | **“‹clip›” goes on the disc as it is and takes about as much as a Blu-ray has room for beside the timeline's sound (‹rate› Mbps) at ‹time›: the build stops there if it cannot be sent in time.** | Too close to tell before the disc is made. If the build does stop, do as for the message above |
@@ -107,13 +116,13 @@ below, ‹ › marks what DiscCraft fills in (a name, a number, a path). Several
 | **A file it uses is missing, or is not of the kind it needs.** | Choose another file for it |
 | **The picture cannot be decoded, so the video cannot be converted for this disc.** | Convert the video in another application first ([Video That Cannot Decode Pictures](05-assets.md#video-that-cannot-decode-pictures)) |
 | **The file cannot be read: ‹reason›** | It is empty, cut short, or not what its name says, or DTS that cannot go on a disc as it is (at another rate than 48 kHz, or over 1509.75 kbps): choose another file |
-| **DiscCraft cannot decode its ‹DTS› sound.** | The sound of the file (DTS, Dolby TrueHD) has to be converted here: it is a menu's or a slideshow's, or the only sound of a video. Convert it in another application first, or give the timeline an audio track of another file. DTS can be an audio track as it is (48 kHz, up to 1509.75 kbps) |
+| **DiscCraft cannot decode its ‹DTS› sound.** | The sound of the file (DTS, Dolby TrueHD) has to be converted here: it is a menu's or a slideshow's, or on an audio track. Convert it in another application first, or give the timeline an audio track of another file. DTS can be an audio track as it is (48 kHz, up to 1509.75 kbps) |
 | **The video is ‹3840x2160›: larger than a Blu-ray's 1920x1080, and Keep source video is on.** | Such a video cannot go on the disc as it is: choose a transcode preset for it, or turn **Keep source video** off ([HD Blu-ray safeguards](16-bluray.md#hd-blu-ray-safeguards)) |
 | **Audio track ‹n› has DTS sound beside sound of another kind: DTS goes on the disc as it is, so only clips of the same DTS can be on one track.** | Put the clips of other sound on a track of their own, or use clips of one format |
 | **Some videos of the title have DTS sound and others sound of another kind: DTS goes on the disc as it is, so it cannot play on with other sound. Give the timeline audio tracks.** | Make audio tracks for the DTS and for the other sound, each with clips of one format, or convert one kind of file beforehand |
 | **Audio track ‹n›: “‹file›” would be converted to Dolby Digital, and Require LPCM for FLAC is on. Blu-ray LPCM takes a FLAC file used whole: not cut, moved or joined to another clip.** | Use the whole file from the start of the timeline on a track of its own, or turn **Require LPCM for FLAC** off ([Require LPCM for FLAC](16-bluray.md#require-lpcm-for-flac)) |
 | **Audio track ‹n›: “‹file›” would be converted to Dolby Digital, and Require LPCM for FLAC is on. Blu-ray LPCM takes FLAC of 16 or 24 bits at 48, 96 or 192 kHz, in a speaker layout it has.** | Choose a FLAC file of such a form (one at 44.1 kHz has to be made 48 kHz in another application first), or turn **Require LPCM for FLAC** off |
-| **The title plays without the ‹Dolby TrueHD› sound of its video, which DiscCraft cannot decode.** | Add the sound as an audio track, converted in another application (the Dolby TrueHD of an `.m2ts` copied out of a Blu-ray carries Dolby Digital, which plays: this one has none). Nothing, if the title is fine without it |
+| **The title plays without the ‹Dolby TrueHD› sound of its video, which DiscCraft cannot decode.** | It can be all the sound the video has (an old telephone's AMR): the title is silent then. Add the sound as an audio track, converted in another application (the Dolby TrueHD of an `.m2ts` copied out of a Blu-ray carries Dolby Digital, which plays: this one has none). Nothing, if the title is fine without it |
 | **The ROM content cannot go on the disc: ‹reason›** | Choose the folder again, or take the disc's own folders (`VIDEO_TS`, `BDMV`) out of it |
 | **The disc's size cannot be estimated: ‹reason›** | The reason names the file: replace it or take it out |
 | **A layer lies outside the frame.** | Move the image or shape into the picture |

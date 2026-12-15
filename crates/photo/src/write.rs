@@ -1094,6 +1094,9 @@ fn type_layer(text: &PsdText, cache: Surface) -> TextLayer {
         color: color_of(text.style.color),
         transform: Affine { m: text.transform },
         cache: Some(cache),
+        // DiscCraft drew these pixels: they were not read from a file, and they are not
+        // PhotoCraft's own drawing either, so the origin stays unsaid, as before the field.
+        cache_from_file: None,
         psd_raw: None,
         runs,
         paragraphs: vec![ParagraphRun {

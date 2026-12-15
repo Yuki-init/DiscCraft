@@ -86,6 +86,8 @@ mod tests {
     /// thread that waited for a part took up the next picture, and waited for itself.
     #[test]
     fn what_is_shown_at_the_same_time_does_not_wait_for_itself() {
+        // The threads made here may be the ones that the test above gets.
+        set_raise(|| RAISED.set(true));
         static DECODER: Mutex<()> = Mutex::new(());
         let part = |length| move || std::thread::sleep(Duration::from_micros(length));
         let (sender, done) = std::sync::mpsc::channel();

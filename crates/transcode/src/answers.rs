@@ -35,7 +35,17 @@ impl<A: Eq + Hash, V: Clone> Answers<A, V> {
     /// The answer for the file `path` and `about`: as it was when the file is as it was, else what `ask` says. `None`
     /// (the file cannot be read: another program may hold it for now) is asked again each time.
     pub fn of(&self, path: &Path, about: A, ask: impl FnOnce() -> Option<V>) -> Option<V> {
-        let Some(key) = FileKey::of(path).map(|file| (file, about)) else {
+        self.of_file(FileKey::of(path), about, ask)
+    }
+
+    /// [`Self::of`] of the file that is `file` now.
+    pub(crate) fn of_file(
+        &self,
+        file: Option<FileKey>,
+        about: A,
+        ask: impl FnOnce() -> Option<V>,
+    ) -> Option<V> {
+        let Some(key) = file.map(|file| (file, about)) else {
             return ask();
         };
         if let Some(known) = self

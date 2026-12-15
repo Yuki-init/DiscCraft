@@ -10,7 +10,7 @@
 
 use crate::app::DiscCraftApp;
 use crate::i18n::{tl, tlf};
-use crate::photocraft::{CraftApp, find_app, open_with_default_app, unique_path};
+use crate::photocraft::{CraftApp, find_app, full_path, open_with_default_app, unique_path};
 use crate::widgets::CraftTips as _;
 use crate::widgets::CraftWidgets as _;
 use craft_ui::sections::DialogRole;
@@ -53,7 +53,7 @@ fn open_label_file(path: &Path) -> Result<&'static str, String> {
     let app = label_app(path);
     let opened = match app.and_then(find_app) {
         Some(exe) => std::process::Command::new(exe)
-            .arg(path)
+            .arg(full_path(path))
             .spawn()
             .map(|_| ()),
         None => open_with_default_app(path),
@@ -562,7 +562,7 @@ impl DiscCraftApp {
         let linked = self.link_disc_label(&path);
         let opened = match find_app(app) {
             Some(exe) => std::process::Command::new(exe)
-                .arg(&path)
+                .arg(full_path(&path))
                 .spawn()
                 .map(|_| ()),
             None => open_with_default_app(&path),

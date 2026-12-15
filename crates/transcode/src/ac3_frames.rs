@@ -1,7 +1,10 @@
-//! M6.1107: the Dolby Digital (AC-3) inside an MKV, an MP4, a QuickTime file or (M6.1110) a transport or program stream, whose
-//! frames a disc carries as they are.
+//! M6.1107: the Dolby Digital (AC-3) inside an MKV, an MP4, a QuickTime file, (M6.1110) a transport or program stream or
+//! (M6.1153) an AVI, whose frames a disc carries as they are.
 //! They are taken out ([`write_ac3`]) as DTS is ([`crate::dts`]): each where it is heard, with silent frames of the same form
 //! where there is no sound. Before, they were decoded and made Dolby Digital once more, with fewer bits.
+//!
+//! M6.1153: that beside Dolby TrueHD, in a film copied from a Blu-ray, too: one film's was before ([`crate::true_hd_ac3`]), but
+//! not that of films joined, or of a film with a part cut out.
 //!
 //! A track can be taken out when its frames are all of one form. Dolby Digital Plus (E-AC-3) is not: no DVD carries it, and
 //! a Blu-ray only beside Dolby Digital.
@@ -12,7 +15,7 @@ use std::path::Path;
 
 use craft_media::ReadSeekSource;
 use craft_media::matroska::{self, OpenOptions};
-use craft_media::mpegts::{Codec, Kind};
+use craft_media::mpegts::{Codec, StreamId};
 use disccraft_psmux::es::ac3::first_frame_format;
 use disccraft_psmux::es::pieces;
 
@@ -20,10 +23,13 @@ use crate::bd_ac3::{self, Syncframe};
 use crate::dts::Container;
 use crate::placed_sound::FrameLength;
 use crate::taken_frames::{
-    CHUNK, Coding, Pieces, SoundClip, Stream, in_matroska, in_mp4, in_stream, write,
+    CHUNK, Coding, Pieces, SoundClip, Stream, in_avi, in_matroska, in_mp4, in_stream, write,
 };
+use crate::undecoded::Carried;
 use crate::{Answers, TranscodeError};
 
+/// The format tag of AC-3 in an AVI (`WAVE_FORMAT_DVM`).
+const AC3_TAG: u16 = 0x2000;
 /// How many of a track's samples are looked at to tell that its frames are all alike.
 const LOOKS: usize = 64;
 
@@ -148,39 +154,41 @@ fn streams(path: &Path) -> Option<Vec<Option<Stream>>> {
             },
         })]);
     }
+    if is_avi(path) {
+        return in_avi(path, |tag| tag == AC3_TAG);
+    }
     match Container::of(path)? {
         Container::Matroska => in_matroska(path, is_ac3_name),
         Container::Mp4 => in_mp4(path, |sample| first_frame_format(sample).is_some()),
-        Container::Transport => {
-            // (DTS and Dolby TrueHD are not listed by the media reader; those DiscCraft uses come behind.)
-            let is_listed = |codec: &Codec| !matches!(codec, Codec::Dts | Codec::TrueHd);
-            let mut streams = in_the_index(path, is_listed)?;
-            let behind = crate::undecoded::listed_sound(path).len();
-            streams.extend(std::iter::repeat_with(|| None).take(behind));
-            Some(streams)
-        }
-        Container::Program => {
-            // (DTS there is listed when there is no other sound.)
-            let all = in_the_index(path, |_| true)?;
-            if all.len() == crate::audio_stream_count(path) {
-                return Some(all);
-            }
-            in_the_index(path, |codec| *codec != Codec::Dts)
+        Container::Transport | Container::Program => {
+            let (_, file) = crate::ts_index::open(path)?;
+            // (M6.1153: that beside Dolby TrueHD is in between its units: they have no AC-3 syncframe whose check words fit.)
+            let beside = beside_true_hd(path);
+            let streams = crate::undecoded::in_order(path, &file).into_iter();
+            let streams = streams.map(|number| {
+                let stream = file.streams.get(number?)?;
+                let is_ac3 = stream.codec == Codec::Ac3 || beside.contains(&stream.id);
+                is_ac3.then(|| in_stream(path, &file, number?))?
+            });
+            Some(streams.collect())
         }
         _ => None,
     }
 }
 
-/// [`streams`] of the transport or program stream at `path`, of the kinds that `is_listed` takes.
-fn in_the_index(path: &Path, is_listed: fn(&Codec) -> bool) -> Option<Vec<Option<Stream>>> {
-    let (_, file) = crate::ts_index::open(path)?;
-    let sounds = file.streams.iter().enumerate();
-    let sounds =
-        sounds.filter(|(_, stream)| stream.kind() == Kind::Audio && is_listed(&stream.codec));
-    let streams = sounds.map(|(number, stream)| {
-        (stream.codec == Codec::Ac3).then(|| in_stream(path, &file, number))?
-    });
-    Some(streams.collect())
+/// Whether the file at `path` starts as an AVI does.
+fn is_avi(path: &Path) -> bool {
+    let mut head = [0_u8; 12];
+    File::open(path)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
+        .is_ok_and(|()| head.starts_with(b"RIFF") && head.ends_with(b"AVI "))
+}
+
+/// The Dolby TrueHD streams of the transport stream at `path` that Dolby Digital is beside ([`crate::true_hd_ac3`]).
+fn beside_true_hd(path: &Path) -> Vec<StreamId> {
+    let own = crate::undecoded::listed_sound(path).into_iter();
+    let own = own.filter(|(_, sound)| matches!(sound, Carried::Ac3(_)));
+    own.map(|(id, _)| id).collect()
 }
 
 /// Whether `name` is what Matroska calls AC-3.
@@ -208,8 +216,9 @@ fn form_of(mut stream: Stream) -> Option<Ac3Form> {
     let step = stream.count.div_ceil(LOOKS).max(1);
     let (places, prefix) = match &stream.pieces {
         Pieces::Raw { .. } => return Some(form),
-        Pieces::Samples { places, prefix, .. } => (places, prefix),
-        Pieces::Units { .. } => {
+        Pieces::Samples { places, prefix, .. } if !stream.times.is_empty() => (places, prefix),
+        // (An AVI's chunks end anywhere in a frame too.)
+        Pieces::Samples { .. } | Pieces::Units { .. } => {
             // (Two after each other, as a frame may start in one and end in the next.)
             let heard = stream.heard;
             let looked = (heard..stream.count)
@@ -250,17 +259,21 @@ fn form_of(mut stream: Stream) -> Option<Ac3Form> {
 /// `None` for other sound. The answer is remembered.
 #[must_use]
 pub fn ac3_sound(path: &Path, stream: usize) -> Option<Ac3Form> {
-    const FACT: &str = "ac3 inside";
     static KNOWN: Answers<(), Vec<Option<Ac3Form>>> = Answers::new();
     let look = || {
-        if !crate::raw_ac3::is_raw_ac3(path) {
+        if !crate::raw_ac3::is_raw_ac3(path) && !is_avi(path) {
             match Container::of(path)? {
                 Container::Matroska if names_ac3(path)? => {}
                 Container::Mp4 | Container::Transport | Container::Program => {}
                 _ => return Some(Vec::new()),
             }
         }
-        if let Some(told) = crate::media_cache::fact(FACT, path) {
+        // ("ac3 inside" was told before M6.1153, without the one beside Dolby TrueHD.)
+        let fact = match beside_true_hd(path).is_empty() {
+            true => "ac3 inside",
+            false => "ac3 inside 2",
+        };
+        if let Some(told) = crate::media_cache::fact(fact, path) {
             return Some(told.split('|').map(Ac3Form::heard).collect());
         }
         let found: Vec<_> = streams(path)?
@@ -276,7 +289,7 @@ pub fn ac3_sound(path: &Path, stream: usize) -> Option<Ac3Form> {
             .iter()
             .map(|form| form.map(Ac3Form::told).unwrap_or_default());
         let told: Vec<String> = told.collect();
-        crate::media_cache::remember(FACT, path, &told.join("|"));
+        crate::media_cache::remember(fact, path, &told.join("|"));
         Some(found)
     };
     let streams = KNOWN.of(path, (), look)?;
@@ -424,17 +437,56 @@ mod tests {
         (delay, written.len())
     }
 
-    /// M6.1107: the Dolby Digital of an MKV, an MP4 and a QuickTime file, and (M6.1110) of a transport and a program stream,
-    /// comes out as the frames that went in, each when it is heard: whole, a part of it put somewhere else, and parts joined,
-    /// also with an AC-3 file.
+    /// The AVI `avi` with its sound in chunks of 1,000 bytes, which is not a frame's length, and without its index.
+    fn with_short_chunks(avi: &[u8]) -> Vec<u8> {
+        let movie = avi.windows(4).position(|code| code == b"movi").unwrap() + 4;
+        let size = |at: usize| le32(&avi[at..at + 4]);
+        let end = movie + size(movie - 8) - 4;
+        let chunk = |code: &[u8], body: &[u8]| {
+            let length = u32::try_from(body.len()).unwrap().to_le_bytes();
+            let odd = vec![0; body.len() % 2];
+            [code, &length, body, &odd].concat()
+        };
+        let (mut pictures, mut sound) = (Vec::new(), Vec::new());
+        let mut at = movie;
+        while at + 8 <= end {
+            let body = &avi[at + 8..at + 8 + size(at + 4)];
+            match &avi[at..at + 4] {
+                b"01wb" => sound.extend_from_slice(body),
+                b"00dc" => pictures.push(chunk(b"00dc", body)),
+                _ => {}
+            }
+            at += 8 + body.len() + body.len() % 2;
+        }
+        let sound = sound.chunks(1_000).map(|body| chunk(b"01wb", body));
+        let body = [pictures.concat(), sound.collect::<Vec<_>>().concat()].concat();
+        let header = &avi[12..movie - 12];
+        let list = chunk(b"LIST", &[b"movi", &*body].concat());
+        chunk(b"RIFF", &[b"AVI ", header, &list].concat())
+    }
+
+    fn le32(bytes: &[u8]) -> usize {
+        usize::try_from(u32::from_le_bytes(*bytes.first_chunk().unwrap())).unwrap()
+    }
+
+    /// M6.1107: the Dolby Digital of an MKV, an MP4 and a QuickTime file, (M6.1110) of a transport and a program stream, and
+    /// (M6.1153) of an AVI, comes out as the frames that went in, each when it is heard: whole, a part of it put somewhere
+    /// else, and parts joined, also with an AC-3 file.
     #[test]
     fn frames_come_out_of_every_container() {
         let Some((dir, sound)) = material("ac3-containers") else {
             return;
         };
-        for name in ["a.mkv", "a.mp4", "a.mov", "a.ts", "a.m2ts", "a.vob"] {
-            ffmpeg(&dir, &format!("-i v.mkv -i s.ac3 -c copy {name}"));
+        for name in [
+            "a.mkv", "a.mp4", "a.mov", "a.ts", "a.m2ts", "a.vob", "a.avi", "cut.avi",
+        ] {
             let path = dir.join(name);
+            if name == "cut.avi" {
+                let whole = fs::read(dir.join("a.avi")).unwrap();
+                fs::write(&path, with_short_chunks(&whole)).unwrap();
+            } else {
+                ffmpeg(&dir, &format!("-i v.mkv -i s.ac3 -c copy {name}"));
+            }
             let form = Ac3Form {
                 sample_rate: 48_000,
                 kbps: 384,

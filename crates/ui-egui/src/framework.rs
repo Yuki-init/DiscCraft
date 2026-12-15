@@ -141,7 +141,7 @@ fn build_host(language: Language) -> Host {
     Host::builder(AppInfo {
         id: "disccraft",
         name: "DiscCraft",
-        version: env!("CARGO_PKG_VERSION"),
+        version: disccraft_project::version::number(),
     })
     .i18n(i18n)
     .lang(lang)
@@ -202,9 +202,9 @@ fn install_with(ctx: &Context, spec: InstallSpec) {
 }
 
 /// From `raw_input_hook`, before each frame: the theme's mode, the interface scale (egui's zoom factor, which the
-/// runtime writes back unchanged), the host and DiscCraft's keys ([`OVERRIDES`]). A Ctrl+wheel stays a wheel (the
-/// timeline and the monitor zoom with it at their own rate), not a pinch. Returns the commands the runtime fired since
-/// the last frame: the rows chosen in the menu bar's menus.
+/// runtime writes back unchanged), the host and DiscCraft's keys ([`OVERRIDES`]). A Ctrl+wheel stays a wheel, not a
+/// pinch: the Timeline Viewer moves its playhead a frame a notch with it (M6.1205, as in Encore). Returns the commands
+/// the runtime fired since the last frame: the rows chosen in the menu bar's menus.
 pub(crate) fn before_input(ctx: &Context, language: Language) -> Vec<craft_keymap::CommandRef> {
     let mode = if crate::theme::is_light() {
         Mode::Light
@@ -281,6 +281,7 @@ pub(crate) fn host_window(ui: &mut egui::Ui) {
 /// - An Escape press is noted, before the runtime routes it, for [`give_back_escape`]. (FilmCraft notes it the same
 ///   way: its `note_escape`.)
 /// - A window that loses the keyboard with a menu of the bar open closes the menu (an Escape after the focus event).
+/// - Tab on a row of a list goes on from the list's edge ([`crate::list_keys::tab_out_of_list`], M6.1187).
 #[derive(Default)]
 pub(crate) struct WindowInputs {
     /// The tabs each window drew in its last pass: the window, the panel and the tab's rect in the window's points.
@@ -299,6 +300,8 @@ impl egui::Plugin for WindowInputs {
     }
 
     fn input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
+        // M6.1187: Tab on a row of a list leaves the list (before the runtime moves the keyboard to the next row).
+        crate::list_keys::tab_out_of_list(ctx, input);
         let viewport = input.viewport_id;
         // The window lost the keyboard to another one with a menu of the bar open: the menu closes, as a Windows menu
         // does. (Left open, the runtime's menu no longer took its letters once the window had the keyboard back.)

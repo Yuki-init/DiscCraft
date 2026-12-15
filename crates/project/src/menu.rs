@@ -14,6 +14,8 @@ pub const LETTERBOX_MOST_BUTTONS: usize = 18;
 
 /// Longest time a still menu can stay before its end action, in seconds (a DVD cell's still time).
 pub const MAX_MENU_SECONDS: u32 = 254;
+/// The longest loop of a background video, in seconds.
+pub const MAX_LOOP_SECONDS: u32 = 30;
 
 /// The length of a menu whose motion buttons play over a still background without audio, when it has no
 /// duration of its own (Encore sets デュレーション to 15 seconds when モーションボタン is ticked).

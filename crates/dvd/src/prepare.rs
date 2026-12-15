@@ -35,7 +35,12 @@ pub use gops::{BdLongGop, LongGop, bd_long_gops, long_gop_cuts};
 mod hd_budget;
 mod joins;
 pub use hd_budget::{HdBudget, hd_budget, hd_default_kbps, hd_menu_kbps};
+mod paces;
+pub use paces::{PaceMisfit, PlayedIn, pace_misfits};
 mod over_room;
+#[cfg(test)]
+mod shared_sound;
+pub(crate) use over_room::tracks_past;
 pub use over_room::{ClipOverRoom, OverRoom, clips_over_room, title_room_kbps};
 
 /// LPCM stereo bitrate (a WAV audio track, used as it is).
@@ -296,7 +301,7 @@ fn demuxed_streams(path: &Path, cache_dir: &Path) -> Result<(PathBuf, Option<Pat
     let marker = crate::cache::file(cache_dir, &format!("{seed:016x}.demux.ok"));
     if !(marker.is_file() && video.is_file()) {
         fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
-        let number = part_number();
+        let number = part_tag();
         let video_part =
             crate::cache::file(cache_dir, &format!("{seed:016x}.demux.{number}.m2v.part"));
         let sound_part =
@@ -341,9 +346,11 @@ fn demuxed_streams(path: &Path, cache_dir: &Path) -> Result<(PathBuf, Option<Pat
                 }));
             }
         };
-        fs::rename(&video_part, &video).map_err(|err| crate::io_error(&video, err))?;
+        disccraft_project::finish_file(&video_part, &video)
+            .map_err(|err| crate::io_error(&video, err))?;
         if found.ac3_bytes > 0 {
-            fs::rename(&sound_part, &sound).map_err(|err| crate::io_error(&sound, err))?;
+            disccraft_project::finish_file(&sound_part, &sound)
+                .map_err(|err| crate::io_error(&sound, err))?;
         } else {
             let _ = fs::remove_file(&sound_part);
             let _ = fs::remove_file(&sound);
@@ -393,10 +400,13 @@ fn own_sound(input: &Path, cache_dir: &Path) -> Result<Option<PathBuf>, DvdError
     seed = fnv1a64(metadata.len().to_string().as_bytes(), seed);
     seed = fnv1a64(secs.to_string().as_bytes(), seed);
     seed = fnv1a64(nanos.to_string().as_bytes(), seed);
-    seed = fnv1a64(b"own sound", seed);
+    seed = misread_sound_seed(input, fnv1a64(b"own sound", seed));
     seed = fnv1a64(CACHE_VERSION.as_bytes(), seed);
     let wav = crate::cache::file(cache_dir, &format!("{seed:016x}.sound.wav"));
     let silent = crate::cache::file(cache_dir, &format!("{seed:016x}.sound.none"));
+    // M6.1188: made once, however many titles want it at the same time.
+    let lock = crate::cache::making(&wav);
+    let _alone = crate::cache::alone(&lock);
     if wav.is_file() {
         return Ok(Some(ac3_soundtrack(&wav)?));
     }
@@ -406,7 +416,7 @@ fn own_sound(input: &Path, cache_dir: &Path) -> Result<Option<PathBuf>, DvdError
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
     let part = crate::cache::file(
         cache_dir,
-        &format!("{seed:016x}.sound.{}.wav.part", part_number()),
+        &format!("{seed:016x}.sound.{}.wav.part", part_tag()),
     );
     // A program stream the media readers cannot open (a VCD's MPEG-1 system stream, M6.350): its MPEG audio taken
     // out by our own demultiplexer, and that converted.
@@ -415,10 +425,7 @@ fn own_sound(input: &Path, cache_dir: &Path) -> Result<Option<PathBuf>, DvdError
         if !is_program_stream_file(input) {
             return Err(error);
         }
-        let mp2 = crate::cache::file(
-            cache_dir,
-            &format!("{seed:016x}.sound.{}.mp2", part_number()),
-        );
+        let mp2 = crate::cache::file(cache_dir, &format!("{seed:016x}.sound.{}.mp2", part_tag()));
         let taken = (|| -> std::io::Result<u64> {
             let mut reader = std::io::BufReader::new(fs::File::open(input)?);
             let mut writer = std::io::BufWriter::new(fs::File::create(&mp2)?);
@@ -435,7 +442,8 @@ fn own_sound(input: &Path, cache_dir: &Path) -> Result<Option<PathBuf>, DvdError
     });
     match decoded {
         Ok(_) => {
-            fs::rename(&part, &wav).map_err(|err| crate::io_error(&wav, err))?;
+            disccraft_project::finish_cached(&part, &wav)
+                .map_err(|err| crate::io_error(&wav, err))?;
             Ok(Some(ac3_soundtrack(&wav)?))
         }
         // A video without sound (or one whose sound cannot be read): the title has no soundtrack of its own, as
@@ -776,11 +784,10 @@ pub(crate) fn check_stop() -> Result<(), DvdError> {
     Ok(())
 }
 
-/// A number for a transcode's part files, so two transcodes running at once never write the same file (the one
-/// that finishes last publishes its result; both are the same).
-pub(crate) fn part_number() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+/// What names a transcode's part files, so two transcodes running at once never write the same file (the one that
+/// finishes last publishes its result; both are the same): M6.1188, also in two processes ([`disccraft_project::part_tag`]).
+pub(crate) fn part_tag() -> String {
+    disccraft_project::part_tag()
 }
 
 /// A short black MPEG-2 video in the cache: the DVD video of a title whose pictures are made elsewhere.
@@ -803,10 +810,11 @@ fn stand_in_video(
             VideoStandard::Ntsc => 15,
             VideoStandard::Pal => 12,
         };
-        let part = crate::cache::file(cache_dir, &format!("stand-in.{}.part", part_number()));
+        let part = crate::cache::file(cache_dir, &format!("stand-in.{}.part", part_tag()));
         fs::write(&part, black_video((frames, &[]), standard, wide)?)
             .map_err(|err| crate::io_error(&part, err))?;
-        fs::rename(&part, &stand_in).map_err(|err| crate::io_error(&stand_in, err))?;
+        disccraft_project::finish_cached(&part, &stand_in)
+            .map_err(|err| crate::io_error(&stand_in, err))?;
     }
     Ok(stand_in)
 }
@@ -833,10 +841,7 @@ pub(crate) fn prepare_slideshow_without_video(
     seed = slideshow_seed(project, slideshow, seed)?;
     let audio_out = crate::cache::file(cache_dir, &format!("{seed:016x}.wav"));
     if !audio_out.is_file() {
-        let part = crate::cache::file(
-            cache_dir,
-            &format!("{seed:016x}.{}.wav.part", part_number()),
-        );
+        let part = crate::cache::file(cache_dir, &format!("{seed:016x}.{}.wav.part", part_tag()));
         let slides = slideshow_inputs(project, slideshow)?;
         let audio = slideshow_audio_paths(project, slideshow)?;
         if let Err(err) = render_slideshow_audio(
@@ -852,7 +857,8 @@ pub(crate) fn prepare_slideshow_without_video(
                 slideshow.name
             )));
         }
-        fs::rename(&part, &audio_out).map_err(|err| crate::io_error(&audio_out, err))?;
+        disccraft_project::finish_cached(&part, &audio_out)
+            .map_err(|err| crate::io_error(&audio_out, err))?;
     }
     Ok(PreparedTitle {
         video_path: stand_in,
@@ -874,9 +880,18 @@ pub(crate) fn prepare_title(
     budget: &Budget,
     progress: &mut dyn FnMut(&str, f32),
 ) -> Result<PreparedTitle, DvdError> {
-    let mut prepared = prepare_title_as_made(project, timeline, cache_dir, budget, progress)?;
-    // Video used as it is says the title's shape (M6.323): the title is 16:9 or 4:3 (the timeline's, as Interpret
-    // Footage makes a new one), so its sequence headers say so too.
+    let prepared = prepare_title_as_made(project, timeline, cache_dir, budget, progress)?;
+    in_title_shape(project, timeline, prepared, cache_dir)
+}
+
+/// The `prepared` video of `timeline` as its title shows it. Video used as it is says the title's shape (M6.323): the
+/// title is 16:9 or 4:3 (the timeline's, as Interpret Footage makes a new one), so its sequence headers say so too.
+fn in_title_shape(
+    project: &Project,
+    timeline: &Timeline,
+    mut prepared: PreparedTitle,
+    cache_dir: &Path,
+) -> Result<PreparedTitle, DvdError> {
     if !prepared.transcoded {
         prepared.video_path = with_display_aspect(
             &prepared.video_path,
@@ -926,20 +941,23 @@ fn with_display_aspect(path: &Path, wide: bool, cache_dir: &Path) -> Result<Path
     seed = fnv1a64(nanos.to_string().as_bytes(), seed);
     seed = fnv1a64(format!("display aspect {wanted}").as_bytes(), seed);
     let out = crate::cache::file(cache_dir, &format!("{seed:016x}.aspect.m2v"));
+    // M6.1188: made once, however many titles want it at the same time.
+    let lock = crate::cache::making(&out);
+    let _alone = crate::cache::alone(&lock);
     if out.is_file() {
         return Ok(out);
     }
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
     let part = crate::cache::file(
         cache_dir,
-        &format!("{seed:016x}.{}.aspect.part", part_number()),
+        &format!("{seed:016x}.{}.aspect.part", part_tag()),
     );
     let written = rewrite_display_aspect(path, &part, wanted);
     if let Err(error) = written {
         let _ = fs::remove_file(&part);
         return Err(error);
     }
-    fs::rename(&part, &out).map_err(|err| crate::io_error(&out, err))?;
+    disccraft_project::finish_cached(&part, &out).map_err(|err| crate::io_error(&out, err))?;
     Ok(out)
 }
 
@@ -1294,12 +1312,15 @@ fn ac3_clip_sequence(
         "each ends at the next".hash(&mut hasher);
     }
     let out = crate::cache::file(cache_dir, &format!("ac3seq{:016x}.ac3", hasher.finish()));
+    // M6.1188: made once, however many titles want it at the same time.
+    let lock = crate::cache::making(&out);
+    let _alone = crate::cache::alone(&lock);
     if out.is_file() {
         return Ok(Some(out));
     }
     let silent = disccraft_ac3enc::silent_frame(acmod, lfe, kbps)
         .map_err(|err| DvdError::Unsupported(err.to_string()))?;
-    let part = crate::cache::file(cache_dir, &format!("ac3seq.{}.ac3.part", part_number()));
+    let part = crate::cache::file(cache_dir, &format!("ac3seq.{}.ac3.part", part_tag()));
     let mut writer = std::io::BufWriter::with_capacity(
         1 << 20,
         fs::File::create(&part).map_err(|err| crate::io_error(&part, err))?,
@@ -1353,7 +1374,7 @@ fn ac3_clip_sequence(
         return Err(err);
     }
     drop(writer);
-    fs::rename(&part, &out).map_err(|err| crate::io_error(&part, err))?;
+    disccraft_project::finish_cached(&part, &out).map_err(|err| crate::io_error(&out, err))?;
     Ok(Some(out))
 }
 
@@ -2653,7 +2674,10 @@ fn joined_clips(
                     first: u64::from(trim.start),
                 });
             }
-            prepare_title(project, &one, cache_dir, budget, progress)?.video_path
+            // M6.1183: its video only. The audio tracks are the title's, made beside its video: made here too, two
+            // threads wrote the same cut of sound at once, and a build could end with "access denied".
+            let video = prepare_title_video(project, &one, cache_dir, budget, progress)?;
+            in_title_shape(project, &one, video, cache_dir)?.video_path
         };
         let metadata = fs::metadata(&path).map_err(|err| crate::io_error(&path, err))?;
         let (secs, nanos) = modified_time(&metadata)?;
@@ -2725,11 +2749,11 @@ fn joined_clips(
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
     let part = crate::cache::file(
         cache_dir,
-        &format!("{seed:016x}.joined.{}.part", part_number()),
+        &format!("{seed:016x}.joined.{}.part", part_tag()),
     );
     let again = crate::cache::file(
         cache_dir,
-        &format!("{seed:016x}.joined.{}.part", part_number()),
+        &format!("{seed:016x}.joined.{}.part", part_tag()),
     );
     let last = clips.len().saturating_sub(1);
     let written = (|| -> Result<(), DvdError> {
@@ -2782,7 +2806,7 @@ fn joined_clips(
             drop(file);
             let mut done = |fraction: f32| progress(&timeline.name, fraction);
             joins::mend(&part, &mut pieces, beside, &again, &mut done)?;
-            fs::rename(&again, &part).map_err(io)?;
+            disccraft_project::finish_file(&again, &part).map_err(io)?;
             let file = fs::File::options().read(true).write(true).open(&part);
             pace_film(&mut file.map_err(io)?, &mut pieces).map_err(io)?;
         }
@@ -2793,7 +2817,10 @@ fn joined_clips(
         let _ = fs::remove_file(&again);
         return Err(error);
     }
-    fs::rename(&part, &joined).map_err(|err| crate::io_error(&joined, err))?;
+    disccraft_project::finish_file(&part, &joined).map_err(|err| {
+        let _ = fs::remove_file(&part);
+        crate::io_error(&joined, err)
+    })?;
     Ok(joined)
 }
 
@@ -3215,13 +3242,13 @@ fn flac_to_cache(
     fs::create_dir_all(cache_dir).map_err(|error| crate::io_error(cache_dir, error))?;
     let key = audio_cache_key(input)?;
     let output = crate::cache::file(cache_dir, &format!("{key}.flac-lpcm.wav"));
+    // M6.1188: made once, however many titles want it at the same time.
+    let lock = crate::cache::making(&output);
+    let _alone = crate::cache::alone(&lock);
     if output.is_file() {
         return Ok(Some(output));
     }
-    let partial = crate::cache::file(
-        cache_dir,
-        &format!("{key}.flac-lpcm.{}.part", part_number()),
-    );
+    let partial = crate::cache::file(cache_dir, &format!("{key}.flac-lpcm.{}.part", part_tag()));
     if let Err(error) = flac.write_wav(input, &partial) {
         let _ = fs::remove_file(&partial);
         return match error {
@@ -3239,10 +3266,8 @@ fn flac_to_cache(
             ))),
         };
     }
-    if let Err(error) = fs::rename(&partial, &output) {
-        let _ = fs::remove_file(&partial);
-        return Err(crate::io_error(&partial, error));
-    }
+    disccraft_project::finish_cached(&partial, &output)
+        .map_err(|error| crate::io_error(&output, error))?;
     Ok(Some(output))
 }
 
@@ -3577,6 +3602,9 @@ const PLAIN_WAV_HEAD: u64 = 44;
 fn joined_wav(parts: &[PathBuf], cache_dir: &Path, name: &str) -> Result<PathBuf, DvdError> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let out = crate::cache::file(cache_dir, &format!("{name}.wav"));
+    // M6.1188: made once, however many titles want it at the same time.
+    let lock = crate::cache::making(&out);
+    let _alone = crate::cache::alone(&lock);
     if out.is_file() {
         return Ok(out);
     }
@@ -3651,7 +3679,7 @@ fn joined_wav(parts: &[PathBuf], cache_dir: &Path, name: &str) -> Result<PathBuf
             "the track's sound is longer than a WAV file holds".to_string(),
         ));
     }
-    let partial = crate::cache::file(cache_dir, &format!("{name}.{}.wav.part", part_number()));
+    let partial = crate::cache::file(cache_dir, &format!("{name}.{}.wav.part", part_tag()));
     let mut write = || -> std::io::Result<()> {
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&partial)?);
         writer.write_all(b"RIFF")?;
@@ -3689,7 +3717,7 @@ fn joined_wav(parts: &[PathBuf], cache_dir: &Path, name: &str) -> Result<PathBuf
         fs::remove_file(&partial).unwrap_or(());
         return Err(crate::io_error(&partial, err));
     }
-    fs::rename(&partial, &out).map_err(|err| crate::io_error(&partial, err))?;
+    disccraft_project::finish_cached(&partial, &out).map_err(|err| crate::io_error(&out, err))?;
     Ok(out)
 }
 
@@ -3768,6 +3796,9 @@ pub(crate) fn delayed_ac3(
     let frames = (samples + 768) / 1536;
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
     let out = crate::cache::file(cache_dir, &format!("{key}.delay{frames}f.ac3"));
+    // M6.1188: made once, however many titles want it at the same time.
+    let lock = crate::cache::making(&out);
+    let _alone = crate::cache::alone(&lock);
     if out.is_file() {
         return Ok(out);
     }
@@ -3782,7 +3813,7 @@ pub(crate) fn delayed_ac3(
         .map_err(|err| unsupported(err.to_string()))?;
     let part = crate::cache::file(
         cache_dir,
-        &format!("{key}.delay{frames}f.{}.ac3.part", part_number()),
+        &format!("{key}.delay{frames}f.{}.ac3.part", part_tag()),
     );
     let write = || -> std::io::Result<()> {
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&part)?);
@@ -3796,7 +3827,7 @@ pub(crate) fn delayed_ac3(
         fs::remove_file(&part).unwrap_or(());
         return Err(crate::io_error(&part, err));
     }
-    fs::rename(&part, &out).map_err(|err| crate::io_error(&part, err))?;
+    disccraft_project::finish_cached(&part, &out).map_err(|err| crate::io_error(&out, err))?;
     Ok(out)
 }
 
@@ -3886,6 +3917,9 @@ fn trimmed_ac3(
             None => format!("{key}.cut{}-.ac3", ms(from)),
         },
     );
+    // M6.1188: made once, however many titles want it at the same time.
+    let lock = crate::cache::making(&out);
+    let _alone = crate::cache::alone(&lock);
     if out.is_file() {
         return Ok((out, new_delay));
     }
@@ -3894,9 +3928,9 @@ fn trimmed_ac3(
         let end = frame.offset.saturating_add(frame.len);
         bytes.extend_from_slice(data.get(frame.offset..end).unwrap_or_default());
     }
-    let part = crate::cache::file(cache_dir, &format!("{key}.cut.{}.ac3.part", part_number()));
+    let part = crate::cache::file(cache_dir, &format!("{key}.cut.{}.ac3.part", part_tag()));
     fs::write(&part, &bytes).map_err(|err| crate::io_error(&part, err))?;
-    fs::rename(&part, &out).map_err(|err| crate::io_error(&part, err))?;
+    disccraft_project::finish_cached(&part, &out).map_err(|err| crate::io_error(&out, err))?;
     Ok((out, new_delay))
 }
 
@@ -3920,6 +3954,9 @@ fn reshaped_wav(
 ) -> Result<PathBuf, DvdError> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let out = crate::cache::file(cache_dir, &format!("{name}.wav"));
+    // M6.1188: made once, however many titles want it at the same time.
+    let lock = crate::cache::making(&out);
+    let _alone = crate::cache::alone(&lock);
     if out.is_file() {
         return Ok(out);
     }
@@ -4018,7 +4055,7 @@ fn reshaped_wav(
         .filter(|total| wav_channels(&format) > 2 || *total <= u64::from(u32::MAX) - 36)
         .ok_or_else(|| unsupported("the sound with its silence is longer than a WAV file holds"))?;
 
-    let part = crate::cache::file(cache_dir, &format!("{name}.{}.wav.part", part_number()));
+    let part = crate::cache::file(cache_dir, &format!("{name}.{}.wav.part", part_tag()));
     let mut write = || -> std::io::Result<()> {
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&part)?);
         writer.write_all(b"RIFF")?;
@@ -4049,7 +4086,7 @@ fn reshaped_wav(
         fs::remove_file(&part).unwrap_or(());
         return Err(crate::io_error(&part, err));
     }
-    fs::rename(&part, &out).map_err(|err| crate::io_error(&part, err))?;
+    disccraft_project::finish_cached(&part, &out).map_err(|err| crate::io_error(&out, err))?;
     Ok(out)
 }
 
@@ -5039,6 +5076,24 @@ fn scan_key(
     Ok(format!("{:016x}", fnv1a64(b"scan", seed)))
 }
 
+/// `seed` with what converts clips joined by copying (`input`) otherwise than before (M6.1199: and MPEG-2 counted by
+/// the fields of its pictures).
+fn joined_seed(input: &Path, mut seed: u64) -> u64 {
+    // M6.1019: clips joined by copying were converted with their pictures evenly spread over the file.
+    if disccraft_transcode::is_joined_apart(input) {
+        seed = fnv1a64(b"joined apart", seed);
+    }
+    // M6.1191: and where one starts on the last picture of the one before, a frame longer at each such place.
+    if disccraft_transcode::was_counted_over_joints(input) {
+        seed = fnv1a64(b"counted over joints", seed);
+    }
+    // M6.1199: MPEG-2 a field off the fields of its pictures, or without an open GOP's leading pictures.
+    if disccraft_transcode::is_counted_by_its_fields(input) {
+        seed = fnv1a64(b"counted by its fields", seed);
+    }
+    seed
+}
+
 /// The hash of a transcode's source and settings ([`cache_key`]); without its bit rates when `budget` is `None`.
 fn cache_seed(
     project: &Project,
@@ -5127,10 +5182,7 @@ fn cache_seed(
     if disccraft_transcode::has_lost_pictures(input) {
         seed = fnv1a64(b"lost pictures", seed);
     }
-    // M6.1019: clips joined by copying were converted with their pictures evenly spread over the file.
-    if disccraft_transcode::is_joined_apart(input) {
-        seed = fnv1a64(b"joined apart", seed);
-    }
+    seed = joined_seed(input, seed);
     // M6.783: one that stops in the middle of a picture was converted up to that one.
     if disccraft_transcode::ends_in_a_picture(input) {
         seed = fnv1a64(b"cut end", seed);
@@ -5172,6 +5224,15 @@ fn cache_seed(
     if disccraft_transcode::started_before_its_cut(input) {
         seed = fnv1a64(b"cut start", seed);
     }
+    seed = wrong_times_seed(project, input, seed);
+    seed = end_seed(project, input, seed);
+    seed = fnv1a64(CACHE_VERSION.as_bytes(), seed);
+    Ok(seed)
+}
+
+/// A video whose pictures were taken at the wrong times is made again (the keys of the others stay as they were).
+fn wrong_times_seed(project: &Project, input: &Path, seed: u64) -> u64 {
+    let mut seed = seed;
     // M6.813: the pictures of a Matroska file of nearly the disc's rate were chosen by their rounded times.
     let rate = if film_of(project, input) {
         (24_000, 1001)
@@ -5185,23 +5246,44 @@ fn cache_seed(
     if disccraft_transcode::film_is_pulled_down(input, rate) {
         seed = fnv1a64(b"pulled down", seed);
     }
-    seed = end_seed(project, input, seed);
-    seed = fnv1a64(CACHE_VERSION.as_bytes(), seed);
-    Ok(seed)
+    // M6.1184: and film whose stream says times of pictures a field before their own was made with those early.
+    if disccraft_transcode::film_says_times_too_soon(input) {
+        seed = fnv1a64(b"times too soon", seed);
+    }
+    // M6.1195: and so was that of an MP4 whose pictures are timed for two and three fields of 59.94.
+    if disccraft_transcode::mp4_film_is_in_fields(input, rate) {
+        seed = fnv1a64(b"film in fields", seed);
+    }
+    seed
 }
 
 /// A video whose pictures or fields are given to the disc's fields one by one is made again where they were given to its
 /// frames.
 fn fields_seed(project: &Project, input: &Path, seed: u64) -> u64 {
     let mut seed = seed;
-    if film_of(project, input) {
+    let is_film = film_of(project, input);
+    let blends = rendering_of(project, input).frame_blend;
+    let rate = if is_film {
+        (24_000, 1001)
+    } else {
+        disc_rate(project.settings.standard)
+    };
+    // M6.1148: film in a file of more pictures (24p or 25p in 50p, …; M6.1154: in 59.94i) was converted with some of its
+    // pictures twice and others left out.
+    if !blends && disccraft_transcode::has_film_in_more_pictures(input, rate, !is_film) {
+        seed = fnv1a64(b"film in more pictures", seed);
+        // M6.1195: and some of its first pictures were the file's at their times.
+        if disccraft_transcode::film_is_told_late(input) {
+            seed = fnv1a64(b"film from its start", seed);
+        }
+    }
+    if is_film {
         // M6.956: interlaced video made film was mixed whole frames at a time, two moments in each, with frame blending.
-        if rendering_of(project, input).frame_blend && disccraft_transcode::is_interlaced(input) {
+        if blends && disccraft_transcode::is_interlaced(input) {
             seed = fnv1a64(b"mixed moments", seed);
         }
         return seed;
     }
-    let rate = disc_rate(project.settings.standard);
     // M6.785: progressive video of about twice the disc's frames was converted with every second one.
     if disccraft_transcode::has_a_frame_a_field(input, rate) {
         seed = fnv1a64(b"a frame a field", seed);
@@ -5304,6 +5386,14 @@ fn misread_sound_seed(input: &Path, seed: u64) -> u64 {
     // transport stream. M6.856: what comes after a change of the channels had them in the wrong places, or was silent.
     if disccraft_transcode::stream_was_misplayed(input) {
         seed = fnv1a64(b"torn", seed);
+    }
+    // M6.1124: recordings joined end to end with DTS or LPCM of 24 bits were read as if they were one, their pictures too.
+    if disccraft_transcode::ts_index::was_read_as_clocked(input) {
+        seed = fnv1a64(b"as clocked", seed);
+    }
+    // M6.1151: that of another programme of the file was taken, and its picture.
+    if disccraft_transcode::was_another_programme(input) {
+        seed = fnv1a64(b"largest picture", seed);
     }
     // M6.964: that of a CAF file with AAC or MP3 started with the encoder's priming, and lost as much at its end.
     if disccraft_transcode::priming_was_heard(input) {
@@ -5797,7 +5887,7 @@ fn transcode_to_cache(
 ) -> Result<(), DvdError> {
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
 
-    let video_part = crate::cache::file(cache_dir, &format!("{key}.{}.m2v.part", part_number()));
+    let video_part = crate::cache::file(cache_dir, &format!("{key}.{}.m2v.part", part_tag()));
     let mut progress_cb = |fraction: f32| progress(asset_name, fraction);
 
     if let Err(err) =
@@ -5808,9 +5898,9 @@ fn transcode_to_cache(
     }
 
     let video_out = crate::cache::file(cache_dir, &format!("{key}.m2v"));
-    if let Err(err) = fs::rename(&video_part, &video_out) {
+    if let Err(err) = disccraft_project::finish_file(&video_part, &video_out) {
         let _ = fs::remove_file(&video_part);
-        return Err(crate::io_error(&video_part, err));
+        return Err(crate::io_error(&video_out, err));
     }
     let marker = crate::cache::file(cache_dir, &picture_marker(key));
     fs::write(&marker, b"ok").map_err(|err| {
@@ -5827,7 +5917,7 @@ fn title_sound_to_cache(
     key: &str,
     options: &TranscodeOptions,
 ) -> Result<Option<PathBuf>, DvdError> {
-    let audio_part = crate::cache::file(cache_dir, &format!("{key}.{}.wav.part", part_number()));
+    let audio_part = crate::cache::file(cache_dir, &format!("{key}.{}.wav.part", part_tag()));
     let audio_out = crate::cache::file(cache_dir, &format!("{key}.wav"));
     let made = disccraft_transcode::transcode_title_sound(input, &audio_part, options);
     let made = made.map_err(|err| {
@@ -5835,10 +5925,10 @@ fn title_sound_to_cache(
         transcode_error(input, &err)
     })?;
     if made.is_some()
-        && let Err(err) = fs::rename(&audio_part, &audio_out)
+        && let Err(err) = disccraft_project::finish_file(&audio_part, &audio_out)
     {
         let _ = fs::remove_file(&audio_part);
-        return Err(crate::io_error(&audio_part, err));
+        return Err(crate::io_error(&audio_out, err));
     }
     let marker = crate::cache::file(cache_dir, &format!("{key}.ok"));
     fs::write(&marker, b"ok").map_err(|err| crate::io_error(&marker, err))?;
@@ -5861,8 +5951,8 @@ fn transcode_slideshow_to_cache(
 ) -> Result<(PathBuf, Option<PathBuf>), DvdError> {
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
 
-    let video_part = crate::cache::file(cache_dir, &format!("{key}.{}.m2v.part", part_number()));
-    let audio_part = crate::cache::file(cache_dir, &format!("{key}.{}.wav.part", part_number()));
+    let video_part = crate::cache::file(cache_dir, &format!("{key}.{}.m2v.part", part_tag()));
+    let audio_part = crate::cache::file(cache_dir, &format!("{key}.{}.wav.part", part_tag()));
     let options = TranscodeOptions {
         standard: transcode_standard(project.settings.standard),
         video_bitrate: budget.video_bitrate,
@@ -5906,9 +5996,9 @@ fn transcode_slideshow_to_cache(
     let audio_out = crate::cache::file(cache_dir, &format!("{key}.wav"));
     let marker = crate::cache::file(cache_dir, &format!("{key}.ok"));
 
-    if let Err(err) = fs::rename(&video_part, &video_out) {
+    if let Err(err) = disccraft_project::finish_file(&video_part, &video_out) {
         remove_parts(&video_part, &audio_part);
-        return Err(crate::io_error(&video_part, err));
+        return Err(crate::io_error(&video_out, err));
     }
 
     if !audio_part.is_file() {
@@ -5916,10 +6006,10 @@ fn transcode_slideshow_to_cache(
         return Err(DvdError::Unsupported("slideshow audio missing".to_string()));
     }
 
-    if let Err(err) = fs::rename(&audio_part, &audio_out) {
+    if let Err(err) = disccraft_project::finish_file(&audio_part, &audio_out) {
         remove_parts(&video_part, &audio_part);
         cleanup_outputs(&video_out, None);
-        return Err(crate::io_error(&audio_part, err));
+        return Err(crate::io_error(&audio_out, err));
     }
 
     if let Err(err) = fs::write(&marker, b"ok") {
@@ -5979,7 +6069,7 @@ pub fn encode_hd_slideshow(
     // M6.1029: one from before with pictures a Blu-ray player gets late is made again.
     let late = || {
         disccraft_transcode::hd::read_h264_index(&index)
-            .is_ok_and(|units| !disccraft_transcode::hd::fits_the_buffer(&units, options))
+            .is_ok_and(|units| !disccraft_transcode::hd::file_fits_the_buffer(&es, &units, options))
     };
     if es.is_file() && index.is_file() && !late() {
         return Ok((es, index));
@@ -5988,11 +6078,11 @@ pub fn encode_hd_slideshow(
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
     let es_part = crate::cache::file(
         cache_dir,
-        &format!("hd-{seed:016x}.{}.h264.part", part_number()),
+        &format!("hd-{seed:016x}.{}.h264.part", part_tag()),
     );
     let index_part = crate::cache::file(
         cache_dir,
-        &format!("hd-{seed:016x}.{}.idx.part", part_number()),
+        &format!("hd-{seed:016x}.{}.idx.part", part_tag()),
     );
     let slides = slideshow_inputs(project, slideshow)?;
     let transition = Transition {
@@ -6014,13 +6104,13 @@ pub fn encode_hd_slideshow(
         )));
     }
     // The index last: the stream is only taken with its index.
-    if let Err(err) = fs::rename(&es_part, &es) {
+    if let Err(err) = disccraft_project::finish_file(&es_part, &es) {
         remove_parts(&es_part, &index_part);
-        return Err(crate::io_error(&es_part, err));
+        return Err(crate::io_error(&es, err));
     }
-    if let Err(err) = fs::rename(&index_part, &index) {
+    if let Err(err) = disccraft_project::finish_file(&index_part, &index) {
         remove_parts(&es_part, &index_part);
-        return Err(crate::io_error(&index_part, err));
+        return Err(crate::io_error(&index, err));
     }
     Ok((es, index))
 }
@@ -6117,11 +6207,14 @@ fn transcode_audio_to_cache(
     let wav_out = crate::cache::file(cache_dir, &format!("{key}.wav"));
     let marker = crate::cache::file(cache_dir, &format!("{key}.ok"));
 
+    // M6.1188: made once, however many titles want it at the same time.
+    let lock = crate::cache::making(&wav_out);
+    let _alone = crate::cache::alone(&lock);
     if marker.is_file() && wav_out.is_file() {
         return Ok(wav_out);
     }
 
-    let part = crate::cache::file(cache_dir, &format!("{key}.{}.wav.part", part_number()));
+    let part = crate::cache::file(cache_dir, &format!("{key}.{}.wav.part", part_tag()));
 
     if let Err(err) = disccraft_transcode::transcode_audio_stream(
         input,
@@ -6137,9 +6230,9 @@ fn transcode_audio_to_cache(
         )));
     }
 
-    if let Err(err) = fs::rename(&part, &wav_out) {
+    if let Err(err) = disccraft_project::finish_file(&part, &wav_out) {
         fs::remove_file(&part).unwrap_or(());
-        return Err(crate::io_error(&part, err));
+        return Err(crate::io_error(&wav_out, err));
     }
 
     if let Err(err) = fs::write(&marker, b"ok") {
@@ -6163,12 +6256,15 @@ pub(crate) fn ac3_soundtrack(wav: &Path) -> Result<PathBuf, DvdError> {
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
     let out = wav.with_file_name(format!("{stem}.{AC3_CACHE_VERSION}.ac3"));
+    // M6.1188: made once, however many titles want it at the same time.
+    let lock = crate::cache::making(&out);
+    let _alone = crate::cache::alone(&lock);
     if out.is_file() {
         return Ok(out);
     }
     let part = wav.with_file_name(format!(
         "{stem}.{AC3_CACHE_VERSION}.{}.ac3.part",
-        part_number()
+        part_tag()
     ));
     if let Err(err) = disccraft_ac3enc::encode_wav(wav, &part) {
         fs::remove_file(&part).unwrap_or(());
@@ -6177,10 +6273,7 @@ pub(crate) fn ac3_soundtrack(wav: &Path) -> Result<PathBuf, DvdError> {
             wav.display()
         )));
     }
-    if let Err(err) = fs::rename(&part, &out) {
-        fs::remove_file(&part).unwrap_or(());
-        return Err(crate::io_error(&part, err));
-    }
+    disccraft_project::finish_cached(&part, &out).map_err(|err| crate::io_error(&out, err))?;
     for old in OLD_AC3_CACHE_VERSIONS {
         fs::remove_file(wav.with_file_name(format!("{stem}.{old}.ac3"))).unwrap_or(());
     }
@@ -7896,6 +7989,51 @@ mod tests {
             [(one.0, 4_000_000), (two.0, 4_000_000)]
         );
         fs::remove_dir_all(&dir).unwrap_or(());
+        Ok(())
+    }
+
+    /// M6.1183: the video of a timeline of several clips makes each clip's video, not the timeline's audio tracks
+    /// again: those are the title's, made beside its video. (Made for each clip too, two threads wrote the same cut
+    /// of sound at once, and a build ended with "access denied".) Here the track's asset is missing: the clip's own
+    /// failure is the one met, not the track's.
+    #[test]
+    fn a_joined_timelines_video_leaves_the_audio_tracks_to_the_title() -> Result<(), Box<dyn Error>>
+    {
+        let dir = disccraft_test_support::TempDir::new("joined-video-only")?;
+        let (first, second) = (dir.join("first.mp4"), dir.join("second.mp4"));
+        fs::write(&first, b"not a stream that goes on the disc as it is")?;
+        fs::write(&second, b"nor this")?;
+        let mut project = Project::default();
+        let one = project.add_asset(&first)?;
+        let two = project.add_asset(&second)?;
+        let joined = project.add_timeline(one, Some("Joined".to_owned()))?;
+        let timeline = project.timelines.get_mut(&joined).ok_or("no timeline")?;
+        timeline.more_video = vec![two];
+        timeline.audio.push(disccraft_project::AudioTrack::of(
+            disccraft_project::AssetId(u64::MAX),
+        ));
+        let timeline = project.timelines.get(&joined).ok_or("no timeline")?;
+        let budget = Budget {
+            video_bitrate: 5_000_000,
+            max_bitrate: 9_000_000,
+            max_average: 9_000_000,
+            wide: false,
+            audio_bitrate: AC3_STEREO_BITRATE,
+            mended: false,
+        };
+        let failed = super::prepare_title_video(
+            &project,
+            timeline,
+            &dir.join("cache"),
+            &budget,
+            &mut |_, _| {},
+        )
+        .err()
+        .ok_or("a clip that is not a video was made")?;
+        assert!(
+            !matches!(&failed, DvdError::Invalid(message) if message.contains("referenced asset")),
+            "{failed}"
+        );
         Ok(())
     }
 

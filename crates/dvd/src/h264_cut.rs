@@ -24,6 +24,7 @@ use disccraft_transcode::h264_in_point::{self, InPoint};
 use disccraft_transcode::h264_start::Shift;
 use disccraft_transcode::hd::AccessUnit;
 
+use crate::cut_length::of_length;
 use crate::{DvdError, H264Samples, Passthrough};
 
 /// The trimmed part of a file's H.264 that goes on a Blu-ray as it is.
@@ -57,6 +58,16 @@ impl TrimmedPassthrough {
     pub fn is_mpeg2(&self) -> bool {
         matches!(self, Self::Mpeg2Stream { .. } | Self::Mpeg2Transport(_))
     }
+
+    /// The units that play, in decoding order.
+    #[must_use]
+    pub fn units(&self) -> &[AccessUnit] {
+        match self {
+            Self::Stream { units, .. } | Self::Mpeg2Stream { units, .. } => units,
+            Self::Samples(samples) => samples.units(),
+            Self::Transport(ts) | Self::Mpeg2Transport(ts) => ts.units(),
+        }
+    }
 }
 
 /// Ticks in a second (the project's time base).
@@ -74,6 +85,8 @@ pub struct Encoded {
     pub from: Tick,
     /// How many there are, one for each frame of the title.
     pub frames: u32,
+    /// M6.1165: the file ends with them, or before the last of them: its last picture is shown for the others.
+    pub held: bool,
 }
 
 /// What a trimmed clip plays ([`Passthrough::trimmed`]).
@@ -85,6 +98,8 @@ pub struct TrimmedClip {
     pub own: TrimmedPassthrough,
     /// M6.789: what is encoded after them, if anything.
     pub after: Option<Encoded>,
+    /// M6.1173: that is their last one again: the file has no others.
+    pub shown_again: bool,
 }
 
 /// The frame of the standard rate a 90 kHz time (from the first shown picture) rounds to.
@@ -127,7 +142,7 @@ const WAITING: usize = 256;
 /// M6.789: where a clip ends that ends in front of the key picture `index` of `units`, and how many pictures are shown from
 /// there to that one: the first of those it leads (an open group's, shown before it but decoded after it). The key
 /// picture's own time when there are none, or when one decoded before it is shown among them.
-fn end_before(units: &[AccessUnit], index: usize) -> Option<(i64, u32)> {
+pub(crate) fn end_before(units: &[AccessUnit], index: usize) -> Option<(i64, u32)> {
     let key = units.get(index)?.pts;
     let leading = units
         .get(index.checked_add(1)?..)?
@@ -160,7 +175,7 @@ pub(crate) struct Kept {
     pub(crate) led: Option<(i64, u32)>,
     /// M6.789: the pictures after them up to the out point, which cannot be decoded without the one it is on: the time of
     /// the first in the stream, and how many there are.
-    missed: Option<(i64, u32)>,
+    pub(crate) missed: Option<(i64, u32)>,
 }
 
 /// The units of `units`, whose file starts at `origin`, that play when the clip is trimmed to `trim`. `None` when the
@@ -427,9 +442,50 @@ impl Passthrough {
         rate: (u32, u32),
         progress: &mut dyn FnMut(f32),
     ) -> Result<Option<TrimmedClip>, DvdError> {
+        self.cut(trim, rate, progress, &|kept, _| Some(kept))
+    }
+
+    /// M6.1165: [`Self::trimmed`], and `pictures` of the title's rate `hd` long: one or two more than that, encoded behind its
+    /// own, or fewer ([`of_length`]). `None` when it cannot be, or when pictures would have to be encoded and it is not one
+    /// that `encodes`.
+    ///
+    /// # Errors
+    ///
+    /// When the stream or its index cannot be read.
+    pub fn trimmed_to(
+        &self,
+        (trim, rate): (ClipTrim, (u32, u32)),
+        (hd, pictures): ((u32, u32), u64),
+        encodes: bool,
+        progress: &mut dyn FnMut(f32),
+    ) -> Result<Option<TrimmedClip>, DvdError> {
+        self.cut(trim, rate, progress, &|kept, units| {
+            let before = match trim.start {
+                0 => self.encoded_start().map(|before| before.frames),
+                _ => kept.led.map(|(_, count)| count),
+            };
+            let before = u64::from(before.unwrap_or(0));
+            if before > 0 && !encodes {
+                return None;
+            }
+            of_length(kept, units, (hd, before, pictures), encodes)
+        })
+    }
+
+    /// [`Self::trimmed`], with what `changed` makes of the units that are kept of all of them.
+    fn cut(
+        &self,
+        trim: ClipTrim,
+        rate: (u32, u32),
+        progress: &mut dyn FnMut(f32),
+        changed: &dyn Fn(Kept, &[AccessUnit]) -> Option<Kept>,
+    ) -> Result<Option<TrimmedClip>, DvdError> {
         let units = self.units()?;
         let start = self.start(&units);
-        let Some(kept) = start.and_then(|start| trimmed_units(&units, start, trim, rate)) else {
+        let kept = start
+            .and_then(|start| trimmed_units(&units, start, trim, rate))
+            .and_then(|kept| changed(kept, &units));
+        let Some(kept) = kept else {
             return Ok(None);
         };
         let beside = |pictures: Option<(i64, u32)>| {
@@ -437,6 +493,12 @@ impl Passthrough {
             self.encoded_beside(&units, start, pictures)
         };
         let (led, after) = (beside(kept.led), beside(kept.missed));
+        let last = kept.indices.iter().filter_map(|unit| units.get(*unit));
+        let last = last.map(|unit| unit.pts).max();
+        let shown_again = kept
+            .missed
+            .map(|(first, _)| first)
+            .is_some_and(|first| Some(first) == last);
         let mut part = Part {
             indices: kept.indices,
             units: kept.units,
@@ -484,7 +546,12 @@ impl Passthrough {
             0 => self.encoded_start(),
             _ => led,
         };
-        Ok(Some(TrimmedClip { before, own, after }))
+        Ok(Some(TrimmedClip {
+            before,
+            own,
+            after,
+            shown_again,
+        }))
     }
 
     /// When the picture is shown that a clip trimmed to start on the frame `frame` (of `rate`) starts with, on the clock of
@@ -538,15 +605,20 @@ impl Passthrough {
         let middle = match self {
             Self::Samples(samples) => samples.middle(),
             _ => {
-                // Half the time to the picture shown next.
-                let next = units.iter().map(|unit| unit.pts).filter(|pts| *pts > first);
-                (ticks(next.min()?.checked_sub(first)?)? / 2).checked_sub(A_MOMENT)?
+                // Half the time to the picture shown next (M6.1165: or, the last one, from the one before it).
+                let times = || units.iter().map(|unit| unit.pts);
+                let next = times().filter(|pts| *pts > first).min();
+                let next = next.and_then(|next| next.checked_sub(first));
+                let before = || first.checked_sub(times().filter(|pts| *pts < first).max()?);
+                (ticks(next.or_else(before)?)? / 2).checked_sub(A_MOMENT)?
             }
         };
         let from = ticks(first.checked_sub(start)?)?.checked_add(middle)?;
+        let shown = units.iter().filter(|unit| unit.pts >= first).count();
         (count > 0).then_some(Encoded {
             from: Tick(from.max(0)),
             frames: count,
+            held: u32::try_from(shown).is_ok_and(|shown| shown <= count),
         })
     }
 }

@@ -946,7 +946,8 @@ impl DiscCraftApp {
             disc_picture: DiscPicture::Unknown,
             fields: None,
         };
-        let (id, segments) = match title_kind(&self.session.project, title) {
+        let left_off = self.left_off_on_the_status_bar();
+        let (id, segments) = match title_kind(self.previewed(), title) {
             Some(TitleKind::Timeline(id)) => {
                 // M13.19: the player's version of the title plays this chapter's parental alternative.
                 if let Some(asset) = self.session.project.timeline(id).and_then(|timeline| {
@@ -1036,7 +1037,11 @@ impl DiscCraftApp {
         }
         // The timeline's video clips (several, trimmed or moved: each plays its stretch of its own file).
         let clips = self.timeline_clips(id);
-        let project = &self.session.project;
+        // M6.1168: a button's transition is a title of the disc alone (it stayed black, and the button led nowhere).
+        let project = match self.session.previewed() {
+            Some(disc) if self.session.project.timeline(id).is_none() => disc,
+            _ => &self.session.project,
+        };
         let Some(timeline) = project.timeline(id) else {
             return playback;
         };
@@ -1186,8 +1191,9 @@ impl DiscCraftApp {
         playback.fields = fields;
         let player =
             Player::start_fields((video, player_audio), picture_from, fps, Some(size), fields);
+        // (What is left off the disc stays on the status bar; the note is on the item box too.)
         if let Some(note) = playback.disc_picture.note() {
-            self.status = note.to_owned();
+            self.status = left_off.unwrap_or_else(|| note.to_owned());
         }
         playback._audio = match (device, player.audio()) {
             (Some(device), Some(feed)) => match device.play(feed) {

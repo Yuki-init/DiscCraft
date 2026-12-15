@@ -26,6 +26,7 @@ pub use lpcm::{
     bd_lpcm_units_of, read_bd_lpcm_header,
 };
 pub use mux::{STOPPED, mux_m2ts, mux_m2ts_stoppable, mux_m2ts_with, plan_m2ts};
+pub use psi::crc32_mpeg;
 pub use read::pes_payloads;
 pub use room::{Buffer, Picture, Room, Sound, unit_packets};
 

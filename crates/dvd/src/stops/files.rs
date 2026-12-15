@@ -127,6 +127,8 @@ fn problem(
             Part::Sound => disccraft_transcode::undecoded_sound(&media, 0),
             // M6.1040: DTS goes on the disc as it is.
             Part::Title if prepare::plays_its_dts(project, id) => None,
+            // (M6.1152: a video of which no sound decodes is silent, and the warning names it: `sound_left_out`.)
+            Part::Title | Part::Own if disccraft_transcode::nothing_decodes(&media) => None,
             Part::Title | Part::Own => disccraft_transcode::probe_video(&media)
                 .is_ok_and(|video| video.has_audio)
                 .then(|| disccraft_transcode::undecoded_sound(&media, 0))
@@ -262,7 +264,8 @@ pub(super) fn flac_not_lpcm(project: &Project, timeline: &Timeline, stops: &mut 
 
 /// The timelines that play without sound their videos have (M6.962), each with what it is: Dolby TrueHD or DTS that no
 /// disc carries, which DiscCraft cannot decode, and which a timeline made from a video therefore has no track of (a
-/// transport stream's is not even listed). Not those that have another file's sound.
+/// transport stream's is not even listed). M6.1152: also where that is all the sound there is (a telephone's AMR), and the
+/// title is silent. Not those that have another file's sound.
 #[must_use]
 pub fn sound_left_out(project: &Project) -> Vec<(TimelineId, Vec<String>)> {
     let left_out = |timeline: &Timeline| {
@@ -275,8 +278,8 @@ pub fn sound_left_out(project: &Project) -> Vec<(TimelineId, Vec<String>)> {
         for asset in videos.iter().filter_map(|video| project.assets.get(video)) {
             let media = asset.media_file();
             kinds.extend(disccraft_transcode::unlisted_sound(&media).map(str::to_owned));
-            // (Without a track, the video's own sound is an error: "undecodedSound".)
-            if !timeline.audio.is_empty() {
+            // (Without a track, the video's own sound is an error when others of it decode: "undecodedSound".)
+            if !timeline.audio.is_empty() || disccraft_transcode::nothing_decodes(&media) {
                 let streams = disccraft_transcode::undecoded_streams(&media);
                 let streams = (0..).zip(streams).filter(|(stream, _)| {
                     let dts = disccraft_transcode::dts_sound(&media, *stream);

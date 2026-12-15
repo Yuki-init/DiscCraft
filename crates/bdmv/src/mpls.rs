@@ -703,10 +703,18 @@ fn read_marks(data: &[u8], addr: u32) -> Result<Vec<PlayListMark>, BdmvError> {
     Ok(marks)
 }
 
+/// A clip's name, which is a part of its files' names (`STREAM/00001.m2ts`): M6.1132: letters and digits only, so that a
+/// playlist names no file elsewhere.
 fn read_clip_name(r: &mut Reader<'_>) -> Result<[u8; 5], BdmvError> {
-    r.bytes(5)?
+    let name: [u8; 5] = r
+        .bytes(5)?
         .try_into()
-        .map_err(|_| BdmvError("clip name truncated".to_string()))
+        .map_err(|_| BdmvError("clip name truncated".to_string()))?;
+    if name.iter().all(u8::is_ascii_alphanumeric) {
+        Ok(name)
+    } else {
+        Err(BdmvError("clip name is not letters and digits".to_string()))
+    }
 }
 
 fn read_lang(r: &mut Reader<'_>) -> Result<[u8; 3], BdmvError> {
@@ -868,6 +876,17 @@ mod tests {
     fn truncated_input_is_error() {
         let bytes = write_mpls(&sample_playlist()).unwrap();
         assert!(read_mpls(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    /// M6.1132: a clip's name is a part of a file's name, so one that leads to another folder is no clip's name.
+    #[test]
+    fn a_clip_name_leads_to_no_other_folder() {
+        for name in [b"/etc/", b"..\\ab", b"C:abc", b"00001"] {
+            let mut playlist = sample_playlist();
+            playlist.items[0].clip = *name;
+            let bytes = write_mpls(&playlist).unwrap();
+            assert_eq!(read_mpls(&bytes).is_ok(), name == b"00001", "{name:?}");
+        }
     }
 
     /// M6.678: a playlist of another disc is hostile (AGENTS.md rule 1): its variants read without a panic or a hang,

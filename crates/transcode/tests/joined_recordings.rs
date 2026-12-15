@@ -2,7 +2,7 @@
 //! together and a captured tape holds its takes: the clock goes back to its start in the middle of the file. The
 //! recordings are shown one after the other, each with the pictures and the sound of its own file. Before, their
 //! pictures came one between the other, in the length of the longest. M6.783: and program streams (a DVD's VOB files, a
-//! Video CD's). M6.784: wherever the second one's clock starts. Needs ffmpeg with libx264; skipped without.
+//! Video CD's). M6.784: wherever the second one's clock starts. M6.1124: whatever the sound is. Needs ffmpeg with libx264; skipped without.
 
 #![allow(
     clippy::unwrap_used,
@@ -172,6 +172,41 @@ fn recordings_joined_end_to_end_play_one_after_the_other() {
         "-f",
         "vob",
     ];
+    // (M6.1124: these were read by the times they state.)
+    let vob_long: &[&str] = &[
+        "-c:v",
+        "mpeg2video",
+        "-b:v",
+        "6M",
+        "-c:a",
+        "pcm_dvd",
+        "-sample_fmt",
+        "s32",
+        "-ac",
+        "2",
+        "-f",
+        "vob",
+    ];
+    let vob_dts: &[&str] = &[
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-map",
+        "1:a",
+        "-c:v",
+        "mpeg2video",
+        "-b:v",
+        "6M",
+        "-c:a:0",
+        "ac3",
+        "-c:a:1",
+        "dca",
+        "-strict",
+        "-2",
+        "-f",
+        "vob",
+    ];
     let mpeg1: &[&str] = &[
         "-c:v",
         "mpeg1video",
@@ -187,6 +222,8 @@ fn recordings_joined_end_to_end_play_one_after_the_other() {
         ("mpeg2", 188, mpeg2),
         ("vob", 2048, vob),
         ("vob-ac3", 2048, vob_ac3),
+        ("vob-24", 2048, vob_long),
+        ("vob-dts", 2048, vob_dts),
         ("mpeg1", 2048, mpeg1),
     ] {
         // Three seconds and five.

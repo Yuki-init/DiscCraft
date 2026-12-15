@@ -81,6 +81,8 @@ pub fn writes_of(
 /// cannot be told (the build says what is wrong with the project).
 #[must_use]
 pub fn build_writes(project: &Project, options: &BuildOptions) -> Vec<(PathBuf, u64)> {
+    // M6.1143: what is left off the disc is not written.
+    let project = &disccraft_dvd::without(project, &disccraft_dvd::left_off(project));
     let Ok(estimate) = disccraft_dvd::estimate(project) else {
         return Vec::new();
     };

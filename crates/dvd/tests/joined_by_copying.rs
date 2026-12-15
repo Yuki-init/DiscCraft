@@ -11,6 +11,9 @@
 //!
 //! M6.1130: every kind of sound, on both discs, for recordings that are a little or far apart or on each other: LPCM was
 //! played without the gaps.
+//!
+//! M6.1190: and a recording that lost packets in the middle of a group of pictures. M6.1191: the length of those that start
+//! on the last picture of the one before.
 //! ffmpeg makes the recordings (skipped without it).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -227,13 +230,20 @@ fn are_as_the_timeline_has_them(kind: DiscKind, cases: &[(&str, &[Option<f64>])]
                 assert!(!is_white(-1.5) && is_white(1.5), "{case}: {starts:?}");
             }
             let length = seconds(whole.video.pictures.len());
-            let due = match apart {
-                // (The monitor counts its pictures, those on others too.)
-                Some(apart) if apart < 0.0 => {
-                    seconds(RECORDINGS * PICTURES) + (RECORDINGS - 1) as f64 * apart
+            let due = monitor.duration_seconds();
+            if let Some(apart) = apart.filter(|apart| *apart < 0.0) {
+                // M6.1191: nor does the monitor count the time they are shown over one another, nor a conversion (the
+                // file's length), where the stream does not say the times of all pictures. (Two of the white ones start in
+                // one packet, the second without its time.)
+                let shown = seconds(RECORDINGS * PICTURES) + (RECORDINGS - 1) as f64 * apart;
+                let converted = disccraft_transcode::probe_video(&file).unwrap().seconds;
+                for length in [due, converted] {
+                    assert!(
+                        (length - shown).abs() < seconds(1) / 2.0,
+                        "{case}: {length}, {shown}"
+                    );
                 }
-                _ => monitor.duration_seconds(),
-            };
+            }
             assert!(
                 (length - due).abs() < 2.0 * seconds(1),
                 "{case}: {length}, {due}"
@@ -271,6 +281,90 @@ fn are_as_the_timeline_has_them(kind: DiscKind, cases: &[(&str, &[Option<f64>])]
                     );
                 }
             }
+        }
+    }
+}
+
+/// M6.1190: a recording that lost packets in the middle of a group of pictures goes on a DVD (and a standard-definition
+/// Blu-ray) as it is with each picture at the time the file shows it (as ffmpeg shows it at the disc's rate): the rest of that
+/// group came early by as much as was lost, up to half a second, and only the next group at its time.
+#[test]
+fn pictures_after_packets_lost_in_a_group_are_at_their_times() {
+    const PACK: usize = 2048;
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("lost-in-a-group").unwrap();
+    let whole = dir.join("whole.mpg");
+    // Each picture says its number in a corner, so that it is told from those around it.
+    let corner =
+        "geq=lum='if(lt(X,64)*lt(Y,64),16+7*mod(N,31),lum(X,Y))':cb='cb(X,Y)':cr='cr(X,Y)'";
+    let picture = format!("testsrc2=s=720x480:r=30000/1001:d=10,format=yuv420p,{corner}");
+    let inputs = [
+        "-f",
+        "lavfi",
+        "-i",
+        &picture,
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=sample_rate=48000:d=10",
+    ];
+    let coded = "-c:v mpeg2video -pix_fmt yuv420p -aspect 4:3 -b:v 6M -maxrate 8M -bufsize 1835k -g 15 -bf 2 -sc_threshold 1000000000 -c:a ac3 -b:a 192k -f dvd";
+    let coded: Vec<&str> = coded.split(' ').collect();
+    run(
+        &ffmpeg,
+        &[&inputs[..], &coded, &[whole.to_str().unwrap()]].concat(),
+    );
+    // The corner of each picture of `file`, one after the other, or (`at_times`) of that shown at each frame of the disc: the
+    // last one there is by then (ffmpeg's `fps` filter, which holds it over a gap).
+    let corners = |file: &Path, at_times: bool| {
+        let samples = dir.join("corners.grey");
+        let (from, to) = (file.to_str().unwrap(), samples.to_str().unwrap());
+        let filters = format!(
+            "{}crop=32:32:16:16,scale=1:1:flags=area",
+            if at_times { "fps=30000/1001," } else { "" }
+        );
+        let small = "-pix_fmt gray -fps_mode passthrough -f rawvideo";
+        let small: Vec<&str> = small.split(' ').collect();
+        let filter = ["-i", from, "-map", "0:v", "-vf", &filters];
+        run(&ffmpeg, &[&filter[..], &small, &[to]].concat());
+        std::fs::read(&samples).unwrap()
+    };
+    let bytes = std::fs::read(&whole).unwrap();
+    let from = bytes.len() / PACK / 2 * PACK;
+    for packs in [12, 24, 40] {
+        let lost = dir.join(format!("lost-{packs}.mpg"));
+        std::fs::write(
+            &lost,
+            [&bytes[..from], &bytes[from + packs * PACK..]].concat(),
+        )
+        .unwrap();
+        let in_file = corners(&lost, true);
+        // (A standard-definition Blu-ray has the same pictures.)
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            let case = format!("{kind:?}, {packs} packs lost");
+            let mut project = Project::default();
+            project.settings.kind = kind;
+            let video = project.add_asset(&lost).unwrap();
+            let _ = project.add_timeline(video, None).unwrap();
+            assert!(disccraft_dvd::asset_goes_as_is(&project, video), "{case}");
+            let found = title(&with_clip_sounds(&project), &dir);
+            let coded = dir.join("title.m2v");
+            let data = &found.video_data;
+            std::fs::write(&coded, data.bytes(0..data.len()).unwrap()).unwrap();
+            let on_disc = corners(&coded, false);
+            assert_eq!(on_disc.len(), found.video.pictures.len(), "{case}");
+            assert_eq!(on_disc.len(), in_file.len(), "{case}");
+            let off: Vec<(usize, u8, u8)> = on_disc
+                .iter()
+                .zip(&in_file)
+                .enumerate()
+                .filter(|(_, (disc, file))| disc.abs_diff(**file) > 3)
+                .map(|(at, (disc, file))| (at, *disc, *file))
+                .collect();
+            assert!(off.is_empty(), "{case}: {off:?}");
         }
     }
 }

@@ -30,12 +30,15 @@ Choose **Window ▸ Build** (F2), or **File ▸ Build ▸ Folder…** / **Image�
 ## 14.2 Destination
 
 If empty, files are created in the location indicated by faint text: `<Project Name>_DVD` / `_BD` next to the project,
-`<Project Name>.iso` for images, and `<Project Name>_DDP` for DDP images.
+`<Project Name>.iso` for images, and `<Project Name>_DDP` for DDP images. The first build, **Transcode Now** or
+**Render** writes that place into the field. As long as you do not choose another, it stays the default: it moves beside
+the project when you save it for the first time or under another name, and follows the output and the kind of disc.
 
 > **Details**
 >
 > - For folders and DDP images, if you specify an existing folder, they are created in a `<Disc Name>` folder inside it
->   (if that location already contains `VIDEO_TS` / `BDMV`, or `DDPID` for a DDP image, it rebuilds there)
+>   (if that location already contains `VIDEO_TS` / `BDMV`, or `DDPID` for a DDP image, or the conversions of a project not
+>   saved yet, `disccraft-cache`, it builds there)
 > - You cannot specify a folder for images
 > - A relative path such as "discs" (one that does not start with a drive or /) is made inside the folder of the faint-text location (next to the project)
 
@@ -122,6 +125,12 @@ until the build finishes (including key operations and file drops).
 > - The computer does not go to sleep until the build is finished (a closed lid still puts it to sleep, and so does
 >   **Sleep** chosen by hand on Windows and macOS). On Linux this needs systemd or elogind (the Flatpak asks the desktop
 >   instead), and you at the computer itself, not over SSH
+> - When the build is done the dialog stays: **The build is done.**, where the disc is, its titles, chapters and size, how
+>   long it took, and what was left off it ([Chapter 12](12-check.md#12-checking-the-project)). **Open Folder** shows the
+>   disc in the file manager, **OK** closes the dialog. Writing a disc ends the same way
+> - A sound tells that the build or the disc is done, or has failed, also while the window is minimized: the one Windows
+>   and macOS use for their own messages. On Linux the desktop's sound theme is played by `canberra-gtk-play`; a desktop
+>   without that program stays silent. It can be turned off ([18.1](18-preferences.md#181-general))
 > - If the build fails, the dialog explains why (use **Copy** to copy errors to the clipboard)
 > - Errors also remain in "Result"
 
@@ -214,6 +223,8 @@ until the build finishes (including key operations and file drops).
   >   (`--recorder E:`, `--speed 8`, `--erase`, `--no-verify`) burns and verifies an image;
   >   `disccraft-cli verify <image>` (`--recorder E:`) compares a written disc with the image
   > - Writing is not yet available on macOS and Linux
+  > - Tested so far on real discs: DVD-R, DVD-RW, DVD+R DL and BD-RE (25 GB). Not tested yet: DVD+R, DVD+RW, BD-R and
+  >   BD-R DL
 - A 25 GB **BD-RE** holds 24.22 GB when Windows formats it, because part of the disc is kept as spare area, which the
   drive uses in place of spots that turn out to be bad. When an image needs more, DiscCraft formats the disc with a
   smaller spare area or none (up to 25.03 GB, the size of a BD-R) and writes it itself, if the drive offers that.

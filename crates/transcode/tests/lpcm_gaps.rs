@@ -80,8 +80,6 @@ fn lpcm_with_gaps_is_heard_at_its_times() {
         ),
     ] {
         let is_dvd = form == "-f dvd";
-        // (Program streams with LPCM of 24 bits or DTS are not read by a clock that runs on: docs/backlog.md.)
-        let is_alone = !matches!(name, "24.vob" | "dts.vob");
         let recorded = |length: f64, out: &Path| {
             let end = TONE + 0.1;
             let tone = format!("if(between(t,{TONE},{end}),0.5*sin(2*PI*1000*t),0)");
@@ -138,9 +136,6 @@ fn lpcm_with_gaps_is_heard_at_its_times() {
             assert_eq!(stream_was_misplayed(&joined), is_dvd, "{case}");
 
             // And the first one again at its end, with a clock of its own (`copy /b`).
-            if !is_alone {
-                continue;
-            }
             let again = dir.join(format!("again-{apart}-{name}"));
             let mut bytes = std::fs::read(&joined).unwrap();
             bytes.extend(std::fs::read(&one).unwrap());

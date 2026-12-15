@@ -277,7 +277,7 @@ fn draw_location_field(ui: &mut Ui, form: &mut NewProjectForm) {
         // dropdown is at least as wide as its longest row, and a recent folder's path took the row's width and
         // squeezed Browse… to "…".
         let mut picked = None;
-        let _ = crate::widgets::menu_button(ui, "▾", |ui| {
+        crate::widgets::symbol_menu(ui, "▾", tl!("Recent Folders"), |ui| {
             if form.history.is_empty() {
                 let _ = ui.menu_item_enabled(false, tl!("No recent folders"));
             }

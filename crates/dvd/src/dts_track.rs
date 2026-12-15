@@ -12,7 +12,7 @@ use disccraft_project::{AudioTrack, DiscKind, Project, VideoStandard};
 use disccraft_transcode::{DtsSound, SoundClip, SoundMoved, dts_sound};
 
 use crate::DvdError;
-use crate::prepare::{PreparedAudio, audio_cache_key, part_number};
+use crate::prepare::{PreparedAudio, audio_cache_key, part_tag};
 
 /// What an audio track is for a disc that carries DTS as it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,18 +168,22 @@ pub(crate) fn taken_out(
     let out = crate::cache::file(cache_dir, &format!("{key}.{extension}"));
     // How long after the title's start its first frame is heard (90 kHz).
     let marker = crate::cache::file(cache_dir, &format!("{key}.ok"));
+    // M6.1188: made once, however many titles want it at the same time.
+    let lock = crate::cache::making(&out);
+    let _alone = crate::cache::alone(&lock);
     let known = fs::read_to_string(&marker).ok();
     let known = known.and_then(|delay| delay.trim().parse::<i64>().ok());
     let delay = match known.filter(|_| out.is_file()) {
         Some(delay) => delay,
         None => {
             fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
-            let part = format!("{key}.{}.{extension}.part", part_number());
+            let part = format!("{key}.{}.{extension}.part", part_tag());
             let part = crate::cache::file(cache_dir, &part);
             let delay = write(&clips, &part).inspect_err(|_| {
                 fs::remove_file(&part).unwrap_or(());
             })?;
-            fs::rename(&part, &out).map_err(|err| crate::io_error(&part, err))?;
+            disccraft_project::finish_file(&part, &out)
+                .map_err(|err| crate::io_error(&out, err))?;
             fs::write(&marker, delay.to_string()).map_err(|err| crate::io_error(&marker, err))?;
             delay
         }

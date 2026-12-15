@@ -32,11 +32,13 @@ libbluray 付きの FFmpeg 8.1.1、dovi_tool 2.3.4、hdr10plus_tool 1.7.2 で確
 ffprobe -v error -show_streams -of json "source.mkv"
 ffprobe -v error -show_streams -of json "bluray:disc.iso"
 ffprobe -v error -select_streams v:0 -read_intervals "%+#64" -show_frames -show_entries frame=best_effort_timestamp_time,color_transfer:frame_side_data -of json "bluray:disc.iso"
-disccraft-cli check-disc --json "disc.iso"
+disccraft-cli check-disc --streams --json "disc.iso"
 ```
 
 libbluray を有効にしたビルドでは、`bluray:` でイメージを開いてストリームを調べられる。タイトルが複数あるディスクを比べるときは、
 入力の前に `-playlist N` を渡して特定のプレイリストを選ぶ。どのビデオの番号と PID が、どのレイヤーを運ぶかを記録する。
+`check-disc --streams` は、どのストリームのファイルの H.264 と MPEG-2 も、プレーヤーのデコーダーが受け取るように読んで検査する
+（ヘッダー、レベルの上限、要ると言っているバッファー、時刻、パケットの届き方）。HEVC は読まない。
 
 メタデータを短く抜き取りで確かめる次の例は、エンハンスメントレイヤーが別に、2 番目のビデオの番号にあるものとしている。
 ほかの配置では、RPU を含むビデオのストリームを選ぶ。一時ファイルは手元の作業フォルダーに書く。

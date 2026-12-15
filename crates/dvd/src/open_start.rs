@@ -108,7 +108,7 @@ pub(crate) fn closed_copy(path: &Path, cache_dir: &Path) -> Result<PathBuf, DvdE
         return Ok(out);
     }
     fs::create_dir_all(cache_dir).map_err(|error| crate::io_error(cache_dir, error))?;
-    let number = crate::prepare::part_number();
+    let number = crate::prepare::part_tag();
     let part = crate::cache::file(cache_dir, &format!("{key}.closed.{number}.part"));
     let copied = fs::copy(path, &part)
         .map_err(|error| crate::io_error(path, error))
@@ -117,7 +117,7 @@ pub(crate) fn closed_copy(path: &Path, cache_dir: &Path) -> Result<PathBuf, DvdE
         let _ = fs::remove_file(&part);
         return Err(error);
     }
-    fs::rename(&part, &out).map_err(|error| crate::io_error(&part, error))?;
+    disccraft_project::finish_file(&part, &out).map_err(|error| crate::io_error(&out, error))?;
     fs::write(&marker, b"ok").map_err(|error| crate::io_error(&marker, error))?;
     Ok(out)
 }

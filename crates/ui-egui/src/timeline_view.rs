@@ -1,3 +1,4 @@
+use crate::accessible::{Accessible as _, Item, listens, painted};
 use crate::app::DiscCraftApp;
 use crate::craft_timeline;
 use crate::i18n::{tl, tlf};
@@ -680,7 +681,7 @@ impl DiscCraftApp {
 
     /// The canvas with the ruler, the video and track bars, the chapter points and the playhead: the visible part of
     /// the timeline, at the view's zoom and scroll (eased, following the playhead while playing; the wheel zooms
-    /// with Alt and scrolls sideways with Ctrl or Shift).
+    /// with Alt and scrolls sideways with Shift, and with Ctrl it moves the playhead a frame a notch: M6.1205).
     fn timeline_scroll(
         &mut self,
         ui: &mut Ui,
@@ -697,6 +698,12 @@ impl DiscCraftApp {
             egui::vec2(ui.available_width().max(60.0), height),
             egui::Sense::click_and_drag(),
         );
+        let response = response.item(|| {
+            let timeline = self.session.project.timeline(id);
+            let name = timeline.map_or("", |timeline| timeline.name.as_str());
+            Item::area(name, tl!("Timeline"))
+        });
+        crate::panel_keys::panel_canvas(&response);
         let dt = f64::from(ui.input(|input| input.stable_dt));
         if view.animate(
             dt,
@@ -720,6 +727,18 @@ impl DiscCraftApp {
             |view: &craft_timeline::View| canvas.min.x - (view.scroll * view.pps) as f32;
         let zoom_of = |view: &craft_timeline::View| (view.pps / f64::from(BASE_SCALE)) as f32;
         let (origin_x, zoom) = (origin_of(view), zoom_of(view));
+        // M6.1205: Ctrl+wheel (⌘ on a Mac) moves the playhead a frame a notch, back when rolled up and forward when
+        // rolled down, as Encore's help has it ("Move current-time indicator one frame left: Ctrl + scroll wheel roll
+        // up"; "… one frame right: Ctrl + scroll wheel roll down"), and stops playback as ← / → do; the Monitor
+        // follows. It is taken before the wheel below, which scrolled sideways with it.
+        if let Some(frames) = wheel_frames(ui, canvas, id) {
+            let (num, den) = frame_rate(self.session.project.settings.standard);
+            let fps = f64::from(num) / f64::from(den.max(1));
+            self.playback = None;
+            interaction.playhead =
+                crate::monitor_controls::step_frames(interaction.playhead, frames, fps, duration);
+            ui.ctx().request_repaint();
+        }
         if craft_timeline::wheel_scroll(ui, canvas, view, duration, |x| {
             x_to_time(x, origin_x, zoom)
         }) {
@@ -821,9 +840,101 @@ impl DiscCraftApp {
                 }
             }
         }
+        self.tell_clips(ui, &frame, &response, interaction);
         self.note_drop_target(ui, &frame, id);
         self.timeline_pick_whip(ui, &frame, &response, id);
         self.timeline_context_menu(ui, &frame, &response, id, interaction);
+    }
+
+    /// M6.1181: the clips, the subtitles and the chapter points of the timeline for assistive technology. A press on one
+    /// chooses it, as a click does.
+    fn tell_clips(
+        &mut self,
+        ui: &Ui,
+        frame: &TimelineFrame<'_>,
+        canvas: &Response,
+        interaction: &mut TimelineInteraction,
+    ) {
+        if !listens(ui.ctx()) {
+            return;
+        }
+        let id = TimelineId(frame.snapshot.id);
+        let across = |start: f64, end: f64, top: f32, height: f32| {
+            let x = |seconds| time_to_x(seconds, frame.origin_x, frame.zoom);
+            let y = frame.canvas.min.y + top;
+            Rect::from_min_max(egui::pos2(x(start), y), egui::pos2(x(end), y + height))
+        };
+        let mut clip = None;
+        let names = std::iter::once(&frame.snapshot.asset_name)
+            .chain(frame.snapshot.more_video.iter().map(|(_, name)| name));
+        for (index, ((start, end), name)) in clip_spans_of(frame).into_iter().zip(names).enumerate()
+        {
+            let pick = ClipPick::Video(index);
+            let what = || Item::entry(name, tl!("Video"), frame.picked == Some(pick));
+            let place = across(start, end, VIDEO_TOP, VIDEO_HEIGHT);
+            if painted(ui, canvas, ("video", index), place, what) {
+                clip = Some(pick);
+            }
+        }
+        let mut cue = None;
+        let rows = track_rows_geometry(&frame.snapshot.tracks);
+        for (track, (top, height)) in frame.snapshot.tracks.iter().zip(rows) {
+            let label = track.label.trim_end_matches([':', '：']);
+            for (index, found) in track.cues.iter().flat_map(|cues| cues.iter()).enumerate() {
+                let chosen = self.cue_focus == Some((id, track.index, index));
+                let what = || Item::entry(&crate::subtitles::cue_label(found), label, chosen);
+                let place = across(found.start, found.end, top, height);
+                if painted(ui, canvas, ("cue", track.index, index), place, what) {
+                    cue = Some((track.index, index));
+                }
+            }
+            if track.subtitle {
+                continue;
+            }
+            for found in clip_boxes(track, frame.duration) {
+                let pick = ClipPick::Audio(track.index, found.number);
+                let what = || Item::entry(found.name, label, frame.picked == Some(pick));
+                let place = across(found.start, found.end, top, height);
+                if painted(
+                    ui,
+                    canvas,
+                    ("audio", track.index, found.number),
+                    place,
+                    what,
+                ) {
+                    clip = Some(pick);
+                }
+            }
+        }
+        let mut point = None;
+        for (index, chapter) in frame.snapshot.chapters.iter().enumerate() {
+            let x = time_to_x(chapter.time, frame.origin_x, frame.zoom);
+            let band = RULER_HEIGHT - FLAG_BAND / 2.0;
+            let flag = Rect::from_center_size(
+                egui::pos2(x, frame.canvas.min.y + band),
+                egui::vec2(2.0 * HIT_TOLERANCE, FLAG_BAND),
+            );
+            let what = || {
+                let label = chapter_label(&chapter.name, index);
+                crate::project_panel::chapter_entry(index, &label, frame.selected == Some(index))
+            };
+            if painted(ui, canvas, ("chapter", index), flag, what) {
+                point = Some(index);
+            }
+        }
+        if let Some(index) = point {
+            interaction.selected = Some(index);
+            self.clip_selection = None;
+            self.focus_chapter(id, Some(index));
+        } else if let Some(pick) = clip {
+            interaction.selected = None;
+            self.pick_clip(id.0, pick);
+        } else if let Some((track, index)) = cue {
+            interaction.selected = None;
+            self.clip_selection = None;
+            self.select(crate::app::Selection::Timeline(id));
+            self.cue_focus = Some((id, track, index));
+        }
     }
 
     /// A pick whip dropped on the timeline (Encore): on a chapter marker it links to that chapter, elsewhere to the
@@ -1554,7 +1665,10 @@ impl DiscCraftApp {
             ui,
             Id::unique("timeline_time").with(id.0),
             (at(HEADER_TIME_X, 22.0), egui::Align2::LEFT_TOP),
-            &timecode(playhead, snapshot.fps_num, snapshot.fps_den),
+            (
+                tl!("Playhead"),
+                &timecode(playhead, snapshot.fps_num, snapshot.fps_den),
+            ),
             time_font.clone(),
         ) {
             crate::hot_text::HotChange::Frames(frames) => {
@@ -1586,10 +1700,13 @@ impl DiscCraftApp {
                     ui,
                     Id::unique("timeline_source_time").with(id.0),
                     (at(HEADER_SOURCE_X, 22.0), egui::Align2::LEFT_TOP),
-                    &timecode(
-                        playhead - start + source,
-                        snapshot.fps_num,
-                        snapshot.fps_den,
+                    (
+                        tl!("Source"),
+                        &timecode(
+                            playhead - start + source,
+                            snapshot.fps_num,
+                            snapshot.fps_den,
+                        ),
                     ),
                     time_font,
                 ) {
@@ -1691,6 +1808,7 @@ impl DiscCraftApp {
                     Id::unique(("timeline_tool", key)).with(id.0),
                     egui::Sense::click(),
                 )
+                .named(tip, (true, false))
                 .tip(tip);
             if response.hovered() {
                 crate::theme::hover_box(&painter, button);
@@ -1765,14 +1883,15 @@ impl DiscCraftApp {
             if !track.subtitle {
                 // The speaker marks the audio track heard in the monitor (Encore: the box at the left of an audio
                 // track's header; a new track takes it).
+                let heard = self.heard_audio(id) == Some(track.index);
                 let response = ui
                     .interact(
                         mark,
                         Id::unique("audio_heard").with((id.0, track.index)),
                         egui::Sense::click(),
                     )
+                    .named(tl!("Hear This Track in Monitor"), (true, heard))
                     .tip(tl!("Hear This Track in Monitor"));
-                let heard = self.heard_audio(id) == Some(track.index);
                 paint_mark_box(&painter, mark, response.hovered());
                 paint_speaker(
                     &painter,
@@ -1790,14 +1909,15 @@ impl DiscCraftApp {
             }
             if track.subtitle {
                 // The eye shows the track's subtitles in the monitor (Encore: one track or none).
+                let shown = self.shown_subtitle(id) == Some(track.index);
                 let response = ui
                     .interact(
                         mark,
                         Id::unique("subtitle_shown").with((id.0, track.index)),
                         egui::Sense::click(),
                     )
+                    .named(tl!("Show Subtitles in Monitor"), (true, shown))
                     .tip(tl!("Show Subtitles in Monitor"));
-                let shown = self.shown_subtitle(id) == Some(track.index);
                 paint_mark_box(&painter, mark, response.hovered());
                 crate::icons::paint(
                     &painter,
@@ -1880,6 +2000,12 @@ impl DiscCraftApp {
             let row = audio_row_at(frame, point);
             let clip = audio_clip_at(frame, point).map(|(_, clip)| clip);
             ui.data_mut(|data| data.insert_temp(audio_context_key(id.0), (row, clip)));
+        } else if crate::widgets::menu_key(response) {
+            // M6.1181: from the keyboard, the menu at the playhead, of the chosen chapter point.
+            let time = frame.playhead.clamp(0.0, frame.duration);
+            ui.data_mut(|data| data.insert_temp(key, (time, frame.selected)));
+            let none: (Option<usize>, Option<usize>) = (None, None);
+            ui.data_mut(|data| data.insert_temp(audio_context_key(id.0), none));
         }
 
         let Some((time, hit)) = ui.data(|data| data.get_temp::<(f64, Option<usize>)>(key)) else {
@@ -2491,6 +2617,24 @@ pub(crate) fn playhead_seconds(ctx: &egui::Context, id: TimelineId) -> f64 {
     }
 }
 
+/// M6.1205: the whole frames the Ctrl / ⌘ + wheel over the timeline `id`'s `canvas` turned on this pass, a notch a
+/// frame, positive forward (rolled down); `None` when it did not turn a whole frame. What a smooth wheel or a trackpad
+/// turns short of a frame is kept for its next turn while Ctrl stays down, so that a slow gesture adds up to frames.
+fn wheel_frames(ui: &Ui, canvas: Rect, id: TimelineId) -> Option<i32> {
+    let key = timeline_key("wheel_frames", id.0);
+    let Some(notches) = craft_timeline::take_command_wheel(ui, canvas) else {
+        if !ui.input(|input| input.modifiers.command) {
+            ui.data_mut(|data| data.remove::<f32>(key));
+        }
+        return None;
+    };
+    let before = ui.data(|data| data.get_temp::<f32>(key)).unwrap_or(0.0);
+    let turned = (before + notches).clamp(-10_000.0, 10_000.0);
+    let whole = turned.trunc();
+    ui.data_mut(|data| data.insert_temp(key, turned - whole));
+    (whole != 0.0).then_some(whole as i32)
+}
+
 /// Move the playhead of timeline `id` (the monitor's transport buttons).
 pub(crate) fn set_playhead_seconds(ctx: &egui::Context, id: TimelineId, seconds: f64) {
     let key = timeline_key("timeline_playhead", id.0);
@@ -3060,6 +3204,7 @@ fn step_arrows(
                     egui::Sense::hover()
                 },
             )
+            .named(tip, (enabled, false))
             .tip(tip);
         let hovered = enabled && response.hovered();
         if hovered {

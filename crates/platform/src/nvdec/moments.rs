@@ -10,7 +10,7 @@
 use std::ffi::c_void;
 
 use super::scale::{Frames, Plane, Scaler, blocks};
-use super::{GpuMoments, field_parity};
+use super::{GpuMoments, field_parity, field_rows};
 use crate::cuda::imp::Context;
 
 /// The kernel's PTX, compiled by the driver when loaded.
@@ -34,7 +34,7 @@ pub(super) struct Moments {
     /// time.
     window: [Option<(u64, i64)>; 3],
     spare: Vec<u64>,
-    /// A moment before it is scaled.
+    /// A moment before it is scaled, or (M6.1166) the two fields of a film's picture.
     moment: u64,
     /// All the device memory, freed by [`Moments::close`].
     made: Vec<u64>,
@@ -104,15 +104,7 @@ impl Moments {
         (surface, pitch): Plane,
         time: i64,
     ) -> Result<(), String> {
-        if self.pitch == 0 && pitch >= self.shown.0 {
-            self.pitch = pitch;
-            if self.scaler.is_some() {
-                self.moment = self.alloc(context, (pitch, self.frame_rows()))?;
-            }
-        }
-        if pitch != self.pitch {
-            return Err("NVDEC: the pictures' rows change within the stream".to_string());
-        }
+        self.of_pitch(context, pitch)?;
         let size = (pitch, self.frame_rows());
         let to = match self.spare.pop() {
             Some(to) => to,
@@ -124,6 +116,24 @@ impl Moments {
         self.spare
             .extend(after.replace((to, time)).map(|(frame, _)| frame));
         Ok(())
+    }
+
+    /// The decoder's pictures have rows of `pitch` bytes.
+    pub(super) fn of_pitch(&mut self, context: &Context, pitch: u32) -> Result<(), String> {
+        if self.pitch == 0 && pitch >= self.shown.0 {
+            self.pitch = pitch;
+            self.moment = self.alloc(context, (pitch, self.frame_rows()))?;
+        }
+        if pitch != self.pitch {
+            return Err("NVDEC: the pictures' rows change within the stream".to_string());
+        }
+        Ok(())
+    }
+
+    /// The bytes of a whole frame of the source.
+    pub(super) fn frame_bytes(&self) -> usize {
+        let bytes = u64::from(self.pitch).saturating_mul(u64::from(self.frame_rows()));
+        usize::try_from(bytes).unwrap_or(usize::MAX)
     }
 
     /// The rows of a whole NV12 frame of the source: its luma's and its chroma's.
@@ -154,7 +164,19 @@ impl Moments {
         woven: bool,
         to: u64,
     ) -> Result<(), String> {
-        let [before, now, after] = self.window.map(|frame| frame.map(|(frame, _)| frame));
+        let around = self.window.map(|frame| frame.map(|(frame, _)| frame));
+        self.make_of(context, around, (second, woven), to)
+    }
+
+    /// [`Moments::make`] of the frame in the middle of the three `around` it, which are the source's as the decoder gave
+    /// them (a frame before, it and one after).
+    pub(super) fn make_of(
+        &self,
+        context: &Context,
+        [before, now, after]: [Option<u64>; 3],
+        (second, woven): (bool, bool),
+        to: u64,
+    ) -> Result<(), String> {
         let Some(now) = now else {
             return Err("GPU transcode: no picture to make a moment of".to_string());
         };
@@ -206,6 +228,51 @@ impl Moments {
         }
     }
 
+    /// M6.1166: the picture whose lines are the top field's of the source's frame at `top` and the bottom field's of the one
+    /// at `bottom`, in its place in the frame at `to`.
+    pub(super) fn put_together(
+        &self,
+        context: &Context,
+        [top, bottom]: [u64; 2],
+        to: u64,
+    ) -> Result<(), String> {
+        let size = |value: u32| usize::try_from(value).unwrap_or(0);
+        let pitch = size(self.pitch);
+        let whole = if top == bottom {
+            top
+        } else {
+            // The rows of the luma's and then the chroma's, each plane's in turn the one field's and the other's.
+            for (above, plane) in [(0, self.shown.1), (self.shown.1, self.shown.1 / 2)] {
+                for (parity, from) in [(0, top), (1, bottom)] {
+                    let first = u64::from(self.pitch)
+                        .saturating_mul(u64::from(above).saturating_add(u64::from(parity)));
+                    context.copy_rows(
+                        (self.moment.saturating_add(first), pitch.saturating_mul(2)),
+                        (from.saturating_add(first), pitch.saturating_mul(2)),
+                        (size(self.shown.0), size(field_rows(plane, parity))),
+                    )?;
+                }
+            }
+            self.moment
+        };
+        if let Some(scaler) = &self.scaler {
+            return scaler.picture(context, (whole, self.pitch), to, None);
+        }
+        let chroma = u64::from(self.pitch).saturating_mul(u64::from(self.shown.1));
+        for (is_chroma, from, rows) in [
+            (false, whole, self.shown.1),
+            (true, whole.saturating_add(chroma), self.shown.1 / 2),
+        ] {
+            let (place, place_pitch) = self.frames.place(to, is_chroma);
+            context.copy_rows(
+                (place, size(place_pitch)),
+                (from, pitch),
+                (size(self.shown.0), size(rows)),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Runs `field_moment` for a plane of `width` bytes by `height` rows.
     fn field_moment(
         &self,
@@ -255,7 +322,7 @@ mod tests {
     use super::super::scale::tests::{Planes, nv12, same, woven};
     use super::{Frames, Moments, Scaler};
     use crate::cuda::imp::Context;
-    use disccraft_transcode::hd::{GpuScale, reference_moment};
+    use disccraft_transcode::hd::{GpuScale, reference_moment, reference_picture};
 
     /// The kernels' moments of three frames of `shown`'s size in `area` of a `frame`, as whole pictures or (`fields`)
     /// woven: each sample the processor's path's, the rest of the frame as it was.
@@ -378,6 +445,79 @@ mod tests {
             ] {
                 check(&context, shown, (area, frame), (top_first, true));
             }
+        }
+        context.pop();
+    }
+
+    /// M6.1166: the top field of one frame and the bottom field of another, put together on the card and scaled, are to the
+    /// bit what the processor's path makes of them; so is one frame as it is. Nothing without an NVIDIA card.
+    #[test]
+    fn two_fields_put_together_are_the_processors() {
+        let Ok(context) = Context::create() else {
+            eprintln!("skipped: no NVIDIA card");
+            return;
+        };
+        for (shown, area, frame) in [
+            ((320, 240), [32, 0, 320, 240], (384_u32, 240)),
+            ((480, 270), [0, 6, 192, 108], (192, 120)),
+            ((180, 120), [46, 0, 388, 270], (480, 270)),
+        ] {
+            let size = |value: u32| value as usize;
+            let shown_size = (size(shown.0), size(shown.1));
+            let wanted = GpuMoments {
+                top_first: true,
+                half: 200_000,
+                from: 0,
+            };
+            let frames = Frames {
+                area,
+                pitch: frame.0.div_ceil(256) * 256,
+                rows: frame.1,
+            };
+            let scaler = (shown != (area[2], area[3])).then(|| {
+                let scale = GpuScale::new(shown, (area[2], area[3]), false).unwrap();
+                let scale = crate::hw_video::scale_of(&scale);
+                Scaler::open(&context, &scale, shown, frames).unwrap()
+            });
+            let mut moments = Moments::open(&context, &wanted, shown, frames, scaler).unwrap();
+            let pitch = shown.0.div_ceil(64) * 64 + 64;
+            moments.of_pitch(&context, pitch).unwrap();
+            let sources = [0, 1].map(|index| woven(shown_size, index));
+            let held = sources.each_ref().map(|source| {
+                let buffer = context.alloc(moments.frame_bytes()).unwrap();
+                let bytes = nv12(source, shown_size, size(pitch));
+                context.upload(buffer, &bytes).unwrap();
+                buffer
+            });
+            let out_bytes = size(frames.pitch) * size(frame.1) * 3 / 2;
+            let out = context.alloc(out_bytes).unwrap();
+            for [top, bottom] in [[0, 1], [1, 0], [1, 1]] {
+                context.upload(out, &vec![0xAA; out_bytes]).unwrap();
+                let fields = [held[top], held[bottom]];
+                moments.put_together(&context, fields, out).unwrap();
+                let mut whole = sources[top].clone();
+                for (plane, width) in [
+                    (0, shown_size.0),
+                    (1, shown_size.0 / 2),
+                    (2, shown_size.0 / 2),
+                ] {
+                    let lines = whole[plane].chunks_exact_mut(width);
+                    let below = sources[bottom][plane].chunks_exact(width);
+                    for (line, below) in lines.zip(below).skip(1).step_by(2) {
+                        line.copy_from_slice(below);
+                    }
+                }
+                let planes = whole.each_ref().map(Vec::as_slice);
+                let area_size = (size(area[2]), size(area[3]));
+                let reference = reference_picture(planes, shown_size, area_size, false).unwrap();
+                let given = context.download(out, out_bytes).unwrap();
+                same(&given, frames, (frame.0, [0xAA; 2]), |_| &reference);
+            }
+            context.synchronize().unwrap();
+            for buffer in held.into_iter().chain([out]) {
+                context.free(buffer);
+            }
+            moments.close(&context);
         }
         context.pop();
     }

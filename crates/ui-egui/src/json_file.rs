@@ -82,7 +82,7 @@ pub(crate) fn write(path: &Path, value: &Value) -> Result<(), String> {
     temporary.push(".tmp");
     let temporary = PathBuf::from(temporary);
     std::fs::write(&temporary, text).map_err(|error| error.to_string())?;
-    std::fs::rename(&temporary, path).map_err(|error| {
+    disccraft_project::finish_file(&temporary, path).map_err(|error| {
         let _ = std::fs::remove_file(&temporary);
         error.to_string()
     })
@@ -104,7 +104,8 @@ fn move_aside(path: &Path) {
         };
         let aside = path.with_file_name(name);
         if !aside.exists() {
-            let _ = std::fs::rename(path, aside);
+            // M6.1189: also while another program reads it for a moment.
+            let _ = disccraft_project::rename(path, &aside);
             return;
         }
     }
@@ -142,6 +143,28 @@ mod tests {
         let mut object = read_object(&path).ok_or("object")?;
         assert!(take_array(&mut object, "items", &path).is_none());
         assert!(dir.path().join("library.unreadable-4.json").exists());
+        Ok(())
+    }
+
+    /// M6.1189: an unreadable file that another program reads for a moment (not letting it be renamed) is moved aside
+    /// once it lets go. Before, it stayed, and the next save wrote over it.
+    #[cfg(windows)]
+    #[test]
+    fn an_unreadable_file_held_for_a_moment_is_moved_aside()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_test_support::held::{hold, share};
+        let dir = disccraft_test_support::TempDir::new("json-file-held")?;
+        let path = dir.path().join("library.json");
+        std::fs::write(&path, b"{\"items\": [1, 2")?;
+        let held = hold(
+            &path,
+            share::READ_WRITE,
+            std::time::Duration::from_millis(300),
+        )?;
+        assert!(read_object(&path).is_none());
+        assert!(!path.exists());
+        assert!(dir.path().join("library.unreadable.json").exists());
+        held.release();
         Ok(())
     }
 

@@ -40,6 +40,8 @@ pub use disccraft_dvd::{CueColors, cues_drawn_at, subtitle_picture};
 use disccraft_dvd::{DvdBuildReport, DvdError, build_video_ts_with};
 /// Why a video asset that is a DVD's by its first pictures is converted for one all the same.
 pub use disccraft_dvd::{DvdMisfit, dvd_mismatch};
+/// An item a build leaves off the disc, and what stops one for certain.
+pub use disccraft_dvd::{Fault, LeftOff, StopItem, certain_stops, left_off};
 /// What a track of a disc's own subtitle pictures (`.sup`, VobSub) shows, as the disc shows it.
 pub use disccraft_dvd::{PictureTrack, SubtitlePicture, is_picture_track};
 /// A slide's pan and zoom as the build moves its picture (the preview shows it the same way).
@@ -130,13 +132,44 @@ pub fn disc_video(
 /// The project as a build sees it: button transitions become hidden titles (Encore's button Transition),
 /// transcoded files located for the disc's kind take their assets' place (Encore's Locate Transcoded File), and a
 /// title of several clips without audio tracks gets its clips' own sound.
-fn for_build(project: &Project) -> Result<Project, String> {
+/// M6.1143: what nothing leads to and would stop the build is not among it, and is named beside it.
+fn for_build(project: &Project) -> Result<(Project, Vec<LeftOff>), String> {
+    disccraft_dvd::of_the_disc(project)
+        // A title of several clips without audio tracks plays its clips' own sound (M6.378).
+        .map(|(located, left)| (disccraft_dvd::with_clip_sounds(&located), left))
+        .map_err(|error| error.to_string())
+}
+
+/// The project for a job on one item of it: as the build sees it, so that the build takes what the job makes; the whole of
+/// it when the item is `left_off` the disc, which the user asks for all the same (a menu whose buttons overlap, rendered
+/// for the preview).
+fn for_job(
+    project: &Project,
+    left_off: impl FnOnce(&Project, &[LeftOff]) -> bool,
+) -> Result<Project, String> {
+    let (disc, left) = for_build(project)?;
+    if left.is_empty() || !left_off(&disc, &left) {
+        return Ok(disc);
+    }
     project
         .with_transitions_expanded()
         .and_then(|expanded| expanded.with_located_transcodes())
-        // A title of several clips without audio tracks plays its clips' own sound (M6.378).
         .map(|located| disccraft_dvd::with_clip_sounds(&located))
         .map_err(|error| error.to_string())
+}
+
+/// Whether `menu` is among what is left off the disc.
+fn menu_left_off(left: &[LeftOff], menu: disccraft_project::MenuId) -> bool {
+    left.iter().any(|left| left.item == StopItem::Menu(menu))
+}
+
+/// Whether a timeline of `project` plays `asset`.
+fn plays(project: &Project, asset: disccraft_project::AssetId) -> bool {
+    project.timelines.values().any(|timeline| {
+        timeline.video == asset
+            || timeline.more_video.contains(&asset)
+            || timeline.audio.iter().any(|track| track.asset == asset)
+    })
 }
 use disccraft_project::{BD_ROOT_NAMES, DiscKind, Project};
 
@@ -200,6 +233,8 @@ pub struct BuildReport {
     /// The layer break of a dual-layer DVD image (DVD-9), read back from the image and written next to it as
     /// `<name>.layerbreak.txt`.
     pub layer_break: Option<LayerBreak>,
+    /// M6.1143: the items left off the disc, as nothing leads to them and they would have stopped the build.
+    pub left_off: Vec<LeftOff>,
 }
 
 /// Asks the transcodes of the running build or Transcode Now to stop (Encore's Progress panel ▸ Stop). The job
@@ -291,8 +326,10 @@ pub fn project_cache_dir(project_file: &Path, kind: DiscKind) -> PathBuf {
     })
 }
 
-/// The folder of a saved project's caches: `<name>.cache` beside the project file.
-fn project_cache_root(project_file: &Path) -> PathBuf {
+/// The folder of a saved project's caches: `<name>.cache` beside the project file. (Public for `disccraft-cli mcp`,
+/// which checks it against its roots before a command that uses it: M6.1132.)
+#[must_use]
+pub fn project_cache_root(project_file: &Path) -> PathBuf {
     let stem = project_file
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -329,22 +366,26 @@ fn move_project_now(from: &Path, to: &Path) -> bool {
 /// M6.636: a project saved for the first time takes the transcodes its builds kept beside the output (`old`,
 /// `disccraft-cache`) into its own cache (`new`), and an image's `<name>.files` left empty goes. Returns whether
 /// they moved. M6.685: not while a job works in `old` (the move waits until it ends, as [`move_project_cache`]).
-pub fn adopt_output_cache(old: &Path, new: &Path) -> bool {
-    if wait_while_in_use(old, new, Move::Adopt) {
+///
+/// M6.1175: `folder_too`: the disc folder `old` is in goes as well when nothing else is in it (DiscCraft made it for the
+/// transcodes, and the disc will be somewhere else).
+pub fn adopt_output_cache(old: &Path, new: &Path, folder_too: bool) -> bool {
+    if wait_while_in_use(old, new, Move::Adopt { folder_too }) {
         return false;
     }
-    adopt_now(old, new)
+    adopt_now(old, new, folder_too)
 }
 
 /// [`adopt_output_cache`], now.
-fn adopt_now(old: &Path, new: &Path) -> bool {
+fn adopt_now(old: &Path, new: &Path, folder_too: bool) -> bool {
     if old == new || !old.is_dir() || new.exists() || !move_folder(old, new) {
         return false;
     }
     if let Some(files) = old.parent()
-        && files
-            .extension()
-            .is_some_and(|extension| extension == "files")
+        && (folder_too
+            || files
+                .extension()
+                .is_some_and(|extension| extension == "files"))
         && std::fs::read_dir(files).is_ok_and(|mut entries| entries.next().is_none())
     {
         let _ = std::fs::remove_dir(files);
@@ -366,7 +407,7 @@ enum Move {
     /// [`move_project_cache`].
     Project,
     /// [`adopt_output_cache`].
-    Adopt,
+    Adopt { folder_too: bool },
 }
 
 /// A lock that a job that panicked while holding it did not leave unusable.
@@ -422,6 +463,10 @@ fn wait_while_in_use(from: &Path, to: &Path, what: Move) -> bool {
     if !in_use(from) {
         return false;
     }
+    if matches!(what, Move::Adopt { .. }) {
+        // (The last place a cache beside an output is to go to is where it goes.)
+        waiting.retain(|(at, _, what)| at != from || !matches!(what, Move::Adopt { .. }));
+    }
     waiting.push((from.to_path_buf(), to.to_path_buf(), what));
     true
 }
@@ -438,20 +483,34 @@ fn make_waiting_moves() {
     for (from, to, what) in ready {
         let _ = match what {
             Move::Project => move_project_now(&from, &to),
-            Move::Adopt => adopt_now(&from, &to),
+            Move::Adopt { folder_too } => adopt_now(&from, &to, folder_too),
         };
     }
 }
 
-/// Renames the folder `from` to `to`, making `to`'s parent.
+/// Renames the folder `from` to `to`, making `to`'s parent. M6.1189: again while another program reads a file in it for
+/// a moment (Windows renames no folder with a file open in it, however it was opened).
 fn move_folder(from: &Path, to: &Path) -> bool {
     to.parent()
         .is_none_or(|parent| std::fs::create_dir_all(parent).is_ok())
-        && std::fs::rename(from, to).is_ok()
+        && disccraft_project::rename(from, to).is_ok()
 }
 
-/// The cache beside the output: `disccraft-cache` inside the disc folder, or inside `<name>.files` beside an image.
-fn output_cache_dir(options: &BuildOptions) -> PathBuf {
+/// [`disccraft_ddp::finish`], each change of the image just written made again while another program reads it for a
+/// moment (M6.1189: a virus scanner looking at the new file).
+pub(crate) fn finish_ddp_image(
+    dir: &Path,
+    layout: &disccraft_ddp::Layout,
+) -> Result<(), disccraft_ddp::DdpError> {
+    disccraft_ddp::finish_with(dir, layout, &|path, change| {
+        disccraft_project::retried(path, change)
+    })
+}
+
+/// The cache beside the output: `disccraft-cache` inside the disc folder, or inside `<name>.files` beside an image. A
+/// build uses it, or takes it away when the project has a cache of its own.
+#[must_use]
+pub fn output_cache_dir(options: &BuildOptions) -> PathBuf {
     let folder = match options.output {
         OutputKind::Folder => options.path.clone(),
         OutputKind::Iso => image_folder(&options.path),
@@ -475,6 +534,39 @@ fn image_folder(image: &Path) -> PathBuf {
 /// fitted as [`image_folder`] is.
 fn layer_break_note(beside: &Path, name: &str) -> PathBuf {
     beside.with_file_name(disccraft_project::fitted_name(name, ".layerbreak.txt"))
+}
+
+/// M6.1132: the files and folders a build with `options` makes, writes over or takes away at and beside its output,
+/// without the project's ROM content and the transcode cache ([`output_cache_dir`]): for `disccraft-cli mcp`, which
+/// checks each against its write roots first. What a build makes under another name belongs here too.
+#[must_use]
+pub fn output_files(options: &BuildOptions) -> Vec<PathBuf> {
+    let path = &options.path;
+    let inside = |names: &[&str]| names.iter().map(|name| path.join(name)).collect::<Vec<_>>();
+    let mut files = match options.output {
+        OutputKind::Folder => [DVD_ROOT_NAMES, BD_ROOT_NAMES]
+            .iter()
+            .flat_map(|names| inside(names))
+            .collect(),
+        OutputKind::Iso => vec![
+            image_part(path),
+            image_folder(path),
+            layer_break_note(path, image_stem(path)),
+        ],
+        OutputKind::Ddp => {
+            let mut files = inside(&[
+                disccraft_ddp::MAIN_FILE,
+                disccraft_ddp::CONTROL_FILE,
+                disccraft_ddp::ID_FILE,
+            ]);
+            files.extend(inside(&disccraft_ddp::LAYER_FOLDERS));
+            files.push(work_folder(path));
+            files.push(layer_break_note(path, ddp_name(path)));
+            files
+        }
+    };
+    files.insert(0, path.clone());
+    files
 }
 
 /// M6.681: what the output path cannot be, said before the long part of the build rather than at its end: an image
@@ -530,7 +622,9 @@ pub fn transcode_now(
     disccraft_dvd::clear_stop();
     disccraft_udf::clear_cancel();
     disccraft_dvd::sync_media_choices(project);
-    let expanded = for_build(project)?;
+    let expanded = for_job(project, |disc, _| {
+        only.is_some_and(|asset| !plays(disc, asset))
+    })?;
     let cache = ready_cache(options);
     let _in_use = CacheInUse::new(&cache);
     match expanded.settings.kind {
@@ -561,7 +655,7 @@ pub fn rendered_motion_menu(
     options: &BuildOptions,
     menu: disccraft_project::MenuId,
 ) -> Option<std::path::PathBuf> {
-    let expanded = for_build(project).ok()?;
+    let expanded = for_job(project, |_, left| menu_left_off(left, menu)).ok()?;
     let cache = cache_dir(options);
     match expanded.settings.kind {
         DiscKind::Dvd => disccraft_dvd::rendered_motion_menu(&expanded, menu, &cache),
@@ -587,7 +681,14 @@ pub fn render(
     disccraft_dvd::clear_stop();
     disccraft_udf::clear_cancel();
     disccraft_dvd::sync_media_choices(project);
-    let expanded = for_build(project)?;
+    let expanded = for_job(project, |_, left| match what {
+        Render::Project => false,
+        Render::MotionMenus(only) => only.is_some_and(|menu| menu_left_off(left, menu)),
+        Render::Slideshows(only) => only.is_some_and(|show| {
+            left.iter()
+                .any(|left| left.item == StopItem::Slideshow(show))
+        }),
+    })?;
     let cache = ready_cache(options);
     let _in_use = CacheInUse::new(&cache);
     match what {
@@ -644,7 +745,7 @@ pub fn build_with_progress(
     disccraft_dvd::clear_stop();
     disccraft_udf::clear_cancel();
     disccraft_dvd::sync_media_choices(project);
-    let mut expanded = for_build(project)?;
+    let (mut expanded, left_off) = for_build(project)?;
     if expanded.settings.audio_language.is_none() {
         expanded
             .settings
@@ -660,7 +761,8 @@ pub fn build_with_progress(
         .cache
         .is_none()
         .then(|| disccraft_dvd::cache::track(&cache));
-    let built = build_output(project, options, (cache.as_path(), started), progress);
+    let built = build_output(project, options, (cache.as_path(), started), progress)
+        .map(|report| BuildReport { left_off, ..report });
     if built.is_ok()
         && let Some(tracking) = tracking
     {
@@ -768,9 +870,10 @@ fn image_part(image: &Path) -> PathBuf {
 }
 
 /// Puts the whole image `part` in place of `image` (an earlier build's goes). When it cannot (the image is open in
-/// a player), the part goes and the build says so.
+/// a player: M6.1183, another program that reads it for a moment is waited out, a few seconds), the part goes and
+/// the build says so.
 fn publish_image(part: &Path, image: &Path) -> Result<(), String> {
-    std::fs::rename(part, image).map_err(|error| {
+    disccraft_project::finish_file(part, image).map_err(|error| {
         let _ = std::fs::remove_file(part);
         format!("ISO: {}: {error}", image.display())
     })
@@ -1099,6 +1202,7 @@ fn report_from_bd(report: BdBuildReport, started: Instant) -> BuildReport {
         total_bytes: report.total_bytes,
         seconds: started.elapsed().as_secs_f64(),
         layer_break: None,
+        left_off: Vec::new(),
     }
 }
 
@@ -1297,7 +1401,7 @@ fn build_dvd_ddp(
     };
     let main_sectors = layout
         .main_sectors()
-        .and_then(|main_sectors| disccraft_ddp::finish(dir, &layout).map(|()| main_sectors))
+        .and_then(|main_sectors| finish_ddp_image(dir, &layout).map(|()| main_sectors))
         .map_err(|error| error.to_string())
         .inspect_err(|_| {
             remove_all();
@@ -1337,6 +1441,7 @@ fn report_from_dvd(report: &DvdBuildReport, started: Instant) -> BuildReport {
         total_bytes: report.total_bytes,
         seconds: started.elapsed().as_secs_f64(),
         layer_break: None,
+        left_off: Vec::new(),
     }
 }
 
@@ -1354,6 +1459,62 @@ mod tests {
     use disccraft_udf::tree::{TreeContent, TreeFile};
     use std::error::Error;
     use std::path::{Path, PathBuf};
+
+    /// M6.1189: a project's transcodes are moved while another program reads one of them for a moment (Windows
+    /// renames no folder with a file open in it: access denied). Before, they stayed behind, and the next build
+    /// converted again.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_held_for_a_moment_is_moved() -> Result<(), Box<dyn Error>> {
+        use disccraft_test_support::held::{hold, share};
+        use std::time::Duration;
+        let dir = disccraft_test_support::TempDir::new("move-held")?;
+        let from = dir.join("old.cache");
+        std::fs::create_dir_all(from.join("transcodes"))?;
+        let file = from.join("transcodes").join("made.m2v");
+        std::fs::write(&file, b"made")?;
+        let held = hold(&file, share::READ_WRITE, Duration::from_millis(300))?;
+        let to = dir.join("saved").join("new.cache");
+        assert!(super::move_folder(&from, &to));
+        assert_eq!(
+            std::fs::read(to.join("transcodes").join("made.m2v"))?,
+            b"made"
+        );
+        held.release();
+        Ok(())
+    }
+
+    /// M6.1189: a dual-layer DDP image is split while another program reads the image just written for a moment (the
+    /// move into layer 0's folder is refused, used by another process). Before, the build of the image stopped.
+    #[cfg(windows)]
+    #[test]
+    fn a_ddp_image_held_for_a_moment_is_split() -> Result<(), Box<dyn Error>> {
+        use disccraft_test_support::held::{hold, share};
+        use std::time::Duration;
+        let dir = disccraft_test_support::TempDir::new("ddp-held")?;
+        let ddp = dir.join("ddp");
+        std::fs::create_dir_all(&ddp)?;
+        let main = ddp.join(disccraft_ddp::MAIN_FILE);
+        std::fs::write(&main, vec![1u8; 40 * 2048])?;
+        let layout = disccraft_ddp::Layout {
+            sectors: 40,
+            layer_break: Some(32),
+        };
+        let held = hold(&main, share::READ_WRITE, Duration::from_millis(300))?;
+        super::finish_ddp_image(&ddp, &layout)?;
+        let [first, second] = disccraft_ddp::LAYER_FOLDERS.map(|folder| ddp.join(folder));
+        assert_eq!(
+            std::fs::metadata(first.join(disccraft_ddp::MAIN_FILE))?.len(),
+            32 * 2048
+        );
+        assert_eq!(
+            std::fs::metadata(second.join(disccraft_ddp::MAIN_FILE))?.len(),
+            16 * 2048
+        );
+        assert!(!main.exists());
+        held.release();
+        Ok(())
+    }
 
     thread_local! {
         /// The DVD images written by this thread.
@@ -1703,14 +1864,49 @@ mod tests {
         std::fs::create_dir_all(&output)?;
         std::fs::write(output.join("bbbb.m2v"), b"m2v")?;
         let own = project_cache_dir(&dir.join("New.dcproj"), DiscKind::BluRay);
-        assert!(adopt_output_cache(&output, &own));
+        assert!(adopt_output_cache(&output, &own, false));
         assert!(own.join("bbbb.m2v").is_file());
         assert!(
             !dir.join("out").join("disc.files").exists(),
             "the empty .files went"
         );
         assert!(dir.join("out").is_dir());
-        assert!(!adopt_output_cache(&output, &own), "nothing left to take");
+        assert!(
+            !adopt_output_cache(&output, &own, false),
+            "nothing left to take"
+        );
+
+        // M6.1175: a disc folder made for the transcodes alone goes with them, when that is asked for.
+        for (name, folder_too, disc) in [
+            ("a_DVD", true, false),
+            ("b_DVD", false, false),
+            ("c_DVD", true, true),
+        ] {
+            let folder = dir.join("out").join(name);
+            let output = folder.join("disccraft-cache");
+            std::fs::create_dir_all(&output)?;
+            if disc {
+                std::fs::create_dir_all(folder.join("VIDEO_TS"))?;
+            }
+            let own = project_cache_dir(&dir.join(format!("{name}.dcproj")), DiscKind::Dvd);
+            assert!(adopt_output_cache(&output, &own, folder_too));
+            assert_eq!(folder.exists(), disc || !folder_too, "{name}");
+        }
+
+        // While a job works in it, it waits, and goes to the last place asked for.
+        let folder = dir.join("out").join("d_DVD");
+        let output = folder.join("disccraft-cache");
+        std::fs::create_dir_all(&output)?;
+        let places = ["e_DVD", "f_DVD"].map(|name| dir.join("out").join(name).join("cache"));
+        {
+            let _job = crate::CacheInUse::new(&output);
+            for place in &places {
+                assert!(!adopt_output_cache(&output, place, true));
+            }
+            assert!(output.is_dir());
+        }
+        assert_eq!(places.map(|place| place.is_dir()), [false, true]);
+        assert!(!folder.exists());
         Ok(())
     }
 

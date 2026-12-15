@@ -286,6 +286,11 @@ impl Predictors {
         let code = code.min(COARSEST_CODE);
         (std::mem::replace(&mut self.code, code) != code).then_some(code)
     }
+
+    /// M6.1193: whether a macroblock coded at `code` would turn the slice's quantiser ([`Predictors::turn`]).
+    fn turns(&self, code: u8) -> bool {
+        self.code != code.min(COARSEST_CODE)
+    }
 }
 
 /// Writes a macroblock's quantiser_scale_code ([`Predictors::turn`]), after its modes (13818-2 6.2.5).
@@ -1354,7 +1359,13 @@ impl RateControl {
     }
 
     /// Test Model 5's quantiser (CBR's): the next picture of `picture_type` aims at its share of a nominal GOP's
-    /// bits, less its share of the debt.
+    /// bits, less its share of the debt. A P or B picture is no finer than [`P_TO_I_CODE`] or [`B_TO_I_CODE`] times
+    /// the last I picture's scale; M6.1200: at a constant rate, only while at least the average has been spent. Only
+    /// the I picture, once a GOP, had followed the bits left: when a scene got easier after it, or the P and B
+    /// pictures took less than their shares, they stayed on that floor, the buffer filled, and what came in past it
+    /// was lost (there is no stuffing): 20 clips of six seconds took 76 to 98 % of their rate (88 % on average), now
+    /// 95 to 100 % (98 %). Without the floor even while more than the average has been spent, two of eight went past
+    /// their rate.
     fn nominal_code(
         &self,
         picture_type: PictureType,
@@ -1379,7 +1390,13 @@ impl RateControl {
         );
         let (count_p, count_b) = budget.inter_counts();
         let total = weight_i + count_p * weight_p + count_b * weight_b;
-        let floor_of = |ratio: f64| f64::from(scale_of(codes.0)) * ratio;
+        let floor_of = |ratio: f64| {
+            if budget.held_to_rate && self.debt < 0.0 {
+                SCALE_RANGE.0
+            } else {
+                f64::from(scale_of(codes.0)) * ratio
+            }
+        };
         let (complexity, share, last, floor) = match picture_type {
             PictureType::I => (complexity_i, weight_i / total, codes.0, SCALE_RANGE.0),
             PictureType::P => (
@@ -1456,6 +1473,8 @@ struct Budget {
     b_frames: u8,
     /// M6.740: a constant bit rate (the target is the peak) or a first pass of two: Test Model 5's rate control.
     constant: bool,
+    /// M6.1200: a constant bit rate, not a first pass: the bits it does not spend while its buffer is full are lost.
+    held_to_rate: bool,
     /// M6.740: over how many pictures one-pass VBR pays back what it spent beyond the average
     /// ([`ONE_PASS_HORIZON_SECONDS`]).
     horizon: f64,
@@ -2418,6 +2437,7 @@ impl Encoder {
             vbv_bits: self.params.vbv_bits as f64,
             b_frames: self.b_frames,
             constant: self.config.bitrate >= self.config.max_bitrate || self.first_pass,
+            held_to_rate: self.config.bitrate >= self.config.max_bitrate && !self.first_pass,
             horizon: left.map_or(most, |left| left.min(most)).max(1.0),
             near: left.map_or(0.0, |left| {
                 let scene = (SCENE_SECONDS / self.frame_seconds()).max(1.0);
@@ -2794,8 +2814,14 @@ struct Coding {
 /// pictures at 4 and 7 Mbit/s (0.25 to 1 alike, best at 0.5 and 0.75; 0 coded more vectors for little).
 const VECTOR_COST_PER_SCALE: f64 = 0.5;
 
-/// How much closer (in SAD) than its best prediction an intra macroblock must be to be taken.
+/// How much closer (in SAD) than its best prediction an intra macroblock must be to be taken: in a B picture, and in
+/// a field picture (M12.38). M6.1193: a P frame picture's weighs what each costs to code.
 const INTRA_HANDICAP: u32 = 512;
+
+/// M6.1193: a P frame picture's macroblock is weighed as intra ([`intra_weight`]) only when its error from its own
+/// mean (SAD) is less than this many times its closest prediction's. Measured on the 20 rows of #79 (with B pictures
+/// weighed so too): 2, 4 and every macroblock gained alike (0.14 VMAF on average); 1 a third less (0.10).
+const INTRA_WEIGHED_WITHIN: u32 = 2;
 
 /// M6.950: the fewest bits an intra macroblock takes more than a predicted one with nothing coded: its six blocks' means
 /// and ends of block. Past the coarsest scale they weigh against it as a vector's bits do.
@@ -3786,6 +3812,186 @@ fn weigh_inter(
     (levels, cost)
 }
 
+/// M6.1193: the squared error of `prediction` against the macroblock at `(x, y)` (its luma and both chroma blocks):
+/// what a skipped macroblock leaves, by the trellis's measure with no bits.
+fn prediction_error(cur: &Frame420, (x, y): (usize, usize), prediction: &Prediction) -> f64 {
+    fn plane(samples: &[u8], width: usize, (x, y): (usize, usize), prediction: &[u8]) -> u64 {
+        let side = if prediction.len() == 256 { 16 } else { 8 };
+        let mut sum = 0u64;
+        for (row, predicted) in prediction.chunks_exact(side).enumerate() {
+            let start = (y + row) * width + x;
+            let Some(line) = samples.get(start..start + side) else {
+                continue;
+            };
+            for (a, b) in line.iter().zip(predicted) {
+                let error = u32::from(a.abs_diff(*b));
+                sum += u64::from(error * error);
+            }
+        }
+        sum
+    }
+    let w = usize::from(cur.width);
+    let chroma = (x / 2, y / 2);
+    let sum = plane(&cur.y, w, (x, y), &prediction.0)
+        + plane(&cur.cb, w / 2, chroma, &prediction.1)
+        + plane(&cur.cr, w / 2, chroma, &prediction.2);
+    // At most 384 errors of 255 squared: exact in an f64.
+    sum as f64
+}
+
+/// M6.1193: what skipping the macroblock at `(x, y)` with `prediction` leaves ([`prediction_error`]); `None` when an
+/// 8 x 8 block of its luma would be a level or more brighter or darker than the picture on average, most of its error
+/// being that shift, or the whole luma would be, beyond its noise. The squared error weighs such a shift like noise of
+/// as much energy, but over a flat area it shows as a step against the blocks around it, and in a fade as a picture
+/// that lags or flickers; the trellis keeps the DC of a coded block for it, so skipping must not throw it away.
+fn skip_error(cur: &Frame420, (x, y): (usize, usize), prediction: &Prediction) -> Option<f64> {
+    /// The square of a macroblock's sum of errors over their sum of squares from which its mean is a shift and not
+    /// noise: about twice the standard error.
+    const SHIFT_ABOVE_NOISE: i64 = 4;
+    let w = usize::from(cur.width);
+    // Each luma block's sum of errors and of their squares.
+    let mut blocks = [(0i64, 0i64); 4];
+    for (row, predicted) in prediction.0.as_chunks::<16>().0.iter().enumerate() {
+        let start = (y + row) * w + x;
+        let Some(line) = cur.y.get(start..start + 16) else {
+            continue;
+        };
+        for (column, (a, b)) in line.iter().zip(predicted).enumerate() {
+            if let Some((sum, squares)) = blocks.get_mut(row / 8 * 2 + column / 8) {
+                let error = i64::from(*a) - i64::from(*b);
+                *sum += error;
+                *squares += error * error;
+            }
+        }
+    }
+    // A mean of a level (a sum of 64) or more, its square over 64 (the DC's share of the squared error) at least half.
+    let shifted = blocks
+        .iter()
+        .any(|&(sum, squares)| sum * sum >= 64 * 64 && sum * sum >= 32 * squares);
+    // Or the whole macroblock's mean a level or more off, and at least twice what its noise would make of it (the
+    // square of the sum four times the sum of squares): grain hides a fade's shift from each block, not from the
+    // whole.
+    let (sum, squares) = blocks.iter().fold((0, 0), |(sum, squares), block| {
+        (sum + block.0, squares + block.1)
+    });
+    let faded = sum.abs() >= 256 && sum * sum >= SHIFT_ABOVE_NOISE * squares;
+    (!shifted && !faded).then(|| prediction_error(cur, (x, y), prediction))
+}
+
+/// M6.1193: what coding the macroblock at `(x, y)` as intra with `luma` ([`intra_luma`]) costs by the trellis's
+/// measure, as a predicted one is weighed ([`weigh_inter`]): its six blocks' AC levels ([`trellis::block_cost`]), the
+/// squared error of their DCs, and lambda times the DCs' bits from `predictors` (reset first when `reset`, as after a
+/// macroblock that is not intra) and `header` bits of its modes.
+fn intra_weight(
+    cur: &Frame420,
+    (x, y): (usize, usize),
+    (qs, luma): (u16, &IntraLuma),
+    (predictors, reset): (&Predictors, bool),
+    header: u32,
+) -> f64 {
+    let shift = quant::dc_shift(qs);
+    let dc_step = f64::from(8u32 >> shift);
+    let start = 128u16 << shift;
+    let (mut y_dc, cb_dc, cr_dc) = if reset {
+        (start, start, start)
+    } else {
+        (predictors.y, predictors.cb, predictors.cr)
+    };
+    let mut cost = 0.0;
+    let mut bits = header;
+    let mut block = |coeffs: &[f64; 64], levels: &[i16; 64], predictor: &mut u16, is_luma: bool| {
+        let dc = levels.first().copied().unwrap_or(0);
+        let error = coeffs.first().copied().unwrap_or(0.0) - f64::from(dc) * dc_step;
+        let size = diff_size(i32::from(dc) - i32::from(*predictor));
+        let code = if is_luma {
+            vlc::dct_dc_size_luma(size)
+        } else {
+            vlc::dct_dc_size_chroma(size)
+        };
+        bits = bits
+            .saturating_add(u32::from(code.map_or(0, |(_, len)| len)))
+            .saturating_add(u32::from(size));
+        *predictor = u16::try_from(dc).unwrap_or(0);
+        cost += trellis::block_cost(coeffs, levels, qs, true) + error * error;
+    };
+    let w = usize::from(cur.width);
+    for (((pw, bx, by), _), levels) in luma_layout(luma.field_dct, w, (x, y))
+        .into_iter()
+        .zip(&luma.levels)
+    {
+        let coeffs = dct::forward_dct8x8(&block8x8(&cur.y, pw, bx, by));
+        block(&coeffs, levels, &mut y_dc, true);
+    }
+    for (plane, mut predictor) in [(&cur.cb, cb_dc), (&cur.cr, cr_dc)] {
+        let coeffs = dct::forward_dct8x8(&block8x8(plane, w / 2, x / 2, y / 2));
+        let levels = trellis::quantise_intra(&coeffs, qs);
+        block(&coeffs, &levels, &mut predictor, false);
+    }
+    cost + trellis::lambda(qs) * f64::from(bits)
+}
+
+/// M6.1193: the bits of a coded B picture macroblock's modes (13818-2 6.2.5): its address increment (one, after a
+/// coded one), macroblock_type of `mode` with or without a coded block pattern `cbp` (bit i: block i), in a picture
+/// with the field tools (`field`) frame_motion_type and, when coded, dct_type; and the coded block pattern.
+fn b_header_bits(mode: vlc::BPrediction, cbp: u8, field: bool) -> u32 {
+    let coded = cbp != 0;
+    let (_, kind) = vlc::b_macroblock_type(vlc::BType::Mc(mode, coded));
+    1 + u32::from(kind) + mode_bits(cbp, (field, true))
+}
+
+/// M6.1193: the same for a P picture's macroblock of `kind`, with its quantiser_scale_code when it `turns`
+/// ([`Predictors::turn`]); one without motion ([`vlc::PType::NoMcCoded`]) has no frame_motion_type.
+fn p_header_bits(kind: vlc::PType, cbp: u8, (field, turns): (bool, bool)) -> u32 {
+    let (_, len) = vlc::p_macroblock_type(kind, turns);
+    let turn = if turns { 5 } else { 0 };
+    1 + u32::from(len) + turn + mode_bits(cbp, (field, kind != vlc::PType::NoMcCoded))
+}
+
+/// The bits of a predicted macroblock's frame_motion_type (with the field tools, when `moves`), dct_type (with them,
+/// when coded) and coded block pattern.
+fn mode_bits(cbp: u8, (field, moves): (bool, bool)) -> u32 {
+    let coded = cbp != 0;
+    let pattern = if coded {
+        vlc::coded_block_pattern(reverse_cbp(cbp)).map_or(0, |(_, len)| u32::from(len))
+    } else {
+        0
+    };
+    let tools = if field {
+        2 * u32::from(moves) + u32::from(coded)
+    } else {
+        0
+    };
+    tools + pattern
+}
+
+/// M6.1193: what coding a P picture's macroblock with `inter` costs, the bits of its modes added: none when it is
+/// skipped (not `moved`, nothing coded, and it `can_skip`), and its vector's `vector_bits` taken out when they are not
+/// written (skipped, or coded without motion). With `turns`, a coded one writes its quantiser.
+fn p_inter_cost(
+    inter: &Weighed,
+    (moved, vector_bits): (bool, u32),
+    (coding, turns, can_skip): (Coding, bool, bool),
+) -> f64 {
+    let cbp = inter.levels.cbp;
+    let coded = cbp != 0;
+    let (header, unwritten) = match (moved, coded) {
+        (false, false) if can_skip => (0, vector_bits),
+        (false, true) => (
+            p_header_bits(vlc::PType::NoMcCoded, cbp, (coding.field, turns)),
+            vector_bits,
+        ),
+        (_, false) => (
+            p_header_bits(vlc::PType::McNotCoded, cbp, (coding.field, false)),
+            0,
+        ),
+        (true, true) => (
+            p_header_bits(vlc::PType::McCoded, cbp, (coding.field, turns)),
+            0,
+        ),
+    };
+    inter.cost + trellis::lambda(coding.qs) * (f64::from(header) - f64::from(unwritten))
+}
+
 /// An intra macroblock's four luma blocks' levels, and whether they are of a field DCT.
 struct IntraLuma {
     field_dct: bool,
@@ -4036,6 +4242,8 @@ fn encode_p_macroblock(
     // M12.36: each field predicted on its own when that codes better (it takes two vectors and their fields).
     // M6.663: chosen by what each prediction costs to code ([`weigh_inter`]: the residual's error and bits and
     // the vectors' bits), not by their SAD with a fixed allowance for the second vector.
+    let frame_bits = vlc::motion_delta_bits(mv_x - first_pmv.0, f_code)
+        .saturating_add(vlc::motion_delta_bits(mv_y - first_pmv.1, f_code));
     let mut weighed = None;
     let field_motion = fields
         .map(|set| {
@@ -4043,8 +4251,6 @@ fn encode_p_macroblock(
             (set, motion)
         })
         .filter(|(set, motion)| {
-            let frame_bits = vlc::motion_delta_bits(mv_x - first_pmv.0, f_code)
-                .saturating_add(vlc::motion_delta_bits(mv_y - first_pmv.1, f_code));
             let bits = motion::VectorCost {
                 lambda: 1,
                 ..coding.vector_cost(first_pmv)
@@ -4057,21 +4263,67 @@ fn encode_p_macroblock(
             let (frame_levels, frame_cost) = weigh_inter(cur, (x, y), &frame, frame_bits, tools);
             let by_fields = field_cost < frame_cost;
             weighed = Some(if by_fields {
-                (field, field_levels)
+                Weighed {
+                    prediction: field,
+                    levels: field_levels,
+                    cost: field_cost,
+                }
             } else {
-                (frame, frame_levels)
+                Weighed {
+                    prediction: frame,
+                    levels: frame_levels,
+                    cost: frame_cost,
+                }
             });
             by_fields
         });
     let sad = field_motion.map_or(sad, |(_, motion)| motion.sad);
-    let intra = motion::intra_cost(cur, x, y);
+    // An interlaced picture's macroblock transforms its residual as two fields when they are closer (M6.371).
+    let inter = weighed.unwrap_or_else(|| {
+        let prediction = motion::predict(reference, x, y, mv_x, mv_y);
+        let (levels, cost) = weigh_inter(cur, (x, y), &prediction, frame_bits, (coding.field, qs));
+        Weighed {
+            prediction,
+            levels,
+            cost,
+        }
+    });
+    let moved = field_motion.is_some() || (mv_x, mv_y) != (0, 0);
+    let turns = predictors.turns(coding.code);
+    let inter_cost = p_inter_cost(&inter, (moved, frame_bits), (coding, turns, can_skip));
+    // M6.1193: skipped, the reference copied, when the error that leaves costs less than coding the prediction found
+    // where it moved (before, only when the prediction was the copy with nothing to code). Not in place of what is
+    // coded where nothing moved: the pictures after this one copy it, which a measure of this picture alone leaves
+    // out (taken too, it gained nothing on #79's rows, and a GOP encoded again at a fixed size ran short at its end).
+    let skip = (can_skip && moved)
+        .then(|| {
+            let prediction = motion::predict(reference, x, y, 0, 0);
+            let cost = skip_error(cur, (x, y), &prediction)?;
+            Some(Weighed {
+                prediction,
+                levels: InterLevels::none(),
+                cost,
+            })
+        })
+        .flatten()
+        .filter(|skipped| skipped.cost < inter_cost);
+    // M6.1193: intra when that costs less to code than the prediction (or the skip) by the same measure (before, by the
+    // SAD with a fixed handicap), among the macroblocks not much further from their mean than from the prediction.
+    let least = skip.as_ref().map_or(inter_cost, |skipped| skipped.cost);
+    let intra = (motion::intra_cost(cur, x, y) < sad.saturating_mul(INTRA_WEIGHED_WITHIN))
+        .then(|| intra_luma(cur, (x, y), (qs, coding.field)))
+        .filter(|luma| {
+            let (_, kind) = vlc::p_macroblock_type(vlc::PType::Intra, turns);
+            let header = 1 + u32::from(kind) + 5 * u32::from(turns) + u32::from(coding.field);
+            let reset = !*prev_intra;
+            intra_weight(cur, (x, y), (qs, luma), (predictors, reset), header) < least
+        });
 
-    if intra.saturating_add(coding.intra_handicap()) < sad {
+    if let Some(luma) = intra {
         vlc::write_macroblock_address_increment_after(writer, *skipped);
         *skipped = 0;
         let turn = predictors.turn(coding.code);
         vlc::write_p_macroblock_type(writer, vlc::PType::Intra, turn.is_some());
-        let luma = intra_luma(cur, (x, y), (qs, coding.field));
         if coding.field {
             writer.write_bits(u32::from(luma.field_dct), 1); // dct_type
         }
@@ -4088,12 +4340,19 @@ fn encode_p_macroblock(
         return (0, 0);
     }
 
-    // An interlaced picture's macroblock transforms its residual as two fields when they are closer (M6.371).
-    let (prediction, levels) = weighed.unwrap_or_else(|| {
-        let prediction = motion::predict(reference, x, y, mv_x, mv_y);
-        let levels = quantise_inter(cur, (x, y), &prediction, qs, coding.field);
-        (prediction, levels)
+    // The next picture's searches start from a frame vector: a field-predicted macroblock's top field's; M6.1193: the
+    // one found when the macroblock is skipped.
+    let found = field_motion.map_or((mv_x, mv_y), |(_, motion)| {
+        let (vx, vy) = motion.vectors[0];
+        (vx, vy.saturating_mul(2))
     });
+    let (chosen, (mv_x, mv_y), field_motion) = match skip {
+        Some(skipped) => (skipped, (0, 0), None),
+        None => (inter, (mv_x, mv_y), field_motion),
+    };
+    let Weighed {
+        prediction, levels, ..
+    } = chosen;
     let (cbp, field_dct) = (levels.cbp, levels.field_dct);
 
     // A skipped macroblock (P picture): no motion and no coefficients, so the decoder copies the reference at the same
@@ -4159,11 +4418,7 @@ fn encode_p_macroblock(
     write_inter_blocks(writer, recon, x, &prediction, &levels, qs);
 
     *prev_intra = false;
-    // The next picture's searches start from a frame vector: a field-predicted macroblock's top field's.
-    field_motion.map_or((mv_x, mv_y), |(_, motion)| {
-        let (vx, vy) = motion.vectors[0];
-        (vx, vy.saturating_mul(2))
-    })
+    found
 }
 
 /// What a B picture's slice carries from one macroblock to the next.
@@ -4196,9 +4451,10 @@ fn average_prediction(a: &Prediction, b: &Prediction) -> Prediction {
 }
 
 /// Codes the macroblock at `(x, y)` of a B picture from the past and future references: whichever of the forward,
-/// backward and interpolated predictions is closest — each as one frame vector or, in an interlaced picture with the
-/// field tools (M12.36), as two field vectors — intra when that is clearly cheaper, skipped when it repeats the last
-/// macroblock's frame prediction with nothing to code. Returns its forward frame vector (half pixels).
+/// backward and interpolated predictions costs the least to code (M6.1193) — each as one frame vector or, in an
+/// interlaced picture with the field tools (M12.36), the closest as two field vectors — or skipped, repeating the last
+/// macroblock's frame prediction, when that costs less, or intra, when closer to its own mean. Returns its forward
+/// frame vector (half pixels).
 #[allow(clippy::too_many_arguments)]
 fn encode_b_macroblock(
     writer: &mut BitWriter,
@@ -4352,58 +4608,117 @@ fn encode_b_macroblock(
             .filter(|candidate| candidate.1 == by_fields)
             .min_by_key(|candidate| candidate.2)
     };
-    // M6.663: the closest frame prediction and the closest field prediction by their SAD and vectors, then the one
-    // that costs less to code ([`weigh_inter`]).
-    let mut weighed = None;
-    let (mode, by_fields, sad) = match (best_of(false), best_of(true), &field) {
-        (Some(frame_best), Some(field_best), Some((forward_field, backward_field, (both, _)))) => {
-            let delta = |vector: (i32, i32), pmv: (i32, i32)| {
-                vlc::motion_delta_bits(vector.0 - pmv.0, f_code)
-                    .saturating_add(vlc::motion_delta_bits(vector.1 - pmv.1, f_code))
-            };
-            let (frame, frame_bits) = match frame_best.0 {
-                BPrediction::Interpolated => (
-                    interpolated,
-                    delta(both_forward, forward_pmv)
-                        .saturating_add(delta(both_backward, backward_pmv)),
-                ),
-                BPrediction::Forward => (forward, delta((fx, fy), forward_pmv)),
-                BPrediction::Backward => (backward, delta((bx, by), backward_pmv)),
-            };
-            let bits = |pmv: (i32, i32)| motion::VectorCost {
-                lambda: 1,
-                ..coding.vector_cost(pmv)
-            };
-            let forward_bits =
-                field_vectors_cost(&forward_field.0, state.pmv_forward, &bits(forward_pmv));
-            let backward_bits =
-                field_vectors_cost(&backward_field.0, state.pmv_backward, &bits(backward_pmv));
-            let (fields_prediction, field_bits) = match field_best.0 {
-                BPrediction::Interpolated => (*both, forward_bits.saturating_add(backward_bits)),
-                BPrediction::Forward => (forward_field.1, forward_bits),
-                BPrediction::Backward => (backward_field.1, backward_bits),
-            };
-            let tools = (coding.field, qs);
-            let (field_levels, field_cost) =
-                weigh_inter(cur, (x, y), &fields_prediction, field_bits, tools);
-            let (frame_levels, frame_cost) = weigh_inter(cur, (x, y), &frame, frame_bits, tools);
-            if field_cost < frame_cost {
-                weighed = Some(field_levels);
-                field_best
-            } else {
-                weighed = Some(frame_levels);
-                frame_best
-            }
-        }
-        (Some(frame_best), _, _) => frame_best,
-        _ => (BPrediction::Forward, false, sad_forward),
+    // M6.1193: the frame predictions weighed by what each costs to code ([`weigh_inter`], with the bits of its modes),
+    // not by their SAD and vectors' bits: a residual of a few low frequencies codes in fewer bits than fine noise of
+    // less SAD (rate-distortion optimised mode decision). M6.663: and the closest field prediction by its SAD and
+    // vectors, weighed the same.
+    let delta = |vector: (i32, i32), pmv: (i32, i32)| {
+        vlc::motion_delta_bits(vector.0 - pmv.0, f_code)
+            .saturating_add(vlc::motion_delta_bits(vector.1 - pmv.1, f_code))
     };
+    let weigh = |mode: BPrediction, prediction: Prediction, vector_bits: u32| {
+        let (levels, cost) = weigh_inter(cur, (x, y), &prediction, vector_bits, (coding.field, qs));
+        let header = b_header_bits(mode, levels.cbp, coding.field);
+        let cost = cost + trellis::lambda(qs) * f64::from(header);
+        (
+            mode,
+            Weighed {
+                prediction,
+                levels,
+                cost,
+            },
+        )
+    };
+    let mut best = weigh(
+        BPrediction::Interpolated,
+        interpolated,
+        delta(both_forward, forward_pmv).saturating_add(delta(both_backward, backward_pmv)),
+    );
+    for found in [
+        weigh(BPrediction::Forward, forward, delta((fx, fy), forward_pmv)),
+        weigh(
+            BPrediction::Backward,
+            backward,
+            delta((bx, by), backward_pmv),
+        ),
+    ] {
+        if found.1.cost < best.1.cost {
+            best = found;
+        }
+    }
+    let mut by_fields = false;
+    if let (Some(field_best), Some((forward_field, backward_field, (both, _)))) =
+        (best_of(true), &field)
+    {
+        let bits = |pmv: (i32, i32)| motion::VectorCost {
+            lambda: 1,
+            ..coding.vector_cost(pmv)
+        };
+        let forward_bits =
+            field_vectors_cost(&forward_field.0, state.pmv_forward, &bits(forward_pmv));
+        let backward_bits =
+            field_vectors_cost(&backward_field.0, state.pmv_backward, &bits(backward_pmv));
+        let (fields_prediction, field_bits) = match field_best.0 {
+            BPrediction::Interpolated => (*both, forward_bits.saturating_add(backward_bits)),
+            BPrediction::Forward => (forward_field.1, forward_bits),
+            BPrediction::Backward => (backward_field.1, backward_bits),
+        };
+        let found = weigh(field_best.0, fields_prediction, field_bits);
+        if found.1.cost < best.1.cost {
+            best = found;
+            by_fields = true;
+        }
+    }
+    // M6.1193: skipped, repeating the last macroblock's prediction and vectors, when the error that leaves costs no
+    // more than coding the best prediction (before, only when that one was the same with nothing to code). M6.1204:
+    // only when those vectors keep it inside the pictures it is predicted from: the last one's, found 16 pixels or more
+    // to the left, may reach past the right edge here, which MPEG-2 does not allow, and ffmpeg showed what lies past
+    // its picture there (a green column on the grey of a clip of bars).
+    let skip = state
+        .last
+        .filter(|_| can_skip && !state.prev_intra)
+        .filter(|(mode, vector_forward, vector_backward)| {
+            let fits = |reference: &Frame420, vector: (i32, i32)| {
+                motion::inside(reference, (x, y, 16), vector)
+            };
+            (*mode == BPrediction::Backward || fits(past, *vector_forward))
+                && (*mode == BPrediction::Forward || fits(future, *vector_backward))
+        })
+        .and_then(|(mode, vector_forward, vector_backward)| {
+            let from = |reference: &Frame420, (vx, vy): (i32, i32)| {
+                motion::predict(reference, x, y, vx, vy)
+            };
+            let prediction = match mode {
+                BPrediction::Forward => from(past, vector_forward),
+                BPrediction::Backward => from(future, vector_backward),
+                BPrediction::Interpolated => {
+                    average_prediction(&from(past, vector_forward), &from(future, vector_backward))
+                }
+            };
+            let cost = skip_error(cur, (x, y), &prediction)?;
+            let skipped = Weighed {
+                prediction,
+                levels: InterLevels::none(),
+                cost,
+            };
+            Some((mode, (vector_forward, vector_backward), skipped))
+        })
+        .filter(|(_, _, skipped)| skipped.cost <= best.1.cost);
+    // Intra when closer to its own mean than to the closest prediction (by the SAD, with a handicap). M6.1193: not
+    // weighed as a P picture's is: in grain, where a prediction from two pictures carries the noise of both, coding
+    // flat blocks intra measured cheaper, and their bits taken from the next pictures left a fade's B pictures lagging.
+    let closest = candidates
+        .iter()
+        .map(|candidate| candidate.2)
+        .min()
+        .unwrap_or(sad_forward);
+    let intra = (motion::intra_cost(cur, x, y).saturating_add(coding.intra_handicap()) < closest)
+        .then(|| intra_luma(cur, (x, y), (qs, coding.field)));
 
-    if motion::intra_cost(cur, x, y).saturating_add(coding.intra_handicap()) < sad {
+    if let Some(luma) = intra {
         vlc::write_macroblock_address_increment_after(writer, state.skipped);
         state.skipped = 0;
         vlc::write_b_macroblock_type(writer, vlc::BType::Intra);
-        let luma = intra_luma(cur, (x, y), (qs, coding.field));
         if coding.field {
             writer.write_bits(u32::from(luma.field_dct), 1); // dct_type
         }
@@ -4418,26 +4733,29 @@ fn encode_b_macroblock(
         return (0, 0);
     }
 
+    let (mode, chosen, (vector_forward, vector_backward)) = match skip {
+        Some((mode, vectors, skipped)) => {
+            by_fields = false;
+            (mode, skipped, vectors)
+        }
+        None => {
+            let (mode, weighed) = best;
+            // The vectors the chosen prediction uses; an unused direction's is none (zero), so that a skipped
+            // macroblock repeats the last one's prediction whatever the last one's unused vector was (M6.659: the
+            // whole pair was compared, which kept macroblocks that could be skipped).
+            let vectors = match (mode, by_fields) {
+                (BPrediction::Interpolated, false) => (both_forward, both_backward),
+                (BPrediction::Interpolated, true) => ((fx, fy), (bx, by)),
+                (BPrediction::Forward, _) => ((fx, fy), (0, 0)),
+                (BPrediction::Backward, _) => ((0, 0), (bx, by)),
+            };
+            (mode, weighed, vectors)
+        }
+    };
     let field = field.filter(|_| by_fields);
-    // The vectors the chosen prediction uses; an unused direction's is none (zero), so that a skipped macroblock
-    // repeats the last one's prediction whatever the last one's unused vector was (M6.659: the whole pair was
-    // compared, which kept macroblocks that could be skipped).
-    let (vector_forward, vector_backward) = match (mode, field.is_some()) {
-        (BPrediction::Interpolated, false) => (both_forward, both_backward),
-        (BPrediction::Interpolated, true) => ((fx, fy), (bx, by)),
-        (BPrediction::Forward, _) => ((fx, fy), (0, 0)),
-        (BPrediction::Backward, _) => ((0, 0), (bx, by)),
-    };
-    let prediction = match (&field, mode) {
-        (Some(((_, prediction), _, _)), BPrediction::Forward)
-        | (Some((_, (_, prediction), _)), BPrediction::Backward)
-        | (Some((_, _, (prediction, _))), BPrediction::Interpolated) => *prediction,
-        (None, BPrediction::Forward) => forward,
-        (None, BPrediction::Backward) => backward,
-        (None, BPrediction::Interpolated) => interpolated,
-    };
-    let levels =
-        weighed.unwrap_or_else(|| quantise_inter(cur, (x, y), &prediction, qs, coding.field));
+    let Weighed {
+        prediction, levels, ..
+    } = chosen;
 
     // Only a frame prediction is repeated by a skipped macroblock here: one after a field-predicted macroblock is coded.
     let repeats = field.is_none() && state.last == Some((mode, vector_forward, vector_backward));
@@ -4532,6 +4850,27 @@ struct InterLevels {
     cb: [i16; 64],
     cr: [i16; 64],
     cbp: u8,
+}
+
+impl InterLevels {
+    /// M6.1193: nothing coded (a skipped macroblock's).
+    fn none() -> Self {
+        Self {
+            field_dct: false,
+            luma: [[0; 64]; 4],
+            cb: [0; 64],
+            cr: [0; 64],
+            cbp: 0,
+        }
+    }
+}
+
+/// M6.1193: a predicted macroblock's prediction and levels, and what coding them costs by the trellis's measure, with
+/// the bits of its vectors and modes ([`weigh_inter`]).
+struct Weighed {
+    prediction: Prediction,
+    levels: InterLevels,
+    cost: f64,
 }
 
 /// Quantises the residual of the macroblock at `(x, y)` from `prediction`.
@@ -4977,5 +5316,272 @@ mod tests {
         assert!(super::intra_luma(&fields, (0, 0), (8, true)).field_dct);
         assert!(!super::intra_luma(&fields, (0, 0), (8, false)).field_dct);
         assert!(!super::intra_luma(&smooth, (0, 0), (8, true)).field_dct);
+    }
+
+    /// M6.1193: a textured picture's sample at `(x, y)`, far from its mean.
+    fn texture(x: usize, y: usize) -> i32 {
+        let (x, y) = (x as f64, y as f64);
+        (100.0 + 30.0 * (x / 3.0).sin() * (y / 4.0).cos() + 10.0 * ((x + y) / 2.0).sin()).round()
+            as i32
+    }
+
+    /// M6.1193: fine noise of 4 levels either way at `(x, y)`.
+    fn noise(x: usize, y: usize) -> i32 {
+        let mut h = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263);
+        h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+        if (h >> 16) & 1 == 1 { 4 } else { -4 }
+    }
+
+    /// A macroblock row 48 wide of `sample(x, y)`, with flat chroma.
+    fn row_of(sample: impl Fn(usize, usize) -> i32) -> Frame420 {
+        let mut frame = empty_frame(48, 16);
+        for (index, slot) in frame.y.iter_mut().enumerate() {
+            *slot = u8::try_from(sample(index % 48, index / 48).clamp(0, 255)).unwrap();
+        }
+        frame.cb.fill(128);
+        frame.cr.fill(128);
+        frame
+    }
+
+    /// A coding at quantiser scale `qs` that searches no motion (every vector zero): the modes alone decide.
+    fn coding_at(qs: u16) -> super::Coding {
+        super::Coding {
+            code: super::code_of_scale(f64::from(qs)),
+            qs,
+            f_code: 1,
+            search: 0,
+            half_pel: false,
+            field: false,
+            between: (1, 2),
+        }
+    }
+
+    /// Codes the B picture `cur`'s macroblock in column `col` from `past` and `future` after `state`.
+    fn code_b(
+        cur: &Frame420,
+        (past, future): (&Frame420, &Frame420),
+        qs: u16,
+        state: &mut super::BState,
+        col: usize,
+    ) {
+        let coding = coding_at(qs);
+        let mut writer = crate::bitwriter::BitWriter::new();
+        let mut recon = empty_frame(cur.width, cur.height);
+        let mut rows = super::macroblock_rows(cur, &mut recon);
+        let mut predictors = super::Predictors::new(coding);
+        let mut uses = super::FieldUse::default();
+        super::encode_b_macroblock(
+            &mut writer,
+            cur,
+            (past, future, None, ((0, 0), (0, 0))),
+            &mut rows[0],
+            (col * 16, 0),
+            coding,
+            &mut predictors,
+            (state, &mut uses),
+            col > 0 && col < 2,
+        );
+    }
+
+    /// Codes the P picture `cur`'s macroblock in column `col` from `reference`, searching `search` pixels around it:
+    /// whether it was skipped and whether intra.
+    fn code_p(
+        cur: &Frame420,
+        reference: &Frame420,
+        (qs, search): (u16, i32),
+        col: usize,
+    ) -> (bool, bool) {
+        let coding = super::Coding {
+            search,
+            ..coding_at(qs)
+        };
+        let mut writer = crate::bitwriter::BitWriter::new();
+        let mut recon = empty_frame(cur.width, cur.height);
+        let mut rows = super::macroblock_rows(cur, &mut recon);
+        let mut predictors = super::Predictors::new(coding);
+        let (mut prev_intra, mut pmv, mut skipped) = (false, [(0, 0); 2], 0);
+        let mut uses = super::FieldUse::default();
+        super::encode_p_macroblock(
+            &mut writer,
+            cur,
+            (reference, None, (0, 0)),
+            &mut rows[0],
+            col * 16,
+            0,
+            coding,
+            &mut predictors,
+            &mut prev_intra,
+            &mut pmv,
+            (&mut skipped, &mut uses),
+            col > 0 && col < 2,
+        );
+        (skipped == 1, prev_intra)
+    }
+
+    /// M6.1193: a B macroblock takes the prediction that costs the least to code, not the closest by SAD: the past
+    /// picture a few levels brighter (one coefficient a block) codes in fewer bits than the future one with fine
+    /// noise, or the average of the two, though both are closer.
+    #[test]
+    fn a_b_macroblock_takes_the_prediction_that_codes_cheapest() {
+        use crate::vlc::BPrediction;
+        let cur = row_of(texture);
+        let past = row_of(|x, y| texture(x, y) + 6);
+        let future = row_of(|x, y| texture(x, y) + noise(x, y));
+        let mut state = super::BState::default();
+        code_b(&cur, (&past, &future), 4, &mut state, 0);
+        assert_eq!(state.last, Some((BPrediction::Forward, (0, 0), (0, 0))));
+    }
+
+    /// M6.1193: a B macroblock is skipped, repeating the last one's prediction, when the error that leaves costs less
+    /// than another prediction's bits; before, only when it was that prediction with nothing to code.
+    #[test]
+    fn a_b_macroblock_repeats_the_last_one_when_that_costs_less() {
+        use crate::vlc::BPrediction;
+        let cur = row_of(texture);
+        // The first macroblock from the past picture; the second's past has five samples a level off and its future
+        // none.
+        let past =
+            row_of(|x, y| texture(x, y) + i32::from(x >= 16 && y == 3 && x % 3 == 0 && x < 31));
+        let future = row_of(|x, y| texture(x, y) + if x < 16 { noise(x, y) } else { 0 });
+        let mut state = super::BState::default();
+        code_b(&cur, (&past, &future), 4, &mut state, 0);
+        assert_eq!(state.last, Some((BPrediction::Forward, (0, 0), (0, 0))));
+        assert_eq!(state.skipped, 0);
+        code_b(&cur, (&past, &future), 4, &mut state, 1);
+        assert_eq!(state.skipped, 1);
+        assert_eq!(state.last, Some((BPrediction::Forward, (0, 0), (0, 0))));
+    }
+
+    /// M6.1204: nor when the last macroblock's vectors, repeated here, would take the prediction past the picture's
+    /// edge (this macroblock of 48 pixels' row is 16 to 32 across: 20 pixels to the right reaches past it, 4 does not),
+    /// however well the samples there would predict it.
+    #[test]
+    fn a_b_macroblock_is_not_skipped_with_vectors_past_the_edge() {
+        use crate::vlc::BPrediction;
+        let flat = row_of(|_, _| 100);
+        for (last, skipped) in [
+            ((BPrediction::Forward, (8, 0), (0, 0)), 1),
+            ((BPrediction::Forward, (40, 0), (0, 0)), 0),
+            ((BPrediction::Backward, (0, 0), (40, 0)), 0),
+            ((BPrediction::Interpolated, (8, 0), (40, 0)), 0),
+            ((BPrediction::Interpolated, (8, 0), (0, -2)), 0),
+            ((BPrediction::Interpolated, (8, 0), (-8, 0)), 1),
+        ] {
+            let mut state = super::BState {
+                last: Some(last),
+                ..super::BState::default()
+            };
+            code_b(&flat, (&flat, &flat), 4, &mut state, 1);
+            assert_eq!(state.skipped, skipped, "{last:?}");
+        }
+    }
+
+    /// M6.1193: a P macroblock is skipped when what coding it gives back is worth less than its bits: a thin line a
+    /// level brighter than the flat area around it, a pixel to the side in the reference, is closest with a vector of
+    /// its own, which costs more than the line's error. Twelve levels brighter, it is predicted with the vector.
+    #[test]
+    fn a_p_macroblock_is_skipped_when_coding_costs_more_than_it_gives() {
+        let line =
+            |at: usize, levels: i32| move |x: usize, _: usize| 100 + levels * i32::from(x == at);
+        let (cur, reference) = (row_of(line(21, 1)), row_of(line(20, 1)));
+        assert_eq!(code_p(&cur, &reference, (8, 1), 1), (true, false));
+        let (cur, reference) = (row_of(line(21, 12)), row_of(line(20, 12)));
+        assert_eq!(code_p(&cur, &reference, (8, 1), 1), (false, false));
+    }
+
+    /// M6.1193: but not when skipping would leave a block a level brighter or darker than the picture, though that would
+    /// cost less by the squared error: over a flat area it shows as a step, and in a fade as a picture that lags
+    /// behind. The block's level is coded.
+    #[test]
+    fn a_block_a_level_off_is_coded_not_skipped() {
+        use crate::vlc::BPrediction;
+        let cur = row_of(texture);
+        let past = row_of(|x, y| texture(x, y) + i32::from((16..24).contains(&x) && y < 8));
+        let future = row_of(|x, y| texture(x, y) + 20);
+        let mut state = super::BState::default();
+        code_b(&cur, (&past, &future), 8, &mut state, 0);
+        assert_eq!(state.last, Some((BPrediction::Forward, (0, 0), (0, 0))));
+        code_b(&cur, (&past, &future), 8, &mut state, 1);
+        assert_eq!(state.skipped, 0);
+    }
+
+    /// M6.1193: nor when the whole macroblock would be two levels off under grain that hides it from each block (a fade
+    /// in grainy footage): repeating the last macroblock's prediction would cost less by the squared error, but the
+    /// levels are coded.
+    #[test]
+    fn a_fade_under_grain_is_coded_not_skipped() {
+        use crate::vlc::BPrediction;
+        // Grain of 3 levels either way, as much up as down in each block (the lower half of its rows the upper's,
+        // turned over), too fine for the trellis to code.
+        let grain = |x: usize, y: usize| {
+            if y % 8 < 4 {
+                3 * noise(x, y) / 4
+            } else {
+                -3 * noise(x, y - 4) / 4
+            }
+        };
+        let cur = row_of(|x, y| texture(x, y) + if x < 16 { 0 } else { 2 + grain(x, y) });
+        let past = row_of(texture);
+        let future = row_of(|x, y| texture(x, y) + 20);
+        let mut state = super::BState::default();
+        code_b(&cur, (&past, &future), 16, &mut state, 0);
+        assert_eq!(state.last, Some((BPrediction::Forward, (0, 0), (0, 0))));
+        code_b(&cur, (&past, &future), 16, &mut state, 1);
+        assert_eq!(state.skipped, 0);
+    }
+
+    /// M6.1193: a P macroblock of a fade (the reference darker throughout, far from it by SAD) is predicted, which
+    /// codes one level a block, not intra, which codes all its detail; a macroblock that is new is intra.
+    #[test]
+    fn a_fade_is_predicted_and_a_new_picture_intra() {
+        let cur = row_of(texture);
+        let darker = row_of(|x, y| texture(x, y) - 40);
+        assert_eq!(code_p(&cur, &darker, (8, 0), 0), (false, false));
+        let flat = row_of(|_, _| 128);
+        let other = row_of(|x, y| 128 + 3 * noise(x, y) + (x as i32 * 5) % 23);
+        assert_eq!(code_p(&flat, &other, (8, 0), 0), (false, true));
+    }
+
+    /// M6.1200: at a constant rate, P and B pictures that cost little go as fine as their targets ask while less than
+    /// the average has been spent (here a P picture finer than the I picture); while more has been, and in a first pass
+    /// of two, no finer than 1.25 and 1.75 times the I picture's scale.
+    #[test]
+    fn a_constant_rate_lets_p_and_b_pictures_spend_what_is_left() {
+        use super::{Budget, PictureType, RateControl, code_of_scale, scale_of};
+        let rate = RateControl {
+            complexity_i: Some(8_000_000.0),
+            complexity_p: Some(500_000.0),
+            complexity_b: Some(200_000.0),
+            ..RateControl::default()
+        };
+        let budget = |held_to_rate: bool| Budget {
+            frame_bits: 280_000.0,
+            gop_frames: 15.0,
+            vbv_bits: 1_835_008.0,
+            b_frames: 2,
+            constant: true,
+            held_to_rate,
+            horizon: 750.0,
+            near: 0.0,
+        };
+        // The last I, P and B pictures' codes.
+        let codes = (
+            code_of_scale(12.0),
+            code_of_scale(12.0),
+            code_of_scale(16.0),
+        );
+        let scale = |debt: f64, picture_type: PictureType, held_to_rate: bool| {
+            let rate = RateControl {
+                debt,
+                ..rate.clone()
+            };
+            scale_of(rate.nominal_code(picture_type, budget(held_to_rate), 1_835_008, codes))
+        };
+        assert!(scale(-300_000.0, PictureType::P, true) < 12);
+        assert!(scale(-300_000.0, PictureType::B, true) < 20);
+        for (debt, held_to_rate) in [(300_000.0, true), (-300_000.0, false)] {
+            assert!(scale(debt, PictureType::P, held_to_rate) >= 14, "{debt}");
+            assert!(scale(debt, PictureType::B, held_to_rate) >= 20, "{debt}");
+        }
     }
 }

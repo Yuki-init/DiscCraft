@@ -64,7 +64,9 @@ fn no_appimage_is_released_before_its_runtimes_source() {
         let lines = next.map_or(usize::MAX, |at| at + 1);
         job.lines().take(lines).collect::<Vec<_>>().join("\n")
     };
-    assert!(job("linux").contains("\n    needs: appimage-runtime-source\n"));
+    assert!(
+        job("linux").contains("\n    needs: [third-party-licenses, appimage-runtime-source]\n")
+    );
     let source = job("appimage-runtime-source");
     assert!(source.contains("appimage-runtime.sh source dist"));
     assert!(source.contains("gh release upload \"$TAG\" dist/*"));

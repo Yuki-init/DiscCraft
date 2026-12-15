@@ -202,6 +202,41 @@ pub(crate) struct ProblemView {
     pub(crate) message: String,
 }
 
+/// The question a build asks when the project has problems ([`DiscCraftApp::request_build`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BuildPrompt {
+    /// What will stop the build, by item.
+    pub(crate) stops: Vec<crate::check_window::CheckRow>,
+    /// The names of the items left off the disc.
+    pub(crate) left_off: Vec<String>,
+}
+
+/// The most items a dialog of the build names.
+const MOST_NAMED: usize = 8;
+
+/// The names of items, for a sentence: the first ones of many.
+pub(crate) fn names_text(names: &[String]) -> String {
+    let shown: Vec<&str> = names.iter().take(MOST_NAMED).map(String::as_str).collect();
+    let shown = shown.join(", ");
+    match names.len().saturating_sub(MOST_NAMED) {
+        0 => shown,
+        more => tlf!("{names} and {n} more", names = shown, n = more),
+    }
+}
+
+/// Lists what stops a build: each item's name and what is wrong with it.
+pub(crate) fn stop_rows(ui: &mut Ui, rows: &[crate::check_window::CheckRow]) {
+    for row in rows.iter().take(MOST_NAMED) {
+        let problems: Vec<&str> = row.problems.iter().map(|(_, text)| text.as_str()).collect();
+        let text = format!("{}: {}", row.name, problems.join(" "));
+        crate::theme::status_label(ui, crate::theme::Status::Error, text);
+    }
+    let more = rows.len().saturating_sub(MOST_NAMED);
+    if more > 0 {
+        ui.label(tlf!("and {n} more", n = more));
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct SimulateSummary {
     pub(crate) chapters: Vec<String>,
@@ -510,6 +545,52 @@ impl DiscCraftApp {
         self.default_build_path_for(self.build_output)
     }
 
+    /// Puts the default into an empty Location: a build, or a transcode into its cache, goes there, and the box says
+    /// where (Encore always has a location; a build never silently does nothing).
+    fn fill_location(&mut self) {
+        self.follow_location();
+        if self.build_path.trim().is_empty() || self.location_is_filled() {
+            self.build_path = self.default_build_path().to_string_lossy().into_owned();
+            self.filled_location = Some(FilledLocation {
+                path: self.build_path.clone(),
+                cache: self.cache_at_location(),
+            });
+        }
+    }
+
+    /// Whether the Location is the default that DiscCraft filled in, and not one the user chose.
+    pub(crate) fn location_is_filled(&self) -> bool {
+        self.filled_location
+            .as_ref()
+            .is_some_and(|filled| filled.path == self.build_path)
+    }
+
+    /// M6.1175: a Location that DiscCraft filled in itself stays the default: beside the project when it is saved, and
+    /// as its name, the output and the kind of disc say. The first Render, Transcode Now or build of a project not saved
+    /// yet put it in the home folder, and it stayed there after the project was saved. One the user chose stays. The
+    /// transcodes of a project still not saved go along, unless there are others at the new place (a save takes them
+    /// itself: [`Self::adopt_cache`]).
+    pub(crate) fn follow_location(&mut self) {
+        let Some(mut filled) = self.filled_location.take() else {
+            return;
+        };
+        if filled.path != self.build_path {
+            return;
+        }
+        let path = self.default_build_path().to_string_lossy().into_owned();
+        if path != filled.path {
+            self.build_path.clone_from(&path);
+            filled.path = path;
+            let new = self.cache_at_location();
+            if let (Some(old), Some(new)) = (&filled.cache, &new)
+                && disccraft_build::adopt_output_cache(old, new, true)
+            {
+                filled.cache = Some(new.clone());
+            }
+        }
+        self.filled_location = Some(filled);
+    }
+
     /// The build's Location: the box's path, or the default when it is empty. M6.608: a path that is not a whole one
     /// ("discs", "-1") is in the folder builds go to by default (beside the project), not in the folder DiscCraft
     /// happened to be started from.
@@ -637,70 +718,74 @@ impl DiscCraftApp {
         if self.problems.is_empty() {
             self.begin_build();
         } else {
-            self.build_prompt = true;
+            let project = &self.session.project;
+            let left = self
+                .problems
+                .iter()
+                .any(|problem| problem.code == "leftOff");
+            self.build_prompt = Some(BuildPrompt {
+                stops: crate::check_window::certain_stops(project),
+                left_off: if left {
+                    let left = disccraft_build::left_off(project).into_iter();
+                    left.map(|left| left.name).collect()
+                } else {
+                    Vec::new()
+                },
+            });
         }
     }
 
     /// The dialog of [`Self::request_build`]: Show opens the Check Project window (and does not build), Ignore and
-    /// Continue builds, Cancel does nothing.
+    /// Continue builds, Cancel does nothing. M6.1143: a build that will stop for certain is not offered (it was, and stopped
+    /// at its start): what stops it is named instead.
     pub(crate) fn show_build_prompt(&mut self, ui: &mut Ui) {
-        if !self.build_prompt {
+        let Some(prompt) = self.build_prompt.clone() else {
             return;
-        }
+        };
+        let stops = !prompt.stops.is_empty();
         // As Encore's: Show, Ignore and Continue, Cancel (the footer puts them in the platform's order).
-        let answer = crate::widgets::dialog("build_check_prompt", tl!("Check Project"))
-            .button(tl!("Show"), craft_ui::sections::DialogRole::Accept)
-            .button(tl!("Ignore and Continue"), craft_ui::sections::DialogRole::Alternate)
+        let mut dialog = crate::widgets::dialog("build_check_prompt", tl!("Check Project"))
+            .button(tl!("Show"), craft_ui::sections::DialogRole::Accept);
+        if !stops {
+            dialog = dialog.button(
+                tl!("Ignore and Continue"),
+                craft_ui::sections::DialogRole::Alternate,
+            );
+        }
+        let answer = dialog
             .button(tl!("Cancel"), craft_ui::sections::DialogRole::Cancel)
             .show(ui, |ui| {
                 ui.set_width(420.0);
-                ui.label(tl!(
-                    "The project has problems, so the disc may not play correctly. Do you want to look at them?"
-                ));
+                if stops {
+                    ui.label(tl!("The disc cannot be built until this is put right:"));
+                    ui.add_space(crate::theme::GAP);
+                    stop_rows(ui, &prompt.stops);
+                } else {
+                    ui.label(tl!(
+                        "The project has problems, so the disc may not play correctly. Do you want to look at them?"
+                    ));
+                }
+                if !prompt.left_off.is_empty() {
+                    ui.add_space(crate::theme::GAP);
+                    ui.label(tlf!(
+                        "Left off the disc, as nothing leads there and it would stop the build: {names}",
+                        names = names_text(&prompt.left_off)
+                    ));
+                }
             });
         match answer {
             crate::widgets::DialogAnswer::Open => {}
             crate::widgets::DialogAnswer::Picked(0) => {
-                self.build_prompt = false;
+                self.build_prompt = None;
                 self.check_window.open = true;
             }
-            crate::widgets::DialogAnswer::Picked(1) => {
-                self.build_prompt = false;
+            crate::widgets::DialogAnswer::Picked(1) if !stops => {
+                self.build_prompt = None;
                 self.begin_build();
             }
             crate::widgets::DialogAnswer::Picked(_) | crate::widgets::DialogAnswer::Closed => {
-                self.build_prompt = false;
+                self.build_prompt = None;
             }
-        }
-    }
-
-    /// The dialog of a build that failed (M6.503): why, until **OK**; **Copy** puts the error on the clipboard. A
-    /// build that was stopped does not show it.
-    pub(crate) fn show_build_failure(&mut self, ui: &mut Ui) {
-        let Some(error) = self.build_failure.clone() else {
-            return;
-        };
-        let answer = crate::widgets::dialog("build_failure", tl!("Build Failed"))
-            .button(tl!("OK"), craft_ui::sections::DialogRole::Accept)
-            .footer(|ui| {
-                if ui.push_button(tl!("Copy")).clicked() {
-                    ui.ctx().copy_text(error.clone());
-                }
-            })
-            .show(ui, |ui| {
-            ui.set_width(480.0);
-            ui.label(tl!(
-                "The build stopped with this error. What was already transcoded stays for the next build."
-            ));
-            ui.add_space(crate::theme::GAP);
-            egui::ScrollArea::vertical()
-                .max_height(160.0)
-                .show(ui, |ui| {
-                    crate::theme::status_label(ui, crate::theme::Status::Error, error.as_str());
-                });
-        });
-        if answer.accepted().is_some() {
-            self.build_failure = None;
         }
     }
 
@@ -735,6 +820,15 @@ impl DiscCraftApp {
             project_cache: self.project_cache(),
         };
 
+        // M6.1149: what the check said of what is built, for who reads the log later.
+        for problem in &self.problems {
+            let ProblemView {
+                severity,
+                code,
+                message,
+            } = problem;
+            crate::help::log(&format!("build, {severity} {code}: {message}"));
+        }
         self.build_job
             .start(project, options, build_with_progress, true);
         self.transcode_queue = self.untranscoded_assets(None);
@@ -758,11 +852,7 @@ impl DiscCraftApp {
             self.disc.building = true;
             return Some(image);
         }
-        // An empty Location builds next to the project (Encore always has a location; a build never silently does
-        // nothing).
-        if self.build_path.trim().is_empty() {
-            self.build_path = self.default_build_path().to_string_lossy().into_owned();
-        }
+        self.fill_location();
         let target = build_target(
             self.build_output,
             &self.build_location(),
@@ -825,9 +915,7 @@ impl DiscCraftApp {
             self.status = tl!("A build or a transcode is already running").to_string();
             return;
         }
-        if self.build_path.trim().is_empty() {
-            self.build_path = self.default_build_path().to_string_lossy().into_owned();
-        }
+        self.fill_location();
         // M6.969: where the build looks for them. A Location that is not a whole path was taken from the folder
         // DiscCraft was started from, here and in Revert to Original.
         let Some(options) = self.cache_options() else {
@@ -847,6 +935,7 @@ impl DiscCraftApp {
                 total_bytes: 0,
                 seconds: started.elapsed().as_secs_f64(),
                 layer_break: None,
+                left_off: Vec::new(),
             })
         };
         self.transcode_job.start(project, options, runner, true);
@@ -997,6 +1086,7 @@ impl DiscCraftApp {
             };
             // The statuses in the Project panel are asked for again.
             self.transcode_dirty = true;
+            self.look_again_for_rendered_menu();
         }
         if !self.transcode_job.is_running() {
             return;
@@ -1035,10 +1125,21 @@ impl DiscCraftApp {
     }
 }
 
+/// M6.1175: a Location DiscCraft filled in itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FilledLocation {
+    /// What the box says.
+    path: String,
+    /// Where the transcodes of a project not saved yet are: in the cache there, or where they were made when others are
+    /// there.
+    pub(crate) cache: Option<PathBuf>,
+}
+
 /// Where a build to `location` goes, as in Encore CS6: an image is the file itself (`None` when the location is
 /// a folder: there is nothing to name the image); a folder build, and a DDP image (Encore's is a folder too), goes
 /// into a folder named after the disc inside an existing location, unless the location already is such a folder
-/// (a rebuild goes to the same place) or the disc has no name.
+/// (a rebuild goes to the same place, and so does the build after Transcode Now or Render, whose transcodes are there
+/// already: M6.1175) or the disc has no name.
 pub(crate) fn build_target(
     output: OutputKind,
     location: &Path,
@@ -1050,7 +1151,9 @@ pub(crate) fn build_target(
             let name = file_safe(disc_name.trim());
             let built = match output {
                 OutputKind::Ddp => location.join("DDPID").is_file(),
-                _ => location.join("VIDEO_TS").is_dir() || location.join("BDMV").is_dir(),
+                _ => ["VIDEO_TS", "BDMV", "disccraft-cache"]
+                    .iter()
+                    .any(|inside| location.join(inside).is_dir()),
             };
             if location.is_dir() && !built && !name.trim().is_empty() {
                 Some(location.join(name))
@@ -1195,6 +1298,7 @@ mod build_target_tests {
 
 #[cfg(test)]
 mod location_tests {
+    use crate::ui_test::Window;
     use std::path::PathBuf;
 
     /// M6.608: a Location that is not a whole path is beside the project (where builds go by default), and an
@@ -1257,6 +1361,139 @@ mod location_tests {
             assert!(asked.is_some());
             assert_eq!(asked, app.build_target_now(), "{location:?}");
         }
+    }
+
+    /// Transcode Now (or Render) of one file, `made`, into the cache the build would look in.
+    fn transcode(app: &mut crate::DiscCraftApp, made: &str) {
+        let made = made.to_owned();
+        app.start_cache_job(move |_project, options, _progress| {
+            let cache = disccraft_build::cache_dir(options);
+            let written = std::fs::create_dir_all(&cache)
+                .and_then(|()| std::fs::write(cache.join(&made), b"made"));
+            written.map_err(|error| error.to_string())
+        });
+        let started = std::time::Instant::now();
+        while app.transcode_job.is_running() && started.elapsed().as_secs() < 60 {
+            let _ = app.transcode_job.poll();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Whether `made` is where the build and the preview look for it now.
+    fn found(app: &crate::DiscCraftApp, made: &str) -> bool {
+        let options = app.cache_options();
+        options.is_some_and(|options| disccraft_build::cache_dir(&options).join(made).is_file())
+    }
+
+    /// A window with a new project of a name no other test has, not saved, and the folder it builds in by default.
+    fn unsaved(name: &str) -> (Window, PathBuf) {
+        let mut window = Window::new();
+        window.app.session.project.settings.name = name.to_owned();
+        let home = window.app.default_build_path();
+        let home = home.parent().map_or_else(PathBuf::new, PathBuf::from);
+        (window, home)
+    }
+
+    /// M6.1175: the Location that Render, Transcode Now or a build fills in follows the project when it is saved, as one
+    /// left empty does: it stayed in the home folder. Its transcodes go to the project's cache, and no empty folder is
+    /// left behind. (A check and the preview fill nothing in.)
+    #[test]
+    fn a_location_filled_in_follows_the_first_save() {
+        let dir = disccraft_test_support::TempDir::new("location-follows").unwrap();
+        let (mut window, home) = unsaved("Follows a save");
+        window.app.check_project();
+        window.app.open_project_preview(serde_json::json!({}));
+        let _ = window.settle();
+        assert_eq!(window.app.build_path, "", "nothing filled in");
+
+        let disc = home.join("Follows a save_DVD");
+        for made in ["one.m2v", "two.m2v"] {
+            transcode(&mut window.app, made);
+            assert_eq!(window.app.build_path, disc.display().to_string());
+            assert!(found(&window.app, made), "where the build looks");
+            assert!(disc.join("disccraft-cache").join(made).is_file());
+        }
+        let ctx = window.ctx.clone();
+        let saved = dir.join("Trip.dcproj");
+        window.app.save_project_to(&ctx, &saved, false, None);
+        let _ = window.settle();
+        assert_eq!(
+            window.app.build_path,
+            dir.join("Trip_DVD").display().to_string()
+        );
+        assert!(found(&window.app, "one.m2v") && found(&window.app, "two.m2v"));
+        assert!(dir.join("Trip.cache").join("DVD").join("one.m2v").is_file());
+        assert!(!disc.exists(), "nothing left in the home folder");
+
+        // A build fills it in too, and Save As takes it along again.
+        assert_eq!(window.app.build_target_now(), Some(dir.join("Trip_DVD")));
+        let other = dir.join("other").join("Trip 2.dcproj");
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        window.app.save_project_to(&ctx, &other, true, None);
+        let target = window.app.build_target_now();
+        assert_eq!(target, Some(dir.join("other").join("Trip 2_DVD")));
+        let _ = std::fs::remove_dir(home);
+    }
+
+    /// M6.1175: a Location the user chose stays where it is when the project is saved: typed, or the default changed to
+    /// another.
+    #[test]
+    fn a_location_chosen_stays_at_a_save() {
+        for fills in [false, true] {
+            let dir = disccraft_test_support::TempDir::new("location-chosen").unwrap();
+            let (mut window, home) = unsaved(&format!("Stays at a save {fills}"));
+            let chosen = dir.join("mine");
+            if fills {
+                transcode(&mut window.app, "one.m2v");
+                let _ = window.settle();
+            }
+            window.app.build_path = chosen.display().to_string();
+            transcode(&mut window.app, "two.m2v");
+            let ctx = window.ctx.clone();
+            let saved = dir.join("Trip.dcproj");
+            window.app.save_project_to(&ctx, &saved, false, None);
+            let _ = window.settle();
+            assert_eq!(window.app.build_path, chosen.display().to_string());
+            assert!(found(&window.app, "two.m2v"));
+            let left = home.join(format!("Stays at a save {fills}_DVD"));
+            let _ = std::fs::remove_dir_all(left);
+            let _ = std::fs::remove_dir(home);
+        }
+    }
+
+    /// M6.1175: filled in, the Location is the default of what the project is now (its name, the output, the kind of disc),
+    /// and what was transcoded for a project not saved yet goes along. A DVD folder's Location made an image of it fail
+    /// ("The destination path is not valid.").
+    #[test]
+    fn a_location_filled_in_stays_the_default() {
+        use disccraft_build::OutputKind;
+        let (mut window, home) = unsaved("Stays the default");
+        transcode(&mut window.app, "one.m2v");
+        window.app.build_output = OutputKind::Iso;
+        let _ = window.settle();
+        let image = home.join("Stays the default.iso");
+        assert_eq!(window.app.build_target_now(), Some(image));
+        assert!(found(&window.app, "one.m2v"));
+
+        // Past the name of a project whose transcodes are there already: they stay, and are not taken along.
+        let theirs = home.join("Renamed_DVD").join("disccraft-cache");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("theirs.m2v"), b"theirs").unwrap();
+        window.app.build_output = OutputKind::Folder;
+        for name in ["Renamed", "Renamed, the default"] {
+            window.app.session.project.settings.name = name.to_owned();
+            let _ = window.settle();
+        }
+        assert!(theirs.join("theirs.m2v").is_file());
+        assert!(!theirs.join("one.m2v").exists());
+        let _ = std::fs::remove_dir_all(home.join("Renamed_DVD"));
+        let renamed = home.join("Renamed, the default_DVD");
+        assert_eq!(window.app.build_target_now(), Some(renamed.clone()));
+        assert!(found(&window.app, "one.m2v"));
+        assert!(!home.join("Stays the default_DVD").exists());
+        assert!(!home.join("Stays the default.files").exists());
+        let _ = std::fs::remove_dir_all(renamed);
+        let _ = std::fs::remove_dir(home);
     }
 }
 
@@ -1468,5 +1705,105 @@ mod cache_adopt_tests {
                 .is_file()
         );
         assert!(!dir.join("out").join("disc.files").exists());
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use crate::i18n::Language;
+    use crate::ui_test::Window;
+    use disccraft_project::Link;
+
+    /// M6.1143: Build names what would stop the build and does not offer to go on there (it did, and the build stopped at
+    /// its start); what nothing leads to is left off the disc, and the dialog names it.
+    #[test]
+    fn a_build_names_what_stops_it_and_what_it_leaves_off() {
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        let _ = window.settle();
+        let film = window.timeline_with_video();
+        let project = &mut window.app.session.project;
+        // (Its file is nowhere: a Blu-ray's and a DVD's build stops at it.)
+        let film = project
+            .timelines
+            .keys()
+            .copied()
+            .find(|id| id.0 == film)
+            .unwrap();
+        let main = project.add_menu(Some("Main".to_owned())).unwrap();
+        let to_film = Link::Timeline {
+            id: film,
+            chapter: 0,
+        };
+        let _ = project.add_button(main, "Play".to_owned(), None, to_film);
+        project.settings.first_play = Link::Menu {
+            id: main,
+            button: None,
+        };
+        let _ = project.add_slideshow(Some("Not used".to_owned())).unwrap();
+        project.timeline_mut(film).unwrap().name = "Film".to_owned();
+
+        window.app.request_build();
+        let _ = window.settle();
+        let left =
+            "Left off the disc, as nothing leads there and it would stop the build: Not used";
+        assert!(
+            window.shows("The disc cannot be built until this is put right:"),
+            "{:?}",
+            window.shown
+        );
+        let film_row = |window: &Window| {
+            let mut texts = window.shown.iter();
+            texts.any(|(text, _)| text == "main: The file is offline.")
+        };
+        assert!(
+            film_row(&window) && window.shows(left),
+            "{:?}",
+            window.shown
+        );
+        assert!(!window.shows("Ignore and Continue"));
+        let _ = window.click("Show");
+        assert!(window.app.check_window.open && !window.app.build_job.is_running());
+        window.app.check_window.open = false;
+
+        // The button gone, the film is left off as well, and there would be nothing to play: a slideshow in its place.
+        let dir = disccraft_test_support::TempDir::new("build-prompt").unwrap();
+        let picture = dir.join("slide.png");
+        let pixels = image_bytes();
+        std::fs::write(&picture, pixels).unwrap();
+        let project = &mut window.app.session.project;
+        let slide = project.add_asset(&picture).unwrap();
+        let show = project.add_slideshow(Some("Slides".to_owned())).unwrap();
+        let second = disccraft_project::Tick(254_016_000_000);
+        project.add_slide(show, slide, second).unwrap();
+        project.menu_mut(main).unwrap().buttons.clear();
+        let to_show = Link::Slideshow { id: show };
+        let _ = project.add_button(main, "Slides".to_owned(), None, to_show);
+        window.app.request_build();
+        let _ = window.settle();
+        assert!(window.shows("Ignore and Continue"), "{:?}", window.shown);
+        let left =
+            "Left off the disc, as nothing leads there and it would stop the build: Film, Not used";
+        assert!(
+            window.shows(left) && !film_row(&window),
+            "{:?}",
+            window.shown
+        );
+        let _ = window.click("Cancel");
+        assert!(window.app.build_prompt.is_none() && !window.app.build_job.is_running());
+    }
+
+    /// A small picture, as a PNG file has it.
+    fn image_bytes() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 16, 16);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[90; 16 * 16 * 3]).unwrap();
+        writer.finish().unwrap();
+        bytes
     }
 }

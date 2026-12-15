@@ -82,7 +82,7 @@ impl DiscCraftApp {
                 project.chapter_playlist(id)?.end_action.clone(),
             ),
             Selection::Menu(id) => (NodeId::Menu(id), project.menu(id)?.end_action.clone()),
-            Selection::Asset(_) | Selection::None => return None,
+            Selection::Asset(_) | Selection::Folder(_) | Selection::None => return None,
         };
         Some((
             LinkTarget::EndAction(node),

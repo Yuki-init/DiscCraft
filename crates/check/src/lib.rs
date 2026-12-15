@@ -42,12 +42,28 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
         project
     };
     let mut problems = project.check();
+    // M6.1143: what nothing leads to and would stop the build is left off the disc; what is wrong with it is told all the
+    // same, but stops nothing.
+    let left = disccraft_dvd::left_off(project);
+    let trimmed = (!left.is_empty()).then(|| disccraft_dvd::without(project, &left));
+    let disc = trimmed.as_ref().unwrap_or(project);
+    if trimmed.is_some() {
+        let stay = disc.check();
+        for problem in &mut problems {
+            if problem.severity == Severity::Error && !stay.contains(problem) {
+                problem.severity = Severity::Warning;
+            }
+        }
+    }
     let base_errors = has_errors(&problems);
 
     reach::check(project, &mut problems);
+    say_left_off(&left, &mut problems);
     // What would stop the build at its files, clips and chapters (M6.867): an error, also where the project's own check
     // only warns of it (a menu without buttons, a slideshow without slides, a file that is offline).
     let stops = disccraft_dvd::build_stops(project);
+    let of_the_disc = trimmed.as_ref().map(disccraft_dvd::build_stops);
+    let undecodable = trimmed.as_ref().map(disccraft_dvd::undecodable_videos);
     let stopped = |asset| stops.iter().any(|stop| stop.item == StopItem::Asset(asset));
     // A video the build would have to convert but whose picture does not decode: the build would stop at it.
     problems.extend(
@@ -55,12 +71,13 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
             .into_iter()
             .filter(|(asset, _)| !stopped(*asset))
             .map(|(asset, name)| {
-                error(
+                let on_the_disc = undecodable
+                    .as_ref()
+                    .is_none_or(|found| found.iter().any(|(id, _)| *id == asset));
+                let told = if on_the_disc { error } else { warning };
+                told(
                     "undecodableVideo",
-                    format!(
-                        "asset {} \"{name}\": the picture cannot be decoded, so the video cannot be converted for this disc",
-                        asset.0
-                    ),
+                    disccraft_dvd::undecodable_message(asset, &name),
                 )
             }),
     );
@@ -68,12 +85,12 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
     if !base_errors {
         // (A DVD's commands; a Blu-ray has no limit on its titles.)
         if project.settings.kind == DiscKind::Dvd {
-            check_navigation(project, &mut problems);
+            check_navigation(disc, &mut problems);
         }
         // M6.698: buttons the arrow keys never reach.
-        routing::check(project, &mut problems);
-        capacity::check(project, &mut problems);
-        streams::check(project, &mut problems);
+        routing::check(disc, &mut problems);
+        capacity::check(disc, &mut problems);
+        streams::check(disc, &mut problems);
         // The estimate failed at what is said above.
         let of_the_same = |code: &str| {
             [
@@ -84,7 +101,8 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
             ]
             .contains(&code)
         };
-        if stops.iter().any(|stop| of_the_same(stop.code)) {
+        let on_the_disc = of_the_disc.as_ref().unwrap_or(&stops);
+        if on_the_disc.iter().any(|stop| of_the_same(stop.code)) {
             problems.retain(|problem| problem.code != "unsupportedMedia");
         }
     }
@@ -118,21 +136,42 @@ pub fn check_project(project: &Project) -> Vec<Problem> {
         let known = problems
             .iter_mut()
             .find(|problem| problem.code == stop.code && problem.message == message);
+        let on_the_disc = of_the_disc.as_ref().is_none_or(|all| all.contains(stop));
         match known {
-            Some(problem) => problem.severity = Severity::Error,
-            None => problems.push(error(stop.code, message)),
+            Some(problem) if on_the_disc => problem.severity = Severity::Error,
+            Some(_) => {}
+            None if on_the_disc => problems.push(error(stop.code, message)),
+            None => problems.push(warning(stop.code, message)),
         }
     }
 
     problems
 }
 
-/// Returns the estimated disc usage for a project.
+/// Says which items are left off the disc, in place of that nothing leads to them.
+fn say_left_off(left: &[disccraft_dvd::LeftOff], problems: &mut Vec<Problem>) {
+    for left in left {
+        let item = match left.item {
+            StopItem::Timeline(id) => format!("timeline {}", id.0),
+            StopItem::Slideshow(id) => format!("slideshow {id}"),
+            StopItem::Menu(id) => format!("menu {}", id.0),
+            StopItem::Disc | StopItem::Asset(_) => continue,
+        };
+        let orphan = format!("{item} is unreachable");
+        problems.retain(|problem| problem.message != orphan);
+        problems.push(warning(
+            "leftOff",
+            format!(
+                "{item} is left off the disc: nothing leads to it, and it would stop the build"
+            ),
+        ));
+    }
+}
+
+/// Returns the estimated disc usage for a project (M6.1143: without what the build leaves off).
 pub fn usage(project: &Project) -> Result<Estimate, String> {
-    // Button transitions are titles on the disc too.
-    let expanded = project
-        .with_transitions_expanded()
-        .and_then(|expanded| expanded.with_located_transcodes())
+    let expanded = disccraft_dvd::of_the_disc(project)
+        .map(|(expanded, _)| expanded)
         .map_err(|err| err.to_string())?;
     disccraft_dvd::estimate(&expanded).map_err(|err| err.to_string())
 }
@@ -244,6 +283,71 @@ mod tests {
         assert!(!errors(&project).iter().any(|code| code == "tooManyTitles"));
         project.settings.kind = DiscKind::Dvd;
         assert!(errors(&project).iter().any(|code| code == "tooManyTitles"));
+        Ok(())
+    }
+
+    /// M6.1143: an item nothing leads to that would stop the build is left off the disc: a warning that names it, for the
+    /// errors there were; led to, it stops the build as before.
+    #[test]
+    fn what_is_left_off_the_disc_is_only_warned_about() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("check-left-off")?;
+        let video = dir.join("film.m2v");
+        let frame = disccraft_mpeg2venc::rgb_to_frame420(720, 480, &vec![128; 720 * 480 * 3])?;
+        let options = disccraft_mpeg2venc::StillOptions {
+            standard: disccraft_mpeg2venc::Standard::Ntsc,
+            max_bytes: 200_000,
+            wide: false,
+        };
+        std::fs::write(&video, disccraft_mpeg2venc::encode_still(&frame, &options)?)?;
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            let mut project = Project::default();
+            project.settings.kind = kind;
+            let film = project.add_asset(&video)?;
+            let film = project.add_timeline(film, None)?;
+            project.settings.first_play = Link::Timeline {
+                id: film,
+                chapter: 0,
+            };
+            // (The first menu is where the Title button goes when it is set to none.)
+            let main = project.add_menu(None)?;
+            let play = project.settings.first_play.clone();
+            let _ = project.add_button(main, "Play".to_owned(), None, play)?;
+            let show = project.add_slideshow(None)?;
+            let bare = project.add_menu(None)?;
+            let of = |project: &Project, severity: Severity| -> Vec<Problem> {
+                let all = check_project(project).into_iter();
+                all.filter(|problem| problem.severity == severity).collect()
+            };
+            let errors = of(&project, Severity::Error);
+            assert!(errors.is_empty(), "{kind:?} {errors:?}");
+            let warnings = of(&project, Severity::Warning);
+            let left: Vec<&str> = warnings
+                .iter()
+                .filter(|problem| problem.code == "leftOff")
+                .map(|problem| problem.message.as_str())
+                .collect();
+            let why = "is left off the disc: nothing leads to it, and it would stop the build";
+            let expected = [
+                format!("slideshow {show} {why}"),
+                format!("menu {} {why}", bare.0),
+            ];
+            assert_eq!(left, expected, "{kind:?}");
+            let orphan = format!("menu {} is unreachable", bare.0);
+            assert!(!warnings.iter().any(|problem| problem.message == orphan));
+
+            let end = Link::Menu {
+                id: bare,
+                button: None,
+            };
+            project.timeline_mut(film).ok_or("film")?.end_action = end;
+            let errors = of(&project, Severity::Error);
+            assert!(
+                errors
+                    .iter()
+                    .any(|problem| problem.code == "menuWithoutButtons"),
+                "{kind:?} {errors:?}"
+            );
+        }
         Ok(())
     }
 

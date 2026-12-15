@@ -346,6 +346,17 @@ theme	Appearance	外観
 	Distribute	分布
 	Divide	除算
 	Dock Panel	パネルをドッキング
+@id	dock.auto_collapse	アイコンパネルを自動で折りたたむ
+@id	dock.close_group	タブグループを閉じる
+@id	dock.close_others	グループ内の他のパネルを閉じる
+@id	dock.collapse_to_icons	アイコンに折りたたむ
+@id	dock.float_group	タブグループのドッキングを解除
+@id	dock.float_panel	パネルのドッキングを解除
+@id	dock.move_group_to	グループの移動先…
+@id	dock.move_panel_to	パネルの移動先…
+@id	dock.step_group_down	グループを下へ移動
+@id	dock.step_group_up	グループを上へ移動
+@id	dock.toggle_maximize	パネルを最大化
 	Document	文書
 	Document Title	文書タイトル
 	Documents	ドキュメント
@@ -702,6 +713,9 @@ theme	Appearance	外観
 	Medium Dots	中程度の点
 	Medium Gray	ミディアムグレー
 	Medium Lines	中程度の線
+@id	menu.panelAutoCollapse	アイコンパネルを自動で折りたたむ
+@id	menu.panelCollapseToIcons	アイコンに折りたたむ
+@id	menu.panelMoveTo	パネルの移動先
 	Merge	結合
 	Merge Cells	セルの結合
 	Merge Layers	レイヤーを統合

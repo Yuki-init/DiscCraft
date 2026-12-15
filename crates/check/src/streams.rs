@@ -44,6 +44,8 @@ pub(crate) fn check(project: &Project, problems: &mut Vec<Problem>) {
         );
         warning("bdLongGop", text)
     }));
+    let paces = disccraft_dvd::pace_misfits(project).into_iter();
+    problems.extend(paces.map(|misfit| warning("picturesLeftOut", misfit.message())));
     // (What cannot be in time stops the build: M6.1031.)
     let over = disccraft_dvd::clips_over_room(project).into_iter();
     let over = over.filter(|over| over.over != disccraft_dvd::OverRoom::AsItIs);

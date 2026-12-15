@@ -152,6 +152,7 @@ pub(crate) fn safe_area_button(ui: &mut Ui, rect: egui::Rect, shown: &mut bool) 
             ui.scope_id().with("monitor_safe_areas"),
             egui::Sense::click(),
         )
+        .named(tl!("Show / Hide Safe Areas"), (true, *shown))
         .tip(tl!("Show / Hide Safe Areas"));
     if response.clicked() {
         *shown = !*shown;
@@ -311,6 +312,7 @@ impl DiscCraftApp {
                                     ui.scope_id().with("monitor_subtitle"),
                                     egui::Sense::click(),
                                 )
+                                .named(tl!("Subtitle"), (true, false))
                                 .tip(tl!("Double-click to change the subtitle's text"));
                             if response.double_clicked() {
                                 let seconds = crate::timeline_view::playhead_seconds(ui.ctx(), id);
@@ -609,7 +611,12 @@ impl DiscCraftApp {
     /// 隠し PGC を除けばこの対応で戻る。
     pub(crate) fn menu_for_pgcn(&self, pgcn: u16) -> Option<disccraft_project::MenuId> {
         let index = usize::from(pgcn).checked_sub(1)?;
-        self.session.project.menus.keys().nth(index).copied()
+        self.previewed().menus.keys().nth(index).copied()
+    }
+
+    /// The project as the disc in the preview has it (M6.1168), which the numbers of its menus and titles go by.
+    pub(crate) fn previewed(&self) -> &disccraft_project::Project {
+        self.session.previewed().unwrap_or(&self.session.project)
     }
 
     fn remote_controls(&mut self, ui: &mut Ui) {
@@ -637,13 +644,14 @@ impl DiscCraftApp {
             self.send_remote(RemoteKey::Popup);
         }
         ui.divider();
-        for (text, key) in [
-            ("←", RemoteKey::Left),
-            ("↑", RemoteKey::Up),
-            ("↓", RemoteKey::Down),
-            ("→", RemoteKey::Right),
+        for (text, name, key) in [
+            ("←", tl!("Left"), RemoteKey::Left),
+            ("↑", tl!("Up"), RemoteKey::Up),
+            ("↓", tl!("Down"), RemoteKey::Down),
+            ("→", tl!("Right"), RemoteKey::Right),
         ] {
-            if ui.push_button(text).clicked() {
+            let state = (ui.is_enabled(), false);
+            if ui.push_button(text).named(name, state).clicked() {
                 self.send_remote(key);
             }
         }
@@ -769,73 +777,30 @@ impl DiscCraftApp {
         }
     }
 
-    /// Encore の「ここからプレビューする」: ビルドせずに、プロジェクトプレビューの窓をそのメニュー / タイトルから開く（メニューは VMGM の PGCN、
-    /// タイトルはタイムラインの順、そのあとにスライドショー。ビルドと同じ数え方）。
+    /// Encore の「ここからプレビューする」: ビルドせずに、プロジェクトプレビューの窓をそのメニュー / タイトルから開く（M6.1168:
+    /// ディスクに入らない項目からでも開ける）。
     pub(crate) fn preview_from(&mut self, selection: Selection) {
-        let project = &self.session.project;
-        let mut params = serde_json::Map::new();
-        match selection {
-            Selection::Menu(id) => {
-                let Some(index) = project.menus.keys().position(|key| *key == id) else {
-                    return;
-                };
-                let _ = params.insert("menu".to_owned(), Value::from(index.saturating_add(1)));
-            }
+        let start = match selection {
+            Selection::Menu(id) => json!({ "from": { "menu": id.0 } }),
             Selection::Timeline(id) => {
-                let Some(index) = project.timelines.keys().position(|key| *key == id) else {
-                    return;
-                };
                 let chapter = self
                     .chapter_focus
                     .filter(|(timeline, _)| *timeline == id)
                     .map_or(1, |(_, chapter)| chapter.saturating_add(1));
-                let _ = params.insert("title".to_owned(), Value::from(index.saturating_add(1)));
-                let _ = params.insert("chapter".to_owned(), Value::from(chapter));
+                json!({ "from": { "timeline": id.0 }, "chapter": chapter })
             }
-            Selection::Slideshow(id) => {
-                let Some(index) = project.slideshows.keys().position(|key| *key == id) else {
-                    return;
-                };
-                let title = project
-                    .timelines
-                    .len()
-                    .saturating_add(index)
-                    .saturating_add(1);
-                let _ = params.insert("title".to_owned(), Value::from(title));
-            }
-            // チャプター再生リストはタイムラインとスライドショーの後ろの題。
-            Selection::ChapterPlaylist(id) => {
-                let Some(index) = project.chapter_playlists.keys().position(|key| *key == id)
-                else {
-                    return;
-                };
-                let title = project
-                    .timelines
-                    .len()
-                    .saturating_add(project.slideshows.len())
-                    .saturating_add(index)
-                    .saturating_add(1);
-                let _ = params.insert("title".to_owned(), Value::from(title));
-            }
-            _ => {}
-        }
-        self.open_project_preview(Value::Object(params));
+            Selection::Slideshow(id) => json!({ "from": { "slideshow": id } }),
+            Selection::ChapterPlaylist(id) => json!({ "from": { "chapterPlaylist": id } }),
+            _ => json!({}),
+        };
+        self.open_project_preview(start);
     }
 
     /// Encore の「ここからプレビューする」をメニューのタブのボタンで（M6.338）: そのメニューを、そのボタンを選んだ
     /// 状態から。
     pub(crate) fn preview_from_button(&mut self, menu: disccraft_project::MenuId, index: usize) {
-        let Some(pgcn) = self
-            .session
-            .project
-            .menus
-            .keys()
-            .position(|key| *key == menu)
-        else {
-            return;
-        };
         self.open_project_preview(json!({
-            "menu": pgcn.saturating_add(1),
+            "from": { "menu": menu.0 },
             "button": index.saturating_add(1),
         }));
     }
@@ -1150,6 +1115,7 @@ mod tests {
             total_bytes: 0,
             seconds: 0.0,
             layer_break: None,
+            left_off: Vec::new(),
         };
         let iso = dir.join("disc.iso");
         std::fs::write(&iso, b"x").unwrap();

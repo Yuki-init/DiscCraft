@@ -1,5 +1,9 @@
 DiscCraft, Copyright (c) DiscCraft contributors, licensed under MIT OR Apache-2.0.
 
+This file names what DiscCraft takes from the Crafting Apps and what is in its programs that is not a crate of its own. The
+licenses of all the Rust crates in the programs are in THIRD-PARTY-LICENSES.txt, which every package has beside this file
+(`cargo xtask licenses` makes it).
+
 This product includes software from FilmCraft (https://github.com/storytold/filmcraft), Copyright (c) 2026 ArtCraft Team and the FilmCraft contributors, licensed under the MIT License or the Apache License 2.0, at your option.
 
 The following FilmCraft crates are used:
@@ -16,6 +20,8 @@ filmcraft-project
 filmcraft-format
 
 Pinned revision: c0c4393039035ed32e6958f80c0b468806ae6c95
+EffectCraft (below) pulls in FilmCraft's crates at its own revision, e7345f6e04a9bb921c2613a6aa92d162edf39b3b,
+filmcraft-interchange and filmcraft-cfb among them.
 
 Source files ported from FilmCraft (same license; ported at da535c18433dbe046553733b0ab08ce9bd736a51, unchanged in
 FilmCraft up to a9429d82d2e5b87539eb38926d5fc0f2ddcd7724):
@@ -42,7 +48,7 @@ the check's result window shows)
 
 This product includes software from PhotoCraft (https://github.com/storytold/photocraft), licensed under the MIT License or the Apache License 2.0, at your option.
 Crates used: photocraft-io, photocraft-doc, photocraft-compose, photocraft-geom, photocraft-raster, photocraft-algo, photocraft-text.
-Pinned revision: 892970771c8b07b26d0aac62b40eadcff07bed2e
+Pinned revision: 86c5a87da9730abcc08ec4a1f1428e8b72124aa5
 
 This product includes software from EffectCraft (https://github.com/storytold/effectcraft), licensed under the MIT License or the Apache License 2.0, at your option.
 Crates used: effectcraft-engine, effectcraft-host (and, through them, EffectCraft's project, render, media and export crates).
@@ -72,7 +78,7 @@ craft-automation (the control channel of `disccraft --control`
 the Crafting Apps share: its loopback server and sign-in, its UI-thread channel and its synthetic input, and the client of
 `disccraft-cli mcp --bridge`; the same revision), craft-sniff (an imported file's kind from its first
 bytes; the same revision), craft-image-codecs and craft-cms (photos with a colour profile of their own, HEIC and AVIF
-pictures; revision f8b06067d2eaad5253971e5210f02a0081750147, the one PhotoCraft uses; HEIC through the heic-rs crate,
+pictures; revision a7dccb62a08887643d84b1e85b37834d6ffc2de0, the one PhotoCraft uses; HEIC through the heic-rs crate,
 licensed under the MIT License or the Apache License 2.0), craft-settings (the settings file, config.toml, as the Crafting Apps keep theirs; the
 same revision), craft-dialogs (native file dialogs that never hold up a frame; the same
 revision), craft-update (Help > Check for Updates...: finding, downloading and installing a newer release; the
@@ -98,11 +104,20 @@ h264-scan and h264-onepass), H.264 decoding that starts at any I picture and goe
 author of craft-libs pull request #1957), and fixes to its media readers: program streams with bytes between their
 packets (craft-libs pull request #7300), fragmented MP4 files cut short (craft-libs pull request #7302), and transport
 streams whose PES headers go on in the next packet or that hold only a later one of their programs. Its vendored Hayro crates (with the vello and
-linesweeper crates they draw with) are patched to revision f8b06067d2eaad5253971e5210f02a0081750147 (the one PhotoCraft uses) in Cargo.toml.
+linesweeper crates they draw with) are patched to revision a7dccb62a08887643d84b1e85b37834d6ffc2de0 (the one PhotoCraft uses) in Cargo.toml.
+
+craft-develop, a craft-libs crate PhotoCraft develops camera raw photos with, holds data derived from rawtoaces-data
+(https://github.com/AcademySoftwareFoundation/rawtoaces-data, version 1.1.0) by the Academy Software Foundation and its
+contributors: spectral sensitivities of cameras, training reflectances and a list of camera names, licensed under the
+Apache License 2.0, and the CIE 1931 colour-matching functions, licensed under CC-BY-4.0
+(https://creativecommons.org/licenses/by/4.0/).
 
 craft-audio decodes FLAC files, and FilmCraft's media reader some compressed audio, with symphonia
 (https://github.com/pdeljanov/Symphonia), licensed under the Mozilla Public License 2.0 and used unmodified; its source
 is at that address and on crates.io.
+
+The option-ext crate (https://github.com/soc/option-ext), with which the folders of the user's settings are found, is
+licensed under the Mozilla Public License 2.0 and used unmodified; its source is at that address and on crates.io.
 
 The Linux AppImage and .tar.gz carry Ubuntu's libwayland-egl.so.1, unmodified (from Wayland,
 https://gitlab.freedesktop.org/wayland/wayland), in the folder lib beside the programs, for systems without it; the notice
@@ -766,6 +781,346 @@ like) is read from the operating system and is not included.
   DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
   FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
   OTHER DEALINGS IN THE FONT SOFTWARE.
+
+The Craft crates above also put themes, icons, fonts and tables by others into the programs. Their licences follow the
+list. "Both programs" are disccraft and disccraft-cli; the rest is in disccraft only.
+
+  Themes (craft-theme's own theme files, which take their colours from these; each under the MIT License):
+    Nord             the Nord palette, https://github.com/nordtheme/nord
+                     Copyright (c) 2016-present Sven Greb <development@svengreb.de> (https://www.svengreb.de)
+    One Dark         Atom's One Dark UI and syntax themes, https://github.com/atom/atom
+                     Copyright (c) 2014 GitHub Inc. (one-dark-ui)
+                     Copyright (c) 2016 GitHub Inc. (one-dark-syntax)
+    Gruvbox          the Gruvbox palette, https://github.com/morhetz/gruvbox
+                     Copyright (c) Pavel Pertsev
+    Solarized Light  the Solarized palette, https://github.com/altercation/solarized
+                     Copyright (c) 2011 Ethan Schoonover
+    Tokyo Night      the Tokyo Night theme, https://github.com/enkia/tokyo-night-vscode-theme
+                     Copyright (c) 2018-present Enkia
+
+  Icons (craft-ui-contract's icon sets):
+    Lucide 1.63.0, https://github.com/lucide-icons/lucide, under the ISC License
+                     Copyright (c) 2026 Lucide Icons and Contributors
+                     Its icons that come from Feather (https://github.com/feathericons/feather) are under the MIT License;
+                     they are named below
+                     Copyright (c) 2013-present Cole Bemis
+    Phosphor 2.0.8, https://github.com/phosphor-icons/core, under the MIT License; the set also holds icons the Craft
+                     apps drew for it in its style, under their own licence, MIT OR Apache-2.0
+                     Copyright (c) 2023 Phosphor Icons
+    IBM Carbon 11.119.0, https://github.com/carbon-design-system/carbon, under the Apache License, Version 2.0 (its text
+                     is in LICENSE-APACHE beside this file)
+                     Copyright 2015 IBM Corp.
+    Tabler Icons 3.50.0, https://github.com/tabler/tabler-icons, under the MIT License
+                     Copyright (c) 2020-2026 Paweł Kuna
+
+  Fonts of FilmCraft's and EffectCraft's text crates (both programs), under the SIL Open Font License, Version 1.1 (its text
+  is above):
+    Inter            Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
+    Noto Serif       Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)
+    JetBrains Mono   Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
+
+  Fonts of the interface toolkit (egui's epaint_default_fonts 0.37.0, https://github.com/storytold/egui):
+    Ubuntu Light     under the Ubuntu Font Licence 1.0
+                     Copyright 2011 Canonical Ltd.  Licensed under the Ubuntu Font Licence 1.0
+    Hack             https://github.com/source-foundry/Hack, under the MIT License and the Bitstream Vera License
+                     The work in the Hack project is Copyright 2018 Source Foundry Authors and licensed under the MIT
+                     License
+                     The work in the DejaVu project was committed to the public domain.
+                     Bitstream Vera Sans Mono Copyright 2003 Bitstream Inc. and licensed under the Bitstream Vera License
+                     with Reserved Font Names "Bitstream" and "Vera"
+    egui-icons       five glyphs of emoji-icon-font (https://github.com/jslegers/emoji-icon-font), under the MIT License
+                     Copyright (c) 2014 John Slegers
+
+  What craft-pdf draws PDF pages with (both programs), through the Hayro crates:
+    Foxit's fonts for the 14 standard PDF fonts, as in PDFium, under the BSD 3-Clause License
+                     Copyright 2014 PDFium Authors. All rights reserved.
+    Adobe's CMap tables (character codes of Chinese, Japanese and Korean text), under the BSD 3-Clause License
+                     Copyright 1990-2023 Adobe. All rights reserved.
+    CGATS001Compat-v2-micro, a colour profile by Clinton Ingram (https://github.com/saucecontrol/Compact-ICC-Profiles),
+                     dedicated to the public domain under CC0 1.0
+
+  Tables and code:
+    Unicode's character and locale data (CLDR 48.2.1), in the icu crates of ICU4X (https://github.com/unicode-org/icu4x),
+                     craft-i18n's number formats and the unicode-normalization and unicode-properties crates, under the
+                     Unicode License V3 (both programs)
+    The X11 colour names an XPM picture can use, after rgb.txt of the X.Org Foundation and the X11 contributors
+                     (https://gitlab.freedesktop.org/xorg/app/rgb), under the MIT License (both programs)
+    craft-audio's Apple Lossless decoder, translated to Rust and changed from Apple's reference implementation
+                     (https://github.com/macosforge/alac), under the Apache License, Version 2.0 (its text is in
+                     LICENSE-APACHE beside this file) (both programs)
+                     Copyright (c) 2011 Apple Inc.
+    jpeg-encoder 0.7.1 (https://crates.io/crates/jpeg-encoder), which writes JPEG pictures, under the MIT License (both
+                     programs)
+                     Copyright (c) 2021 Volker Ströbel <volkerstroebel@mysurdity.de>
+                     This software is based in part on the work of the Independent JPEG Group:
+                     Copyright (C) 1991-2020, Thomas G. Lane, Guido Vollbeding. All Rights Reserved.
+                     libjpeg-turbo Modifications: Copyright (C) 2015, 2020, D. R. Commander.
+
+  The MIT License, for everything in this list that names it:
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+  documentation files (the "Software"), to deal in the Software without restriction, including without limitation
+  the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
+  to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or substantial portions of
+  the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+  THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+  CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+  IN THE SOFTWARE.
+
+  The ISC License, for Lucide:
+
+  Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby
+  granted, provided that the above copyright notice and this permission notice appear in all copies.
+
+  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING
+  ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL,
+  DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+  WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE
+  USE OR PERFORMANCE OF THIS SOFTWARE.
+
+  Lucide's icons that come from Feather:
+
+  airplay, alert-circle, alert-octagon, alert-triangle, aperture, arrow-down-circle, arrow-down-left,
+  arrow-down-right, arrow-down, arrow-left-circle, arrow-left, arrow-right-circle, arrow-right, arrow-up-circle,
+  arrow-up-left, arrow-up-right, arrow-up, at-sign, calendar, cast, check, chevron-down, chevron-left,
+  chevron-right, chevron-up, chevrons-down, chevrons-left, chevrons-right, chevrons-up, circle, clipboard, clock,
+  code, columns, command, compass, corner-down-left, corner-down-right, corner-left-down, corner-left-up,
+  corner-right-down, corner-right-up, corner-up-left, corner-up-right, crosshair, database, divide-circle,
+  divide-square, dollar-sign, download, external-link, feather, frown, hash, headphones, help-circle, info, italic,
+  key, layout, life-buoy, link-2, link, loader, lock, log-in, log-out, maximize, meh, minimize, minimize-2,
+  minus-circle, minus-square, minus, monitor, moon, more-horizontal, more-vertical, move, music, navigation-2,
+  navigation, octagon, pause-circle, percent, plus-circle, plus-square, plus, power, radio, rss, search, server,
+  share, shopping-bag, sidebar, smartphone, smile, square, table-2, tablet, target, terminal, trash-2, trash,
+  triangle, tv, type, upload, x-circle, x-octagon, x-square, x, zoom-in, zoom-out
+
+  The Bitstream Vera License, for Hack:
+
+  Copyright (c) 2003 by Bitstream, Inc. All Rights Reserved. Bitstream Vera is a trademark of Bitstream, Inc.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of the fonts accompanying this
+  license ("Fonts") and associated documentation files (the "Font Software"), to reproduce and distribute the Font
+  Software, including without limitation the rights to use, copy, merge, publish, distribute, and/or sell copies of
+  the Font Software, and to permit persons to whom the Font Software is furnished to do so, subject to the following
+  conditions:
+
+  The above copyright and trademark notices and this permission notice shall be included in all copies of one or
+  more of the Font Software typefaces.
+
+  The Font Software may be modified, altered, or added to, and in particular the designs of glyphs or characters in
+  the Fonts may be modified and additional glyphs or characters may be added to the Fonts, only if the fonts are
+  renamed to names not containing either the words "Bitstream" or the word "Vera".
+
+  This License becomes null and void to the extent applicable to Fonts or Font Software that has been modified and
+  is distributed under the "Bitstream Vera" names.
+
+  The Font Software may be sold as part of a larger software package but no copy of one or more of the Font Software
+  typefaces may be sold by itself.
+
+  THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+  TO ANY WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF COPYRIGHT, PATENT,
+  TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL BITSTREAM OR THE GNOME FOUNDATION BE LIABLE FOR ANY CLAIM, DAMAGES OR
+  OTHER LIABILITY, INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL DAMAGES, WHETHER IN AN
+  ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+  OTHER DEALINGS IN THE FONT SOFTWARE.
+
+  Except as contained in this notice, the names of Gnome, the Gnome Foundation, and Bitstream Inc., shall not be
+  used in advertising or otherwise to promote the sale, use or other dealings in this Font Software without prior
+  written authorization from the Gnome Foundation or Bitstream Inc., respectively. For further information, contact:
+  fonts at gnome dot org.
+
+  The Ubuntu Font Licence, for Ubuntu Light:
+
+  -------------------------------
+  UBUNTU FONT LICENCE Version 1.0
+  -------------------------------
+
+  PREAMBLE
+  This licence allows the licensed fonts to be used, studied, modified and
+  redistributed freely. The fonts, including any derivative works, can be
+  bundled, embedded, and redistributed provided the terms of this licence
+  are met. The fonts and derivatives, however, cannot be released under
+  any other licence. The requirement for fonts to remain under this
+  licence does not require any document created using the fonts or their
+  derivatives to be published under this licence, as long as the primary
+  purpose of the document is not to be a vehicle for the distribution of
+  the fonts.
+
+  DEFINITIONS
+  "Font Software" refers to the set of files released by the Copyright
+  Holder(s) under this licence and clearly marked as such. This may
+  include source files, build scripts and documentation.
+
+  "Original Version" refers to the collection of Font Software components
+  as received under this licence.
+
+  "Modified Version" refers to any derivative made by adding to, deleting,
+  or substituting -- in part or in whole -- any of the components of the
+  Original Version, by changing formats or by porting the Font Software to
+  a new environment.
+
+  "Copyright Holder(s)" refers to all individuals and companies who have a
+  copyright ownership of the Font Software.
+
+  "Substantially Changed" refers to Modified Versions which can be easily
+  identified as dissimilar to the Font Software by users of the Font
+  Software comparing the Original Version with the Modified Version.
+
+  To "Propagate" a work means to do anything with it that, without
+  permission, would make you directly or secondarily liable for
+  infringement under applicable copyright law, except executing it on a
+  computer or modifying a private copy. Propagation includes copying,
+  distribution (with or without modification and with or without charging
+  a redistribution fee), making available to the public, and in some
+  countries other activities as well.
+
+  PERMISSION & CONDITIONS
+  This licence does not grant any rights under trademark law and all such
+  rights are reserved.
+
+  Permission is hereby granted, free of charge, to any person obtaining a
+  copy of the Font Software, to propagate the Font Software, subject to
+  the below conditions:
+
+  1) Each copy of the Font Software must contain the above copyright
+  notice and this licence. These can be included either as stand-alone
+  text files, human-readable headers or in the appropriate machine-
+  readable metadata fields within text or binary files as long as those
+  fields can be easily viewed by the user.
+
+  2) The font name complies with the following:
+  (a) The Original Version must retain its name, unmodified.
+  (b) Modified Versions which are Substantially Changed must be renamed to
+  avoid use of the name of the Original Version or similar names entirely.
+  (c) Modified Versions which are not Substantially Changed must be
+  renamed to both (i) retain the name of the Original Version and (ii) add
+  additional naming elements to distinguish the Modified Version from the
+  Original Version. The name of such Modified Versions must be the name of
+  the Original Version, with "derivative X" where X represents the name of
+  the new work, appended to that name.
+
+  3) The name(s) of the Copyright Holder(s) and any contributor to the
+  Font Software shall not be used to promote, endorse or advertise any
+  Modified Version, except (i) as required by this licence, (ii) to
+  acknowledge the contribution(s) of the Copyright Holder(s) or (iii) with
+  their explicit written permission.
+
+  4) The Font Software, modified or unmodified, in part or in whole, must
+  be distributed entirely under this licence, and must not be distributed
+  under any other licence. The requirement for fonts to remain under this
+  licence does not affect any document created using the Font Software,
+  except any version of the Font Software extracted from a document
+  created using the Font Software may only be distributed under this
+  licence.
+
+  TERMINATION
+  This licence becomes null and void if any of the above conditions are
+  not met.
+
+  DISCLAIMER
+  THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+  EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+  COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+  COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+  INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+  DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+  FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM OTHER
+  DEALINGS IN THE FONT SOFTWARE.
+
+  The BSD 3-Clause License, for Foxit's fonts:
+
+  Copyright 2014 PDFium Authors. All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+  following conditions are met:
+
+  * Redistributions of source code must retain the above copyright notice, this list of conditions and the following
+  disclaimer.
+
+  * Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the
+  following disclaimer in the documentation and/or other materials provided with the distribution.
+
+  * Neither the name of Google Inc. nor the names of its contributors may be used to endorse or promote products
+  derived from this software without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+  INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+  DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+  SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+  SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
+  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+  The BSD 3-Clause License, for Adobe's CMap tables:
+
+  Copyright 1990-2023 Adobe. All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+  following conditions are met:
+
+  Redistributions of source code must retain the above copyright notice, this list of conditions and the following
+  disclaimer.
+
+  Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the
+  following disclaimer in the documentation and/or other materials provided with the distribution.
+
+  Neither the name of Adobe nor the names of its contributors may be used to endorse or promote products derived
+  from this software without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+  INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+  DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+  SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+  SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+  WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE
+  USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+  The Unicode License V3, for Unicode's data and ICU4X:
+
+  UNICODE LICENSE V3
+
+  COPYRIGHT AND PERMISSION NOTICE
+
+  Copyright © 2020-2024 Unicode, Inc.
+
+  NOTICE TO USER: Carefully read the following legal agreement. BY DOWNLOADING, INSTALLING, COPYING OR OTHERWISE
+  USING DATA FILES, AND/OR SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE TERMS AND
+  CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA
+  FILES OR SOFTWARE.
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of data files and any associated
+  documentation (the "Data Files") or software and any associated documentation (the "Software") to deal in the Data
+  Files or Software without restriction, including without limitation the rights to use, copy, modify, merge,
+  publish, distribute, and/or sell copies of the Data Files or Software, and to permit persons to whom the Data
+  Files or Software are furnished to do so, provided that either (a) this copyright and permission notice appear
+  with all copies of the Data Files or Software, or (b) this copyright and permission notice appear in associated
+  Documentation.
+
+  THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+  NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF THIRD
+  PARTY RIGHTS.
+
+  IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL
+  INDIRECT OR CONSEQUENTIAL DAMAGES, OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER
+  IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+  PERFORMANCE OF THE DATA FILES OR SOFTWARE.
+
+  Except as contained in this notice, the name of a copyright holder shall not be used in advertising or otherwise
+  to promote the sale, use or other dealings in these Data Files or Software without prior written authorization of
+  the copyright holder.
+
+  SPDX-License-Identifier: Unicode-3.0
+
+  Portions of ICU4X may have been adapted from ICU4C and/or ICU4J. ICU 1.8.1 to ICU 57.1 © 1995-2016 International
+  Business Machines Corporation and others.
+
+  The same licence of the unicode-normalization and unicode-properties crates says Copyright © 1991-2023 Unicode, Inc. and
+  Copyright © 1991-2026 Unicode, Inc.
 
 This product includes translations from craft-i18n (https://github.com/storytold/craft-i18n), the Crafting Apps' shared
 interface catalogs, licensed under the MIT License or the Apache License 2.0, at your option:

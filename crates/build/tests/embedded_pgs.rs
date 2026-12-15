@@ -187,6 +187,24 @@ fn an_mkvs_pgs_comes_out_as_the_sup_ffmpeg_takes_out() {
         "the same segments at the same times"
     );
 
+    // M6.1128: the Blu-ray's clip itself has the same ones: the same segments, each at its time. (ffmpeg gave them all the
+    // time of their display set; the Blu-ray has the others of a set a little before the first.)
+    let embedded = disccraft_transcode::embedded_subtitles(&clip);
+    assert_eq!(embedded.len(), 1, "{embedded:?}");
+    assert_eq!(embedded[0].format, disccraft_transcode::EmbeddedFormat::Pgs);
+    assert_eq!(disccraft_transcode::unusable_subtitles(&clip), []);
+    let clips = disccraft_transcode::extract_embedded_subtitle(&clip, 0, &dir.join("out")).unwrap();
+    let of_clip = segments(&std::fs::read(&clips).unwrap());
+    let bytes = |all: &[(u32, Vec<u8>)]| -> Vec<Vec<u8>> {
+        all.iter().map(|(_, bytes)| bytes.clone()).collect()
+    };
+    assert_eq!(bytes(&of_clip), bytes(&reference_segments));
+    let shown = |all: &[(u32, Vec<u8>)]| -> Vec<u32> {
+        let first = all.iter().filter(|(_, bytes)| bytes[0] == 0x16);
+        first.map(|(time, _)| *time / 90).collect()
+    };
+    assert_eq!(shown(&of_clip), shown(&reference_segments));
+
     // A Blu-ray built with the .sup taken out carries the subtitles.
     let again = bluray_with(&mkv, &ours, &dir.join("second"));
     let probe = Command::new(&ffprobe)

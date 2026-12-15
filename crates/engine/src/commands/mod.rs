@@ -5,8 +5,10 @@ use std::sync::LazyLock;
 mod arrange;
 mod asset;
 mod bluray;
+pub(crate) use bluray::bluray_folder;
 pub use bluray::{NO_DOLBY_DIGITAL, NOT_IN_CLIP, take_bluray_subtitle};
 mod bluray_menu;
+mod bluray_rounds;
 mod bluray_streams;
 pub(crate) use bluray_streams::Streams as BlurayStreams;
 mod build;
@@ -31,8 +33,9 @@ pub(crate) use preview::Preview;
 mod project;
 mod source_subtitles;
 mod subtitle;
+pub(crate) use subtitle::image_script_cues;
 mod timeline;
-pub(crate) use timeline::{close_up, file_frames};
+pub(crate) use timeline::{ClipPlace, clip_places, close_up, file_frames};
 
 static ALL: LazyLock<Box<[CommandSpec]>> = LazyLock::new(build_all);
 

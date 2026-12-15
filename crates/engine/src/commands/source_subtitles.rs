@@ -26,7 +26,7 @@ const MS: i64 = 254_016_000;
 /// M6.1041: a subtitle track inside a video that the timeline did not get: it was left out, and nothing was said.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct LeftOutSubtitle {
-    /// What it is: `text`, `PGS`, `VobSub`, or (those that are not read) `DVB`, `ARIB`, `teletext`, ...
+    /// What it is: `text`, `PGS`, `VobSub`, or (those that are not read) `WebVTT`, `CEA-608`, ...
     format: String,
     /// The language the file names for it: as a track holds it (`de`), or as written when it is none of those.
     language: Option<String>,
@@ -82,6 +82,11 @@ impl LeftOutSubtitle {
     }
 }
 
+/// A command's field for the characters of the subtitles that have no text (M6.1126): `unreadCharacters`, when there are any.
+pub(super) fn unread_characters(count: usize) -> Option<(&'static str, Value)> {
+    (count > 0).then(|| ("unreadCharacters", Value::from(count)))
+}
+
 /// A language as a track holds it, when it is one of those.
 fn code_of(written: &str) -> String {
     disccraft_bdmv::iso639_1(written)
@@ -103,6 +108,8 @@ struct Found {
     format: EmbeddedFormat,
     forced: bool,
     language: Option<&'static str>,
+    /// The PID of its stream in the first one's file, a transport stream.
+    pid: Option<u16>,
     /// The clips that have it (by their place on the timeline), and the number of its stream in each one's file.
     clips: Vec<(usize, usize)>,
 }
@@ -134,6 +141,7 @@ pub(super) fn run_import_source_subtitles(session: &mut Session, params: &Value)
     let mut taken = TakenOut {
         folder: std::path::absolute(&folder).unwrap_or(folder),
         files: BTreeMap::new(),
+        unread_characters: 0,
     };
     let english = |track: &Found| track.language.is_none_or(|language| language == "en");
     // English on every track counts as the files saying nothing, as for the sound streams.
@@ -151,6 +159,13 @@ pub(super) fn run_import_source_subtitles(session: &mut Session, params: &Value)
         why,
     };
     for track in &found {
+        if track
+            .pid
+            .is_some_and(|pid| is_from_the_disc(session, timeline, pid))
+        {
+            there += 1;
+            continue;
+        }
         let Some((asset, spans, parts)) =
             lay_out(session, timeline, (&places, &files), track, &mut taken)
         else {
@@ -260,6 +275,7 @@ pub(super) fn run_import_source_subtitles(session: &mut Session, params: &Value)
     if !left_out.is_empty() {
         answer.push(LeftOutSubtitle::field(&left_out));
     }
+    answer.extend(unread_characters(taken.unread_characters));
     Ok(object(&answer))
 }
 
@@ -305,25 +321,46 @@ fn tracks_of(files: &[Option<PathBuf>]) -> Vec<Found> {
             format: one.format,
             forced: one.forced,
             language: language(one),
+            pid: one.pid,
             clips: vec![(clip, one.stream)],
         }));
     }
     tracks
 }
 
+/// M6.1128: whether the timeline has the subtitles of the stream `pid` from the import of its Blu-ray ([`super::bluray`]),
+/// which took them out of the parts that are played, into a file named after the stream.
+fn is_from_the_disc(session: &Session, timeline: TimelineId, pid: u16) -> bool {
+    let of_stream = format!("{pid:04x}");
+    let tracks = session.project.timeline(timeline).map(|at| &at.subtitles);
+    tracks.into_iter().flatten().any(|track| {
+        let asset = session.project.assets.get(&track.asset);
+        let file = asset.map(|asset| Path::new(&asset.path));
+        let is_pictures = file
+            .and_then(Path::extension)
+            .is_some_and(|end| end == "sup");
+        let name = file
+            .and_then(Path::file_stem)
+            .and_then(|name| name.to_str());
+        is_pictures && name.and_then(|name| name.rsplit('.').nth(1)) == Some(of_stream.as_str())
+    })
+}
+
 /// The subtitles taken out of the video files, each once.
 struct TakenOut {
     folder: PathBuf,
     files: BTreeMap<(PathBuf, usize), Option<PathBuf>>,
+    /// How many of their characters have no text (M6.1126).
+    unread_characters: usize,
 }
 
 impl TakenOut {
     fn file(&mut self, video: &Path, stream: usize) -> Option<PathBuf> {
-        let folder = &self.folder;
+        let (folder, unread) = (&self.folder, &mut self.unread_characters);
         self.files
             .entry((video.to_path_buf(), stream))
             .or_insert_with(|| {
-                disccraft_transcode::extract_embedded_subtitle(video, stream, folder).ok()
+                disccraft_transcode::extract_counting_unknown(video, stream, folder, unread).ok()
             })
             .clone()
     }
@@ -531,7 +568,7 @@ fn joined(
             continue;
         }
         for (new, file) in files(&new).iter().zip(files(&path)) {
-            std::fs::rename(new, file).ok()?;
+            disccraft_project::finish_file(new, &file).ok()?;
         }
         return Some(path);
     }

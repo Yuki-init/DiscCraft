@@ -77,9 +77,10 @@ impl DiscCraftApp {
 
         if !modal && !bar_has_keys {
             self.workspace_keys(&ctx);
+            self.panel_step_keys(&ctx);
             if new_folder {
                 self.show_panel(Panel::Project);
-                self.create_folder(None);
+                self.create_folder(self.new_folder_place());
             }
         }
 
@@ -160,7 +161,7 @@ impl DiscCraftApp {
         let menus = vec![
             self.top_menu(commands, tl!("File"), MenuRole::File, Self::file_menu),
             self.top_menu(commands, tl!("Edit"), MenuRole::Edit, Self::edit_menu),
-            self.top_menu(commands, tl!("Object"), MenuRole::Other, Self::object_items),
+            self.top_menu(commands, tl!("Object"), MenuRole::Other, Self::object_menu),
             self.top_menu(commands, tl!("Menu"), MenuRole::Other, Self::menu_menu),
             self.top_menu(
                 commands,
@@ -384,7 +385,7 @@ impl DiscCraftApp {
             Selection::Slideshow(id) => Some(NodeId::Slideshow(id)),
             Selection::Playlist(id) => Some(NodeId::Playlist(id)),
             Selection::ChapterPlaylist(id) => Some(NodeId::ChapterPlaylist(id)),
-            Selection::Asset(_) | Selection::None => None,
+            Selection::Asset(_) | Selection::Folder(_) | Selection::None => None,
         }
     }
 
@@ -465,8 +466,14 @@ impl DiscCraftApp {
         m.action(Action::Duplicate, selected || item);
     }
 
-    /// オブジェクト ▸ アレンジ / 整列 / 均等配置（メニューバーとキャンバスの右クリックで共通）。
-    pub(crate) fn object_items(&self, m: &mut dyn MenuSink) {
+    /// The menu bar's Object menu.
+    fn object_menu(&self, m: &mut dyn MenuSink) {
+        self.object_items(m, Action::SpecifyLink.label());
+    }
+
+    /// オブジェクト ▸ アレンジ / 整列 / 均等配置（メニューバーとキャンバスの右クリックで共通）。`link` names the
+    /// Specify Link… row (the menu canvas says there when it sets the menu's end action, M6.1141).
+    pub(crate) fn object_items(&self, m: &mut dyn MenuSink, link: &str) {
         // Encore の並び: ボタンに変換 / オブジェクトに変換、それからアレンジ / 整列 / 均等配置。
         let target = self.edit_menu_target();
         let object_selected = target.is_some_and(|menu| {
@@ -509,7 +516,11 @@ impl DiscCraftApp {
         m.action(Action::ThreadText, threadable);
         m.action(Action::UnthreadText, threaded);
         m.separator();
-        m.action(Action::SpecifyLink, self.link_dialog_target().is_some());
+        m.action_as(
+            link,
+            Action::SpecifyLink,
+            self.link_dialog_target().is_some(),
+        );
         m.separator();
         m.action(Action::DropShadow, self.shadow_dialog_target().is_some());
         m.separator();
@@ -825,6 +836,7 @@ impl DiscCraftApp {
             Some(Panel::Project) => self.selection != Selection::None,
             Some(Panel::Menus) => matches!(self.selection, Selection::Menu(_)),
             Some(Panel::Timelines) => matches!(self.selection, Selection::Timeline(_)),
+            Some(Panel::SlideshowViewer) => self.slide_focus.is_some(),
             _ => false,
         };
         if in_list {
@@ -1269,6 +1281,12 @@ impl DiscCraftApp {
         if self.selection == Selection::None {
             return;
         }
+        // M6.1197: a folder is named in its row, as after its Rename… (Encore's help: "Select a folder in the Project
+        // panel, and then choose Edit > Rename").
+        if let Selection::Folder(folder) = self.selection {
+            self.rename_folder(folder);
+            return;
+        }
         self.show_panel(Panel::Properties);
         self.focus_rename = true;
     }
@@ -1432,7 +1450,8 @@ impl DiscCraftApp {
                 | Selection::ChapterPlaylist(_)
         );
         match self.active_panel {
-            Some(Panel::Project) if item => {
+            // M6.1197: a folder chosen there too.
+            Some(Panel::Project) if item || matches!(self.selection, Selection::Folder(_)) => {
                 self.remove_object(self.selection);
                 return;
             }
@@ -1446,6 +1465,14 @@ impl DiscCraftApp {
             }
             Some(Panel::Timelines) if matches!(self.selection, Selection::Timeline(_)) => {
                 self.remove_object(self.selection);
+                return;
+            }
+            // M6.1187: the slide chosen in the Slideshow Viewer (Delete took it from the viewer before the viewer saw
+            // the key).
+            Some(Panel::SlideshowViewer) if self.slide_focus.is_some() => {
+                if let Some((slideshow, index)) = self.slide_focus.take() {
+                    self.remove_slide(slideshow, index);
+                }
                 return;
             }
             _ => {}

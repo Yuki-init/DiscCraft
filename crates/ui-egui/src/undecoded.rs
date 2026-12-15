@@ -47,14 +47,26 @@ pub(crate) fn error_words(message: &str) -> String {
 }
 
 /// What to say of a command's `answer` about the sound of a video it put on a timeline: what was left out (M6.962), and
-/// what goes on the disc as it is (M6.1040); and about its subtitles that were left out (M6.1041).
+/// what goes on the disc as it is (M6.1040); about its subtitles that were left out (M6.1041); and of a file that holds
+/// several programmes, that it does (M6.1151).
 pub(crate) fn source_words(answer: &Value) -> Option<String> {
     let kinds = |name: &str| {
         let kinds = answer.get(name)?.as_array()?.iter();
         let kinds: Vec<&str> = kinds.filter_map(Value::as_str).collect();
         (!kinds.is_empty()).then(|| kinds.join(" / "))
     };
-    let mut words = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let files = answer.get("programs").and_then(Value::as_array);
+    for file in files.into_iter().flatten() {
+        words.push(tlf!(
+            "“{name}” holds {count} programs: the one with the largest picture is used",
+            name = file.get("name").and_then(Value::as_str).unwrap_or_default(),
+            count = file
+                .get("count")
+                .and_then(Value::as_u64)
+                .unwrap_or_default()
+        ));
+    }
     if let Some(kinds) = kinds("soundLeftOut") {
         words.push(tlf!(
             "The video's {kinds} sound was left out: DiscCraft cannot decode it",
@@ -77,10 +89,11 @@ pub(crate) fn source_words(answer: &Value) -> Option<String> {
     (!words.is_empty()).then(|| words.join(" / "))
 }
 
-/// What to say of the subtitle tracks of a video that its timeline did not get, by a command's `answer` (M6.1041). (The
-/// import of a Blu-ray names its streams itself, as text.)
+/// What to say of the subtitle tracks of a video that its timeline did not get, by a command's `answer` (M6.1041), and of
+/// the characters of the others that have no text (M6.1126). (The import of a Blu-ray names its streams itself, as text.)
 pub(crate) fn subtitle_words(answer: &Value) -> Option<String> {
-    let tracks = answer.get("subtitlesLeftOut")?.as_array()?;
+    let tracks = answer.get("subtitlesLeftOut").and_then(Value::as_array);
+    let tracks = tracks.map_or(&[][..], Vec::as_slice);
     let of = |reason: &str| -> Vec<String> {
         let tracks = tracks.iter().filter(|track| {
             let why = track.get("why").and_then(Value::as_str);
@@ -123,6 +136,12 @@ pub(crate) fn subtitle_words(answer: &Value) -> Option<String> {
             n = past
         ));
     }
+    if let Some(unread) = answer.get("unreadCharacters").and_then(Value::as_u64) {
+        words.push(tlf!(
+            "Characters of the video's subtitles that have no text: {n}. Each is written as 〓",
+            n = unread
+        ));
+    }
     (!words.is_empty()).then(|| words.join(" / "))
 }
 
@@ -152,10 +171,13 @@ mod tests {
         };
         let answer = serde_json::json!({ "soundLeftOut": ["DTS", "Dolby TrueHD"] });
         let as_it_is = serde_json::json!({ "soundAsItIs": ["DTS"], "soundNotJoined": true });
+        let of_a_channel =
+            serde_json::json!({ "asset": 1, "programs": [{ "name": "day.ts", "count": 3 }] });
         let track = |format: &str, why: &str| serde_json::json!({ "format": format, "language": "fra", "why": why });
         let subtitles = serde_json::json!({ "subtitlesLeftOut": [
-            track("DVB", "format"), track("text", "nothing"), track("PGS", "full"), track("PGS", "full"),
+            track("WebVTT", "format"), track("text", "nothing"), track("PGS", "full"), track("PGS", "full"),
         ] });
+        let unread = serde_json::json!({ "unreadCharacters": 12 });
         let of_a_blu_ray = serde_json::json!({ "subtitlesLeftOut": ["PID 0x1200 (jpn)"] });
         assert_eq!(source_words(&of_a_blu_ray), None);
         for (language, is_ascii) in [(Language::Ja, false), (Language::En, true)] {
@@ -165,14 +187,24 @@ mod tests {
                 (words(&undecoded), "a.thd"),
                 (source_words(&answer).unwrap_or_default(), "DTS / Dolby"),
                 (source_words(&as_it_is).unwrap_or_default(), " / "),
+                (
+                    source_words(&of_a_channel)
+                        .unwrap_or_default()
+                        .replace(['“', '”'], ""),
+                    "day.ts",
+                ),
                 (not_heard_words(), "DTS"),
                 (error_words(UNREADABLE).replace(['“', '”'], ""), "a.mov"),
                 (
                     error_words(GONE).replace(['“', '”'], ""),
                     "gone (os error 2)",
                 ),
-                (source_words(&subtitles).unwrap_or_default(), "DVB (fra)"),
+                (source_words(&subtitles).unwrap_or_default(), "WebVTT (fra)"),
                 (source_words(&subtitles).unwrap_or_default(), "2 "),
+                (
+                    source_words(&unread).unwrap_or_default().replace('〓', ""),
+                    "12",
+                ),
             ] {
                 assert!(
                     text.contains(named) && text.is_ascii() == is_ascii,

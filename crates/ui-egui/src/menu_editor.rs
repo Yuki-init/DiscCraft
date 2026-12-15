@@ -1,3 +1,4 @@
+use crate::accessible::{Accessible as _, Item};
 use crate::actions::Action;
 use crate::app::{DiscCraftApp, Selection, rgb_to_f32};
 use crate::button_edit::moved;
@@ -338,8 +339,12 @@ impl DiscCraftApp {
         };
         let size = self.menu_zoom.size(area, aspect);
 
-        let response =
-            ui.add(egui::Image::new((cached.handle.id(), size)).sense(egui::Sense::click()));
+        let response = ui
+            .add(egui::Image::new((cached.handle.id(), size)).sense(egui::Sense::click()))
+            .item(|| Item::area(&menu_title(&self.session.project, menu.id), tl!("Menu")));
+        // M6.1187: with the keyboard, the Menu Viewer's keys (the arrows move the chosen buttons, Delete) are as after a
+        // press on it.
+        crate::panel_keys::panel_canvas(&response);
         let canvas = response.rect;
 
         self.draw_safe_areas(ui, canvas);
@@ -393,6 +398,7 @@ impl DiscCraftApp {
             }
         }
         self.handle_canvas_drag(ui, menu, frame, canvas, under_pointer);
+        self.tell_menu_objects(ui, menu, &response, |rect| to_canvas(rect, frame, canvas));
         if self.canvas_drag.is_none() && self.marquee.is_none() {
             self.nudge_buttons(ui.ctx(), menu, frame);
         }
@@ -400,7 +406,7 @@ impl DiscCraftApp {
     }
 
     /// キャンバスの右クリック: その位置のボタンを選び（選んでいるボタンの上なら選択はそのまま）、
-    /// 切り取り / コピー / 貼り付け / 複製 / 消去、名前の変更…、整列 / 均等配置。
+    /// リンク ▸（M6.1141）、切り取り / コピー / 貼り付け / 複製 / 消去、名前の変更…、整列 / 均等配置。
     fn canvas_context_menu(
         &mut self,
         ui: &mut Ui,
@@ -420,8 +426,17 @@ impl DiscCraftApp {
             }
         }
         let mut chosen = Vec::new();
+        let mut link = None;
         crate::widgets::context_menu(ui, response, tl!("Menu"), |ui| {
             use crate::menu_model::MenuSink;
+            use crate::widgets::CraftWidgets as _;
+            if self.primary_button().is_some() {
+                if let Some(picked) = self.button_link_submenu(ui, menu.id) {
+                    link = Some(picked);
+                }
+                ui.divider();
+            }
+            let link_row = self.canvas_link_row();
             let mut sink = crate::menu_model::EguiSink::new(ui);
             self.clipboard_items(&mut sink);
             let has_object = !self.selected_buttons.is_empty()
@@ -431,12 +446,55 @@ impl DiscCraftApp {
             sink.separator();
             sink.action(Action::Rename, self.primary_button().is_some());
             sink.separator();
-            self.object_items(&mut sink);
+            self.object_items(&mut sink, link_row);
             chosen = sink.chosen;
         });
+        if let Some(link) = link {
+            self.link_selected_buttons(menu.id, &link);
+        }
         for command in chosen {
             self.run_menu_command(ui, command);
         }
+    }
+
+    /// What Specify Link… is called in the canvas's right-click menu: with no button selected it is the menu's end
+    /// action it sets, so it says so (M6.1141).
+    fn canvas_link_row(&self) -> &'static str {
+        match self.link_dialog_target() {
+            Some((crate::link_dialog::LinkTarget::EndAction(_), ..)) => Action::SetMenuEnd.label(),
+            _ => Action::SpecifyLink.label(),
+        }
+    }
+
+    /// Link ▸ of a button's right-click menu (M6.1141): the link field's ▶ menu, with its menus and their buttons and
+    /// its timelines and their chapters. Returns the link chosen.
+    fn button_link_submenu(&mut self, ui: &mut Ui, menu: MenuId) -> Option<Link> {
+        let index = self.primary_button()?;
+        let project = &self.session.project;
+        let current = project.menu(menu)?.buttons.get(index)?.link.clone();
+        let mut chosen = None;
+        crate::widgets::submenu(ui, tl!("Link"), |ui| {
+            let targets =
+                crate::properties::with_resume(&link_targets(&self.session.project, true));
+            let here =
+                crate::properties::link_back_here(&crate::flowchart::Port::Button { menu, index });
+            if let Some(link) = self.link_menu(ui, &current, &targets, here) {
+                chosen = Some(link);
+            }
+        });
+        chosen
+    }
+
+    /// Links every selected button of `menu` to `link`, as Specify Link… does, in one step of the history.
+    fn link_selected_buttons(&mut self, menu: MenuId, link: &Link) {
+        let mut buttons = self.selected_buttons.clone();
+        buttons.sort_unstable();
+        buttons.dedup();
+        self.session.begin_undo_group();
+        for index in buttons {
+            self.set_button_link(menu, index, link);
+        }
+        self.session.end_undo_group();
     }
 
     /// メニューの静止画だけをキャンバスに描く（モニター用。ドラッグは受け付けない）。
@@ -2008,5 +2066,131 @@ mod canvas_tests {
         let moved = dragged_rect(&drag, pos2(900.0, 600.0), NTSC, canvas());
         assert_eq!(u32::from(moved.x) + u32::from(moved.w), 720);
         assert_eq!(u32::from(moved.y) + u32::from(moved.h), 480);
+    }
+
+    /// M6.1141: a right-click on the menu's picture at the height of a row of the Project panel gets the picture's own
+    /// menu. The panel's table is wider than the panel, so its rows reach under the viewer beside it.
+    #[test]
+    fn a_right_click_beside_the_project_panel_is_not_its_rows() {
+        #![allow(clippy::unwrap_used)]
+        use crate::app::Selection;
+        use crate::i18n::tl;
+        use serde_json::json;
+        let mut window = crate::ui_test::Window::new();
+        for name in ["One", "Two", "Three"] {
+            let _ = window.run("menu.create", json!({ "name": name }));
+        }
+        let menu = *window.app.session.project.menus.keys().next().unwrap();
+        window.app.select(Selection::Menu(menu));
+        window.app.show_panel(crate::workspace::Panel::MenuViewer);
+        let _ = window.settle();
+        let canvas = window.on_menu_canvas(disccraft_project::Rect {
+            x: 0,
+            y: 0,
+            w: 720,
+            h: 480,
+        });
+        // The rows' heights, where the picture is beside them.
+        let heights: Vec<f32> = ["One", "Two", "Three"]
+            .iter()
+            .flat_map(|name| {
+                let painted = window.shown.iter().filter(move |(text, _)| text == name);
+                painted.map(|(_, rect)| rect.center().y)
+            })
+            .filter(|y| canvas.shrink(4.0).y_range().contains(*y))
+            .collect();
+        assert!(!heights.is_empty());
+        for y in heights {
+            let at = egui::pos2(canvas.center().x, y);
+            let _ = window.click_at(at, egui::PointerButton::Secondary);
+            assert!(window.shows(tl!("Rename…")), "no menu at {at:?}");
+            assert!(
+                !window.shows(tl!("Transcode Now")),
+                "a row's menu at {at:?}"
+            );
+            let _ = window.press(egui::Key::Escape, egui::Modifiers::NONE);
+        }
+    }
+
+    /// M6.1141: the right-click menu of a button in the Menu Viewer starts with Link ▸, whose menus and timelines set
+    /// the link of every selected button in one step; on the menu itself the link row says that it sets the menu's end
+    /// action.
+    #[test]
+    fn a_buttons_right_click_menu_offers_its_link() {
+        #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+        use crate::app::Selection;
+        use crate::i18n::tl;
+        use disccraft_project::{Link, TimelineId};
+        use serde_json::json;
+        let mut window = crate::ui_test::Window::new();
+        let made = window.run("timeline.create", json!({ "name": "Feature Film" }));
+        let timeline = TimelineId(made["timeline"].as_u64().unwrap());
+        let made = window.run("menu.create", json!({ "name": "Main" }));
+        let menu = MenuId(made["menu"].as_u64().unwrap());
+        for (label, y) in [("Play", 100), ("Extras", 200)] {
+            let _ = window.run(
+                "menu.addButton",
+                json!({ "menu": menu.0, "label": label, "rect": { "x": 100, "y": y, "w": 200, "h": 40 } }),
+            );
+        }
+        let buttons = window
+            .app
+            .session
+            .project
+            .menu(menu)
+            .unwrap()
+            .buttons
+            .clone();
+        let links = |window: &crate::ui_test::Window| {
+            let menu = window.app.session.project.menu(menu).unwrap();
+            menu.buttons
+                .iter()
+                .map(|button| button.link.clone())
+                .collect::<Vec<_>>()
+        };
+        window.app.select(Selection::Menu(menu));
+        window.app.show_panel(crate::workspace::Panel::MenuViewer);
+        let _ = window.settle();
+        let at = window.on_menu_canvas(buttons[0].rect).center();
+        let _ = window.click_at(at, egui::PointerButton::Secondary);
+        let top = |window: &crate::ui_test::Window, text: &str| window.text_at(text).y;
+        assert!(top(&window, tl!("Link")) < top(&window, tl!("Cut")));
+        assert!(window.shows(tl!("Specify Link…")));
+        assert!(!window.shows(tl!("Set End Action…")));
+        let _ = window.click(tl!("Link"));
+        let _ = window.click("Feature Film");
+        let steps = window.app.session.undo_depth();
+        let chapter = crate::timeline_view::chapter_label("", 0);
+        let _ = window.click(&chapter);
+        let film = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        assert_eq!(links(&window), [film.clone(), Link::NotSet]);
+        assert_eq!(window.app.session.undo_depth(), steps + 1);
+
+        // Two selected: both are linked, and one Undo takes both back.
+        window.app.selected_buttons = vec![0, 1];
+        let _ = window.settle();
+        let _ = window.click_at(at, egui::PointerButton::Secondary);
+        let _ = window.click(tl!("Link"));
+        let _ = window.click(tl!("Stop"));
+        assert_eq!(links(&window), [Link::Stop, Link::Stop]);
+        let _ = window.run("edit.undo", json!({}));
+        assert_eq!(links(&window), [film, Link::NotSet]);
+
+        // On the menu itself there is no Link ▸, and the row says what it sets.
+        let empty = window
+            .on_menu_canvas(disccraft_project::Rect {
+                x: 500,
+                y: 350,
+                w: 20,
+                h: 20,
+            })
+            .center();
+        let _ = window.click_at(empty, egui::PointerButton::Secondary);
+        assert!(window.shows(tl!("Set End Action…")));
+        assert!(!window.shows(tl!("Specify Link…")));
+        assert!(!window.shows(tl!("Link")));
     }
 }

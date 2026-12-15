@@ -15,7 +15,7 @@ use crate::app::Selection;
 use crate::i18n::{tl, tlf};
 use crate::icons::{self, Icon};
 use crate::monitor::{MonitorZoom, RemoteKey, parse_preview_state};
-use crate::preview_playback::title_timeline;
+use crate::preview_playback::{TitleKind, title_kind};
 use crate::widgets::CraftMenuRows as _;
 use crate::widgets::CraftTips as _;
 use crate::widgets::CraftWidgets as _;
@@ -64,6 +64,94 @@ pub(crate) struct ProjectPreview {
     /// M6.571: the display (from 1, as the system lists them) the picture fills, in a window of its own without a
     /// frame; the preview's window then holds the bar alone. `None`: the picture is in the preview's window.
     fullscreen: Option<u32>,
+    /// M6.1142: the bar over a picture that fills the bar's own display.
+    rest: BarRest,
+    /// M6.1168: what is left off the disc, as the status bar says it when the preview opens.
+    left_off: Option<String>,
+}
+
+/// How long the bar stays over a picture that fills its display, in seconds, while nothing is touched (M6.1142).
+const BAR_REST: f64 = 3.0;
+/// How far the pointer goes to be moving, in points (a window shown or hidden under it tells where it is again).
+const POINTER_STIR: f32 = 1.0;
+/// How far the bar's window lies over the picture's display to be over it, in pixels.
+const BAR_OVER: i64 = 8;
+
+/// M6.1142: when the bar hides. Full screen on the display the bar is on, the bar's window lies over the picture: it
+/// goes after [`BAR_REST`] without the pointer moving or a key, and comes back with either. It stays while the pointer
+/// is on it or one of its lists is open, and always when it is beside the picture (on another display, or in the
+/// preview's window).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct BarRest {
+    /// When something was last touched (the main window's time).
+    touched: Option<f64>,
+    /// The bar is hidden.
+    hidden: bool,
+    /// The bar's window lies over the picture.
+    over: bool,
+    /// The pointer is on the bar, or one of its lists is open.
+    in_use: bool,
+    /// The pointer moved or a key was pressed since the last pass.
+    stirred: bool,
+    /// Where the pointer was last in the bar's window, and in the picture's.
+    pointer: [Option<egui::Pos2>; 2],
+}
+
+impl BarRest {
+    /// At `now`, after a pass of the windows: whether the bar is to be seen, and the seconds until it hides.
+    fn step(&mut self, now: f64) -> (bool, Option<f64>) {
+        let stirred = std::mem::take(&mut self.stirred);
+        if !self.over || self.in_use || stirred || self.touched.is_none() {
+            self.touched = Some(now);
+            self.hidden = false;
+        }
+        if !self.over {
+            return (true, None);
+        }
+        let left = self.touched.map_or(0.0, |at| at + BAR_REST - now);
+        self.hidden = self.hidden || left <= 0.0;
+        (!self.hidden, (!self.hidden).then_some(left))
+    }
+
+    /// Takes what came into one of the two windows (0 the bar's, 1 the picture's) this pass.
+    fn watch(&mut self, ctx: &Context, window: usize) {
+        use egui::Event;
+        let Some(last) = self.pointer.get_mut(window) else {
+            return;
+        };
+        self.stirred |= ctx.input(|input| {
+            let at = input.pointer.latest_pos();
+            let moved = at
+                .zip(*last)
+                .is_some_and(|(at, last)| at.distance(last) > POINTER_STIR);
+            if at.is_some() && (moved || last.is_none()) {
+                *last = at;
+            }
+            moved
+                || input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::Key { pressed: true, .. }
+                            | Event::Text(_)
+                            | Event::PointerButton { .. }
+                            | Event::MouseWheel { .. }
+                            | Event::Touch { .. }
+                    )
+                })
+        });
+    }
+}
+
+/// Whether a window whose inside is at `window` (points, `scale` pixels each) lies over `display`.
+fn lies_over(window: egui::Rect, scale: f32, display: disccraft_platform::Display) -> bool {
+    // `as` saturates.
+    let pixels = |points: f32| (points * scale).round() as i64;
+    let (x, y) = (i64::from(display.x), i64::from(display.y));
+    let across =
+        pixels(window.right()).min(x + i64::from(display.width)) - pixels(window.left()).max(x);
+    let down =
+        pixels(window.bottom()).min(y + i64::from(display.height)) - pixels(window.top()).max(y);
+    across > BAR_OVER && down > BAR_OVER
 }
 
 impl ProjectPreview {
@@ -195,6 +283,11 @@ fn display_place(
     }
 }
 
+/// The preview's window: the picture with the bar under it, or the bar alone.
+const BAR_WINDOW: &str = "disccraft_project_preview";
+/// The window of the picture that fills a display.
+const FULL_SCREEN_WINDOW: &str = "disccraft_project_preview_fullscreen";
+
 /// M6.571: the preview window's height while the picture fills a display: the bar and a line saying where it is.
 const BAR_WINDOW_HEIGHT: f32 = 150.0;
 
@@ -230,8 +323,20 @@ impl DiscCraftApp {
             // M6.514: at its own size, as Encore's preview starts (100 %), not stretched to the window.
             zoom: MonitorZoom::Percent(100),
             fullscreen,
+            rest: BarRest::default(),
+            left_off: left_off_text(&state),
         });
-        self.status = tl!("Project Preview").to_owned();
+        self.status = self
+            .project_preview
+            .as_ref()
+            .and_then(|open| open.left_off.clone())
+            .unwrap_or_else(|| tl!("Project Preview").to_owned());
+    }
+
+    /// What is left off the disc of the preview, while the status bar says it (M6.1168).
+    pub(crate) fn left_off_on_the_status_bar(&self) -> Option<String> {
+        let left_off = self.project_preview.as_ref()?.left_off.clone();
+        left_off.filter(|left_off| *left_off == self.status)
     }
 
     /// プロジェクトプレビューの窓（開いているときだけ）。
@@ -274,9 +379,12 @@ impl DiscCraftApp {
         if fullscreen.is_some() {
             builder = builder.with_window_level(egui::WindowLevel::AlwaysOnTop);
         }
+        // M6.1142: and there it hides while nothing is touched.
+        let shown = self.bar_shown(ctx, fullscreen.is_some());
+        builder = builder.with_visible(shown);
         // (The bar under the picture scrolls sideways when the window is made narrower than its buttons.)
         let exit = ctx.show_viewport_immediate(
-            ViewportId::from_hash_of("disccraft_project_preview"),
+            ViewportId::from_hash_of(BAR_WINDOW),
             builder,
             |ui, class| {
                 // M9.54: the remote's keys (arrows, Enter) stay the preview's. (Shown inside the main window, the
@@ -288,6 +396,11 @@ impl DiscCraftApp {
                 let mut exit = None;
                 if ui.ctx().input(|input| input.viewport().close_requested()) {
                     exit = Some(Exit::Return);
+                }
+                if let Some(display) = fullscreen
+                    && class != egui::ViewportClass::EmbeddedWindow
+                {
+                    self.watch_bar_window(ui.ctx(), display);
                 }
                 let shown_bar = egui::Panel::bottom("project_preview_bar")
                     .frame(crate::theme::bar_frame())
@@ -375,6 +488,66 @@ impl DiscCraftApp {
         }
     }
 
+    /// M6.1142: whether the bar is to be seen now ([`BarRest`]); asks for a pass when it is to hide. The keys go to the
+    /// picture's window then, when the bar's had them.
+    fn bar_shown(&mut self, ctx: &Context, full_screen: bool) -> bool {
+        let Some(open) = self.project_preview.as_mut() else {
+            return true;
+        };
+        if !full_screen {
+            open.rest = BarRest::default();
+            return true;
+        }
+        let was_hidden = open.rest.hidden;
+        let (shown, left) = open.rest.step(ctx.input(|input| input.time));
+        if let Some(left) = left {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                left.clamp(0.0, BAR_REST),
+            ));
+        }
+        let bar = ViewportId::from_hash_of(BAR_WINDOW);
+        let focused = ctx.input(|input| {
+            let window = input.raw.viewports.get(&bar);
+            window.and_then(|window| window.focused) == Some(true)
+        });
+        if !shown && !was_hidden && focused {
+            ctx.send_viewport_cmd_to(
+                ViewportId::from_hash_of(FULL_SCREEN_WINDOW),
+                egui::ViewportCommand::Focus,
+            );
+        }
+        shown
+    }
+
+    /// M6.1142: what the bar's window tells [`BarRest`] while the picture fills `display`. Esc there brings the picture
+    /// back too while the bar lies over it: the bar has the keys once it is back.
+    fn watch_bar_window(&mut self, ctx: &Context, display: disccraft_platform::Display) {
+        let Some(open) = self.project_preview.as_mut() else {
+            return;
+        };
+        let typing = ctx.memory(|memory| memory.focused().is_some());
+        let (place, on_it, escape) = ctx.input(|input| {
+            (
+                input.viewport().inner_rect,
+                input.pointer.has_pointer(),
+                input.key_pressed(egui::Key::Escape),
+            )
+        });
+        // (A window that does not tell where it is stays.)
+        open.rest.over =
+            place.is_some_and(|place| lies_over(place, ctx.pixels_per_point(), display));
+        let list = egui::Popup::is_any_open(ctx)
+            || craft_ui::runtime::overlay::any_open(
+                ctx,
+                craft_ui::runtime::overlay::OpenFilter::Keys,
+            );
+        open.rest.in_use = !open.rest.hidden && (on_it || list);
+        open.rest.watch(ctx, 0);
+        if escape && open.rest.over && !list && !typing {
+            open.fullscreen = None;
+        }
+    }
+
     /// M6.571: the preview's picture filling a display (Encore's preview can be shown on another monitor): a window
     /// without a frame that covers `display`, above the other windows and the taskbar, with the bar in the preview's own
     /// window. The arrow keys and Enter there are the remote's as in the preview's window; Esc (or the window closing)
@@ -389,7 +562,7 @@ impl DiscCraftApp {
             .with_decorations(false)
             .with_window_level(egui::WindowLevel::AlwaysOnTop);
         let back = ctx.show_viewport_immediate(
-            ViewportId::from_hash_of("disccraft_project_preview_fullscreen"),
+            ViewportId::from_hash_of(FULL_SCREEN_WINDOW),
             builder,
             |ui, class| {
                 if class != egui::ViewportClass::EmbeddedWindow {
@@ -397,6 +570,9 @@ impl DiscCraftApp {
                     crate::framework::give_back_escape(ui.ctx());
                 }
                 crate::video_out::cover(ui.ctx(), display);
+                if let Some(open) = self.project_preview.as_mut() {
+                    open.rest.watch(ui.ctx(), 1);
+                }
                 let back = ui.ctx().input(|input| {
                     input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
                 });
@@ -420,6 +596,7 @@ impl DiscCraftApp {
         let zoom = MonitorZoom::Fit;
         let state = self.preview.clone();
         if self.preview_stopped() {
+            self.preview_motion = None;
             ui.centered_and_justified(|ui| {
                 ui.colored_label(
                     crate::theme::PICTURE_NOTE,
@@ -521,22 +698,27 @@ impl DiscCraftApp {
             let width = (f64::from(height)
                 * f64::from(crate::menu_editor::menu_aspect(menu, frame)))
             .round() as u32;
-            let fps = self.preview_fps();
-            let player = path.clone().map(|path| {
-                disccraft_engine::Player::start_sized(path, None, 0.0, fps, Some((width, height)))
-            });
-            self.preview_motion = Some(MotionPlay {
+            let sound = path
+                .as_ref()
+                .and_then(|_| menu_sound(&self.session.project, menu));
+            let mut play = MotionPlay {
                 pgcn,
                 menu: menu.id,
                 path,
-                player,
+                player: None,
+                sound,
+                out: None,
                 texture: None,
                 loop_from: menu
                     .effective_loop_point()
                     .map_or(0.0, |point| point.seconds()),
-                fps,
+                fps: self.preview_fps(),
                 size: (width, height),
-            });
+            };
+            if let Err(message) = play.start(0.0) {
+                self.status = tlf!("Playing without sound: {message}", message = message);
+            }
+            self.preview_motion = Some(play);
         }
         let play = self.preview_motion.as_mut()?;
         let player = play.player.as_ref()?;
@@ -560,19 +742,13 @@ impl DiscCraftApp {
             disccraft_engine::PlayerStatus::Playing => {}
             // One play done: again from the loop point.
             disccraft_engine::PlayerStatus::Ended => {
-                play.player = play.path.clone().map(|path| {
-                    disccraft_engine::Player::start_sized(
-                        path,
-                        None,
-                        play.loop_from,
-                        play.fps,
-                        Some(play.size),
-                    )
-                });
+                // Why there is no sound was said at the first play.
+                let _ = play.start(play.loop_from);
             }
             disccraft_engine::PlayerStatus::Failed(error) => {
                 self.status = error;
                 play.player = None;
+                play.out = None;
             }
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(15));
@@ -690,40 +866,34 @@ impl DiscCraftApp {
                     // shown (this window, or a display full screen).
                     ui.horizontal(|ui| {
                         ui.add_space(OUTPUT_INDENT);
-                        let response =
-                            crate::icons::icon_button(ui, Icon::Monitor, open.fullscreen.is_some())
-                                .tip(tl!("Where the picture is shown"));
-                        crate::widgets::popup_menu(
-                            ui,
-                            &response,
-                            tl!("Where the picture is shown"),
-                            |ui| {
+                        let name = tl!("Where the picture is shown");
+                        let shown = open.fullscreen.is_some();
+                        let response = crate::icons::icon_button(ui, Icon::Monitor, name, shown);
+                        crate::widgets::popup_menu(ui, &response, name, |ui| {
+                            if ui
+                                .menu_check(open.fullscreen.is_none(), tl!("In This Window"))
+                                .clicked()
+                            {
+                                open.fullscreen = None;
+                            }
+                            let displays = disccraft_platform::displays();
+                            let primary = displays.iter().find(|display| display.primary).copied();
+                            for (number, display) in (1_u32..).zip(displays.iter().copied()) {
+                                let label = tlf!(
+                                    "Full Screen on Display {n} ({width} × {height}, {place})",
+                                    n = number,
+                                    width = display.width,
+                                    height = display.height,
+                                    place = display_place(display, primary)
+                                );
                                 if ui
-                                    .menu_check(open.fullscreen.is_none(), tl!("In This Window"))
+                                    .menu_check(open.fullscreen == Some(number), label)
                                     .clicked()
                                 {
-                                    open.fullscreen = None;
+                                    open.fullscreen = Some(number);
                                 }
-                                let displays = disccraft_platform::displays();
-                                let primary =
-                                    displays.iter().find(|display| display.primary).copied();
-                                for (number, display) in (1_u32..).zip(displays.iter().copied()) {
-                                    let label = tlf!(
-                                        "Full Screen on Display {n} ({width} × {height}, {place})",
-                                        n = number,
-                                        width = display.width,
-                                        height = display.height,
-                                        place = display_place(display, primary)
-                                    );
-                                    if ui
-                                        .menu_check(open.fullscreen == Some(number), label)
-                                        .clicked()
-                                    {
-                                        open.fullscreen = Some(number);
-                                    }
-                                }
-                            },
-                        );
+                            }
+                        });
                     });
                     crate::monitor::zoom_combo_of(
                         ui,
@@ -760,9 +930,56 @@ impl DiscCraftApp {
                 {
                     exit = Some(Exit::Return);
                 }
+                // M6.1145: a motion menu stands still here until it is rendered, as File ▸ Render ▸ Motion Menu does.
+                let menu = self.unrendered_motion_menu();
+                let idle = !self.build_job.is_running() && !self.transcode_job.is_running();
+                let render = ui
+                    .add_enabled_ui(idle && menu.is_some(), |ui| {
+                        ui.add_sized([110.0, 22.0], crate::widgets::button(tl!("Render")))
+                            .tip(tl!("A motion menu stands still here until it is rendered"))
+                    })
+                    .inner;
+                if let Some(menu) = menu.filter(|_| render.clicked()) {
+                    self.start_render(disccraft_build::Render::MotionMenus(Some(menu)));
+                    self.preview_render = self.transcode_job.is_running().then_some(menu);
+                }
             });
         });
         exit
+    }
+
+    /// The motion menu the preview shows, when its still picture is shown because it is not rendered (M6.1145).
+    fn unrendered_motion_menu(&self) -> Option<disccraft_project::MenuId> {
+        if self.preview_stopped() {
+            return None;
+        }
+        let shown = self.menu_for_pgcn(self.preview.menu.as_ref()?.pgcn)?;
+        self.preview_motion
+            .as_ref()
+            .filter(|play| play.menu == shown && play.path.is_none())
+            .map(|play| play.menu)
+    }
+
+    /// How the rendering of motion menu `menu`, the one the preview shows, stands.
+    fn motion_menu_rendering(&self, menu: disccraft_project::MenuId) -> MotionRendering {
+        if self.unrendered_motion_menu() != Some(menu) {
+            return MotionRendering::Done;
+        }
+        if self.preview_render != Some(menu) || !self.transcode_job.is_running() {
+            return MotionRendering::Missing;
+        }
+        let percent = self
+            .transcode_job
+            .current_progress()
+            // `as` is kept within 0 to 100.
+            .map(|(_, fraction)| (fraction * 100.0).round().clamp(0.0, 100.0) as u32);
+        MotionRendering::Running(percent)
+    }
+
+    /// M6.1145: a render or a build has ended: the menu the preview shows may be rendered now, and plays then.
+    pub(crate) fn look_again_for_rendered_menu(&mut self) {
+        self.preview_render = None;
+        let _ = self.preview_motion.take_if(|play| play.path.is_none());
     }
 
     /// オーディオと字幕の選択（タイトルの再生中だけ。数はそのタイムラインのトラックの数）。
@@ -830,16 +1047,16 @@ impl DiscCraftApp {
             return (0, 0);
         };
         let project = &self.session.project;
-        let timeline = match crate::preview_playback::title_kind(project, title) {
-            Some(crate::preview_playback::TitleKind::Timeline(id)) => project.timeline(id),
+        let timeline = match title_kind(self.previewed(), title) {
+            Some(TitleKind::Timeline(id)) => project.timeline(id),
             // A chapter playlist plays its master timeline's streams.
-            Some(crate::preview_playback::TitleKind::ChapterPlaylist(id)) => project
+            Some(TitleKind::ChapterPlaylist(id)) => project
                 .chapter_playlists
                 .get(&id)
                 .and_then(|list| project.timeline(list.timeline)),
             // A slideshow: its sound (silence when it has none), and one subtitle stream when a slide makes a
             // subtitle (Create Subtitle), as the build gives it.
-            Some(crate::preview_playback::TitleKind::Slideshow(id)) => {
+            Some(TitleKind::Slideshow(id)) => {
                 let subtitles = project
                     .slideshow(id)
                     .is_some_and(|show| show.slides.iter().any(|slide| slide.subtitle));
@@ -895,8 +1112,11 @@ impl DiscCraftApp {
                 });
             })
             .response;
-        if let Some(note) = disc_picture {
-            response.tip(note);
+        let left_off = self.project_preview.as_ref();
+        let left_off = left_off.and_then(|open| open.left_off.as_deref());
+        let notes: Vec<&str> = disc_picture.into_iter().chain(left_off).collect();
+        if !notes.is_empty() {
+            response.tip(notes.join("\n"));
         }
     }
 
@@ -918,21 +1138,29 @@ impl DiscCraftApp {
                 .and_then(|id| project.menu(id));
             let name = found.map_or_else(|| state.label.clone(), |menu| menu.name.clone());
             let motion = found.is_some_and(disccraft_project::Menu::is_motion);
-            let kind = if motion { tl!("Motion") } else { tl!("Still") };
+            let kind = match found.filter(|_| motion) {
+                None => tl!("Still").to_owned(),
+                Some(menu) => match self.motion_menu_rendering(menu.id) {
+                    MotionRendering::Done => tl!("Motion").to_owned(),
+                    // M6.1145: what is shown is its still picture.
+                    MotionRendering::Missing => tl!("Motion (not rendered)").to_owned(),
+                    MotionRendering::Running(None) => tl!("Rendering").to_owned(),
+                    MotionRendering::Running(Some(percent)) => {
+                        tlf!("Rendering {percent}%", percent = percent)
+                    }
+                },
+            };
             return [
                 (Some(Icon::ListView), name),
                 (
                     Some(Icon::Selection),
                     tlf!("Button {n}", n = format!("{:02}", menu.button)),
                 ),
-                (
-                    Some(if motion { Icon::Film } else { Icon::Image }),
-                    kind.to_owned(),
-                ),
+                (Some(if motion { Icon::Film } else { Icon::Image }), kind),
             ];
         }
         if let Some((title, chapter)) = state.title {
-            let name = title_name(project, title);
+            let name = title_name(self.previewed(), project, title);
             let time = match self.preview_position() {
                 Some(seconds) if self.preview_paused => {
                     tlf!("Paused {time}", time = self.duration_text(seconds))
@@ -1005,7 +1233,7 @@ impl DiscCraftApp {
                 // 停止: 四角を描く（Craft のアイコンには停止がない）。
                 let (rect, response) =
                     ui.allocate_exact_size(TRANSPORT_BUTTON, egui::Sense::click());
-                let response = response.tip(tl!("Stop"));
+                let response = response.named(tl!("Stop"), (open, false)).tip(tl!("Stop"));
                 let color = if open {
                     ui.visuals().text_color()
                 } else {
@@ -1232,24 +1460,16 @@ impl DiscCraftApp {
                 .map(|id| (Selection::Menu(id), None));
         }
         let (title, _) = self.preview.title?;
-        let project = &self.session.project;
-        if let Some(id) = title_timeline(project, title) {
-            return Some((Selection::Timeline(id), self.preview_position()));
+        match title_kind(self.previewed(), title)? {
+            // (A button's transition is a title of the disc, no item of the project.)
+            TitleKind::Timeline(id) => self
+                .session
+                .project
+                .timeline(id)
+                .map(|_| (Selection::Timeline(id), self.preview_position())),
+            TitleKind::Slideshow(id) => Some((Selection::Slideshow(id), None)),
+            TitleKind::ChapterPlaylist(id) => Some((Selection::ChapterPlaylist(id), None)),
         }
-        // スライドショー、チャプター再生リスト（題番号はタイムラインの後ろ）。
-        let index = usize::from(title)
-            .checked_sub(1)?
-            .checked_sub(project.timelines.len())?;
-        let slideshows = crate::preview_playback::slideshow_ids(project);
-        if let Some(id) = slideshows.get(index) {
-            return Some((Selection::Slideshow(*id), None));
-        }
-        let index = index.checked_sub(slideshows.len())?;
-        project
-            .chapter_playlists
-            .keys()
-            .nth(index)
-            .map(|id| (Selection::ChapterPlaylist(*id), None))
     }
 }
 
@@ -1339,6 +1559,7 @@ fn arrow_pad(ui: &mut Ui, enabled: bool) -> Option<RemoteKey> {
         egui::Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ARROW_PAD, ARROW_PAD), sense);
+    let response = response.named(tl!("Arrows and Enter of the remote"), (enabled, false));
     let center = rect.center();
     let outer = ARROW_PAD / 2.0 - 1.0;
     let inner = outer * 0.4;
@@ -1414,31 +1635,56 @@ fn arrow_pad(ui: &mut Ui, enabled: bool) -> Option<RemoteKey> {
 /// 操作バーの小さなアイコンのボタン。押されたか。
 fn transport_button(ui: &mut Ui, icon: Icon, enabled: bool, tip: &str) -> bool {
     let response = ui
-        .add_enabled_ui(enabled, |ui| crate::icons::icon_button(ui, icon, false))
-        .inner
-        .tip(tip);
+        .add_enabled_ui(enabled, |ui| {
+            crate::icons::icon_button(ui, icon, tip, false)
+        })
+        .inner;
     enabled && response.clicked()
 }
 
-/// 題番号のタイトルの名前: タイムライン、スライドショー、チャプター再生リストの順（ビルドと同じ数え方）。
-fn title_name(project: &disccraft_project::Project, title: u8) -> String {
-    if let Some(timeline) = title_timeline(project, title).and_then(|id| project.timeline(id)) {
-        return timeline.name.clone();
-    }
-    let Some(index) = usize::from(title)
-        .checked_sub(1)
-        .and_then(|index| index.checked_sub(project.timelines.len()))
-    else {
-        return tlf!("Title {n}", n = title);
+/// 題番号のタイトルの名前。番号は `disc`（ディスクにあるとおりのプロジェクト）のもの、名前は `project` の今のもの。
+fn title_name(
+    disc: &disccraft_project::Project,
+    project: &disccraft_project::Project,
+    title: u8,
+) -> String {
+    let name = match title_kind(disc, title) {
+        Some(TitleKind::Timeline(id)) => {
+            let timeline = project.timeline(id).or_else(|| disc.timeline(id));
+            timeline.map(|timeline| timeline.name.clone())
+        }
+        Some(TitleKind::Slideshow(id)) => project.slideshow(id).map(|show| show.name.clone()),
+        Some(TitleKind::ChapterPlaylist(id)) => {
+            let list = project.chapter_playlists.get(&id);
+            list.map(|list| list.name.clone())
+        }
+        None => None,
     };
-    let slideshows = crate::preview_playback::slideshow_ids(project);
-    if let Some(slideshow) = slideshows.get(index).and_then(|id| project.slideshow(*id)) {
-        return slideshow.name.clone();
-    }
-    index
-        .checked_sub(slideshows.len())
-        .and_then(|index| project.chapter_playlists.values().nth(index))
-        .map_or_else(|| tlf!("Title {n}", n = title), |list| list.name.clone())
+    name.unwrap_or_else(|| tlf!("Title {n}", n = title))
+}
+
+/// What `preview.open` says is left off the disc, in the window's words (M6.1168). `None`: nothing.
+fn left_off_text(state: &Value) -> Option<String> {
+    let left = state.get("leftOff")?.as_array()?.iter();
+    let names: Vec<String> = left
+        .filter_map(|left| Some(left.get("name")?.as_str()?.to_owned()))
+        .collect();
+    (!names.is_empty()).then(|| {
+        tlf!(
+            "Left off the disc, as nothing leads there and it would stop the build: {names}",
+            names = crate::build_panel::names_text(&names)
+        )
+    })
+}
+
+/// How the rendering of the motion menu the preview shows stands.
+enum MotionRendering {
+    /// It plays.
+    Done,
+    /// It is not rendered: its still picture is shown.
+    Missing,
+    /// It is being rendered, so many percent of it (not known at first).
+    Running(Option<u32>),
 }
 
 /// A rendered motion menu playing in the project preview (M6.334).
@@ -1449,11 +1695,83 @@ pub(crate) struct MotionPlay {
     /// The rendered video (`None`: not rendered, the still is shown).
     path: Option<std::path::PathBuf>,
     player: Option<disccraft_engine::Player>,
+    /// The menu's sound (M6.1146): its file, and where in it one play of the menu ends.
+    sound: Option<(std::path::PathBuf, Option<f64>)>,
+    out: Option<crate::audio_out::AudioOut>,
     texture: Option<egui::TextureHandle>,
     /// Where each play after the first starts (the menu's loop point), seconds.
     loop_from: f64,
     fps: f64,
     size: (u32, u32),
+}
+
+impl MotionPlay {
+    /// Plays the rendered menu from `from` seconds into it, with the menu's sound from the same place. Nothing is played
+    /// for a menu that is not rendered.
+    ///
+    /// # Errors
+    ///
+    /// Why the sound is not heard; the picture plays without it.
+    fn start(&mut self, from: f64) -> Result<(), String> {
+        // The sound of the play before ends first.
+        self.out = None;
+        self.player = None;
+        let Some(path) = self.path.clone() else {
+            return Ok(());
+        };
+        let device = self
+            .sound
+            .as_ref()
+            .map(|_| crate::audio_out::AudioDevice::open_default());
+        let (device, failed) = match device {
+            Some(Ok(device)) => (Some(device), None),
+            Some(Err(message)) => (None, Some(message)),
+            None => (None, None),
+        };
+        let player = self.player_of(path, from, device.as_ref().map(|device| device.rate()));
+        let played = match (device, player.audio()) {
+            (Some(device), Some(feed)) => device.play(feed).map(Some),
+            _ => Ok(None),
+        };
+        self.player = Some(player);
+        self.out = played?;
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// The player of the rendered menu at `path` from `from` seconds into it, with its sound for an output of `rate`
+    /// samples a second.
+    fn player_of(
+        &self,
+        path: std::path::PathBuf,
+        from: f64,
+        rate: Option<u32>,
+    ) -> disccraft_engine::Player {
+        let audio = self.sound.clone().zip(rate).map(|((path, until), rate)| {
+            disccraft_engine::PlayerAudio {
+                path,
+                rate,
+                from: None,
+                until,
+                parts: Vec::new(),
+                stream: 0,
+            }
+        });
+        disccraft_engine::Player::start_sized(path, audio, from, self.fps, Some(self.size))
+    }
+}
+
+/// The sound of `menu` on the disc: the file of its audio (a video's own sound when that is its audio), and where one play
+/// of the menu ends it, when the project knows that. `None` for a silent menu, as a menu without audio is whatever its
+/// background sounds like.
+fn menu_sound(
+    project: &disccraft_project::Project,
+    menu: &disccraft_project::Menu,
+) -> Option<(std::path::PathBuf, Option<f64>)> {
+    let asset = project.assets.get(&menu.audio?)?;
+    Some((
+        std::path::PathBuf::from(asset.path.as_str()),
+        menu.motion_seconds().map(f64::from),
+    ))
 }
 
 #[cfg(test)]
@@ -1512,5 +1830,470 @@ mod pad_tests {
             Some(RemoteKey::Right)
         );
         assert_eq!(pad_part(vec2(25.0, 25.0), outer, inner), None);
+    }
+}
+
+#[cfg(test)]
+mod bar_rest_tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+    use super::{BAR_WINDOW, BarRest, FULL_SCREEN_WINDOW, lies_over};
+    use egui::{ViewportId, pos2, vec2};
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    /// M6.1142: over the picture the bar goes after three seconds in which nothing was touched, never while it is in
+    /// use, and comes back with a touch; beside the picture it stays.
+    #[test]
+    fn the_bar_goes_when_nothing_is_touched_and_comes_back() {
+        let mut rest = BarRest {
+            over: true,
+            ..BarRest::default()
+        };
+        assert_eq!(rest.step(10.0), (true, Some(3.0)));
+        assert_eq!(rest.step(12.0), (true, Some(1.0)));
+        assert_eq!(rest.step(13.0), (false, None));
+        assert_eq!(rest.step(60.0), (false, None));
+        rest.stirred = true;
+        assert_eq!(rest.step(61.0), (true, Some(3.0)));
+        rest.in_use = true;
+        assert_eq!(rest.step(90.0), (true, Some(3.0)));
+        rest.in_use = false;
+        assert!(rest.step(92.9).0);
+        assert!(!rest.step(93.1).0);
+        rest.over = false;
+        assert_eq!(rest.step(200.0), (true, None));
+        assert_eq!(rest.step(300.0), (true, None));
+    }
+
+    /// A window over the display's edge is over it; one beside it, or only its border, is not.
+    #[test]
+    fn the_bars_window_is_over_the_display_it_is_on() {
+        let display = disccraft_platform::Display {
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary: false,
+        };
+        let at = |x: f32, y: f32| egui::Rect::from_min_size(pos2(x, y), vec2(800.0, 150.0));
+        assert!(lies_over(at(2000.0, 100.0), 1.0, display));
+        assert!(lies_over(at(1800.0, 100.0), 1.0, display));
+        assert!(!lies_over(at(1000.0, 100.0), 1.0, display));
+        assert!(!lies_over(at(1125.0, 100.0), 1.0, display));
+        // In points of a display at 150 %.
+        assert!(lies_over(at(1300.0, 100.0), 1.5, display));
+        assert!(!lies_over(at(2600.0, 100.0), 1.5, display));
+    }
+
+    /// The preview's windows as the system shows them.
+    #[derive(Default)]
+    struct Windows {
+        /// Whether each window was last to be seen.
+        seen: BTreeMap<ViewportId, bool>,
+        /// What each gets in the next pass.
+        events: BTreeMap<ViewportId, Vec<egui::Event>>,
+        /// Where the bar's window is.
+        bar: Option<egui::Rect>,
+        time: f64,
+    }
+
+    /// M6.1142: with the picture full screen on the display the bar is on, the bar's window is hidden after three
+    /// seconds without a touch, and the pointer over the picture or a key there brings it back; with the bar on another
+    /// display it stays.
+    #[test]
+    fn the_bars_window_hides_over_a_picture_that_fills_its_display() {
+        let Some(display) = disccraft_platform::displays().first().copied() else {
+            return;
+        };
+        let mut window = crate::ui_test::Window::new();
+        let menu = window.run("menu.create", serde_json::json!({ "name": "Main" }))["menu"].clone();
+        let _ = window.run(
+            "menu.addButton",
+            serde_json::json!({ "menu": menu, "label": "Play" }),
+        );
+        let dir = disccraft_test_support::TempDir::new("preview-bar").unwrap();
+        let video = dir.join("film.m2v");
+        crate::evening_tests::video(&video, 2);
+        let asset =
+            window.run("asset.import", serde_json::json!({ "path": video }))["asset"].clone();
+        let _ = window.run("timeline.create", serde_json::json!({ "asset": asset }));
+        let windows = Rc::new(RefCell::new(Windows::default()));
+        let shown = Rc::clone(&windows);
+        window.ctx.set_embed_viewports(false);
+        egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+            let id = viewport.ids.this;
+            let bar = id == ViewportId::from_hash_of(BAR_WINDOW);
+            let (events, place, time) = {
+                let mut windows = shown.borrow_mut();
+                let seen = viewport.builder.visible.unwrap_or(true);
+                let _ = windows.seen.insert(id, seen);
+                let events = windows.events.remove(&id).unwrap_or_default();
+                let place = windows.bar.filter(|_| bar);
+                (events, place, windows.time)
+            };
+            let mut input = egui::RawInput {
+                viewport_id: id,
+                time: Some(time),
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let _ = input.viewports.insert(
+                id,
+                egui::ViewportInfo {
+                    inner_rect: place,
+                    ..Default::default()
+                },
+            );
+            let mut draw = viewport.viewport_ui_cb;
+            // (Nothing is painted: its textures go nowhere.)
+            ctx.run_ui(input, |ui| draw(ui)).textures_delta.clear();
+        });
+        let at = |x: i32| {
+            egui::Rect::from_min_size(
+                pos2(x as f32 + 100.0, display.y as f32 + 100.0),
+                vec2(800.0, 150.0),
+            )
+        };
+        windows.borrow_mut().bar = Some(at(display.x));
+        window.app.open_project_preview(serde_json::json!({}));
+        assert!(
+            window.app.project_preview.is_some(),
+            "{}",
+            window.app.status
+        );
+        window
+            .app
+            .project_preview
+            .as_mut()
+            .unwrap()
+            .set_fullscreen(Some(1));
+        let (bar, picture) = (
+            ViewportId::from_hash_of(BAR_WINDOW),
+            ViewportId::from_hash_of(FULL_SCREEN_WINDOW),
+        );
+        // A pass of the window is a quarter of a second.
+        let wait = |window: &mut crate::ui_test::Window, passes: usize| {
+            for _ in 0..passes {
+                let _ = window.pass(Vec::new());
+                windows.borrow_mut().time += 0.25;
+            }
+        };
+        let seen = || windows.borrow().seen.get(&bar).copied();
+        let send = |id, event: egui::Event| {
+            let _ = windows.borrow_mut().events.insert(id, vec![event]);
+        };
+        wait(&mut window, 4);
+        assert_eq!(windows.borrow().seen.get(&picture), Some(&true));
+        assert_eq!(seen(), Some(true));
+        wait(&mut window, 14);
+        assert_eq!(seen(), Some(false));
+        // (The first the window hears of the pointer is where it is, not that it moved.)
+        send(picture, egui::Event::PointerMoved(pos2(600.0, 300.0)));
+        wait(&mut window, 2);
+        assert_eq!(seen(), Some(false));
+        send(picture, egui::Event::PointerMoved(pos2(640.0, 300.0)));
+        wait(&mut window, 2);
+        assert_eq!(seen(), Some(true));
+        wait(&mut window, 14);
+        assert_eq!(seen(), Some(false));
+        send(
+            picture,
+            egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        );
+        wait(&mut window, 2);
+        assert_eq!(seen(), Some(true));
+        // With the pointer on the bar it stays, and goes once the pointer has left it.
+        send(bar, egui::Event::PointerMoved(pos2(100.0, 100.0)));
+        wait(&mut window, 20);
+        assert_eq!(seen(), Some(true));
+        send(bar, egui::Event::PointerGone);
+        wait(&mut window, 16);
+        assert_eq!(seen(), Some(false));
+        // On another display nothing lies over the picture.
+        let beside = display.x.saturating_add_unsigned(display.width);
+        windows.borrow_mut().bar = Some(at(beside));
+        wait(&mut window, 30);
+        assert_eq!(seen(), Some(true));
+        // Back in the preview's window the bar is there, however long nothing is touched.
+        windows.borrow_mut().bar = Some(at(display.x));
+        window
+            .app
+            .project_preview
+            .as_mut()
+            .unwrap()
+            .set_fullscreen(None);
+        wait(&mut window, 30);
+        assert_eq!(seen(), Some(true));
+    }
+}
+
+#[cfg(test)]
+mod rendered_menu_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+    use crate::i18n::Language;
+    use crate::ui_test::Window;
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    /// Two seconds of a tone, 48 kHz stereo.
+    fn tone(path: &std::path::Path) {
+        let samples: Vec<u8> = (0..96_000_u32)
+            .flat_map(|at| {
+                let wave = (f64::from(at) * 440.0 * std::f64::consts::TAU / 48_000.0).sin();
+                let sample = ((wave * 8000.0) as i16).to_le_bytes();
+                [sample, sample].concat()
+            })
+            .collect();
+        let size = u32::try_from(samples.len()).unwrap();
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + size).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16_u32.to_le_bytes());
+        wav.extend([1, 0, 2, 0]);
+        wav.extend(48_000_u32.to_le_bytes());
+        wav.extend(192_000_u32.to_le_bytes());
+        wav.extend([4, 0, 16, 0]);
+        wav.extend(b"data");
+        wav.extend(size.to_le_bytes());
+        wav.extend(samples);
+        std::fs::write(path, wav).unwrap();
+    }
+
+    /// M6.1145, M6.1146: the preview says that a motion menu is not rendered (it stands still), its Render
+    /// renders it, and then it plays with the menu's sound, which was not heard.
+    #[test]
+    fn a_motion_menu_is_rendered_from_the_preview_and_heard() {
+        let dir = disccraft_test_support::TempDir::new("preview-motion").unwrap();
+        let sound = dir.join("tone.wav");
+        tone(&sound);
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        window.app.build_path = dir.join("disc").to_string_lossy().into_owned();
+        let video = dir.join("film.m2v");
+        crate::evening_tests::video(&video, 2);
+        let asset = window.run("asset.import", json!({ "path": video }))["asset"].clone();
+        let film = window.run("timeline.create", json!({ "asset": asset }))["timeline"].clone();
+        let menu = window.run("menu.create", json!({ "name": "Main" }))["menu"].clone();
+        let play =
+            json!({ "menu": menu, "label": "Play", "target": { "timeline": film, "chapter": 0 } });
+        let _ = window.run("menu.addButton", play);
+        let first = json!({ "target": { "menu": menu, "button": null } });
+        let _ = window.run("nav.setFirstPlay", first);
+        window.app.open_project_preview(json!({}));
+        let _ = window.settle();
+        assert!(
+            window.shows("Still"),
+            "{} {:?}",
+            window.app.status,
+            window.shown
+        );
+        // A still menu has nothing to render.
+        let _ = window.click("Render");
+        assert!(!window.app.transcode_job.is_running());
+        let ctx = window.ctx.clone();
+        window.app.close_project_preview_window(&ctx);
+
+        let asset = window.run("asset.import", json!({ "path": sound }))["asset"].clone();
+        let _ = window.run("menu.setAudio", json!({ "menu": menu, "asset": asset }));
+        window.app.open_project_preview(json!({}));
+        let _ = window.settle();
+        assert!(window.shows("Motion (not rendered)"));
+        let _ = window.click("Render");
+        let started = Instant::now();
+        while !window.shows("Motion") && started.elapsed() < Duration::from_secs(300) {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = window.pass(Vec::new());
+        }
+        assert!(window.shows("Motion"), "{}", window.app.status);
+
+        let play = window.app.preview_motion.as_ref().unwrap();
+        let player = play.player_of(play.path.clone().unwrap(), 0.0, Some(48_000));
+        let feed = player.audio().expect("the menu's sound");
+        let mut heard = false;
+        while !heard && started.elapsed() < Duration::from_secs(300) {
+            let mut samples = vec![0.0_f32; 960];
+            feed.fill(&mut samples, 2);
+            heard = samples.iter().any(|sample| sample.abs() > 0.01);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(heard, "{:?}", feed.error());
+    }
+}
+
+#[cfg(test)]
+mod left_off_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+    use crate::app::Selection;
+    use crate::i18n::Language;
+    use crate::monitor::RemoteKey;
+    use crate::ui_test::Window;
+    use disccraft_project::{MenuId, TimelineId};
+    use serde_json::json;
+
+    /// A window with a film of two seconds, and a menu that plays it, the disc's first. With `unused`, there are a timeline
+    /// without video and a menu without buttons before them that nothing leads to.
+    fn window(
+        dir: &std::path::Path,
+        kind: &str,
+        unused: bool,
+    ) -> (Window, TimelineId, MenuId, MenuId) {
+        let video = dir.join("film.m2v");
+        crate::evening_tests::video(&video, 2);
+        let mut window = Window::new();
+        window.app.language = Language::En;
+        let _ = window.run("disc.setKind", json!({ "kind": kind }));
+        let mut bare = MenuId(0);
+        if unused {
+            let _ = window.run("timeline.create", json!({ "name": "Unused" }));
+            let made = window.run("menu.create", json!({ "name": "Bare" }));
+            bare = MenuId(made["menu"].as_u64().unwrap());
+        }
+        let asset = window.run("asset.import", json!({ "path": video }))["asset"].clone();
+        let film = json!({ "asset": asset, "name": "Film" });
+        let film = window.run("timeline.create", film)["timeline"].clone();
+        let menu = window.run("menu.create", json!({ "name": "Main" }))["menu"].clone();
+        let play =
+            json!({ "menu": menu, "label": "Play", "target": { "timeline": film, "chapter": 0 } });
+        let _ = window.run("menu.addButton", play);
+        // (Else the Title button leads to the first menu there is.)
+        for start in ["nav.setFirstPlay", "nav.setTitleRemote"] {
+            let first = json!({ "target": { "menu": menu, "button": null } });
+            let _ = window.run(start, first);
+        }
+        let _ = window.settle();
+        let film = TimelineId(film.as_u64().unwrap());
+        (window, film, MenuId(menu.as_u64().unwrap()), bare)
+    }
+
+    /// M6.1168: the preview of a project whose disc goes without what nothing leads to opens, says what that is (also
+    /// while the film plays), and shows and names the items that are on the disc. It said "the project check found
+    /// errors: timeline 1 has no video", though the build worked.
+    #[test]
+    fn the_preview_opens_without_what_is_left_off_the_disc() {
+        for kind in ["dvd", "bluRay"] {
+            let dir = disccraft_test_support::TempDir::new("preview-left-off").unwrap();
+            let (mut window, film, main, bare) = window(dir.path(), kind, true);
+            let left = "Left off the disc, as nothing leads there and it would stop the build: Unused, Bare";
+            window.app.open_project_preview(json!({}));
+            assert!(
+                window.app.project_preview.is_some(),
+                "{kind}: {}",
+                window.app.status
+            );
+            let _ = window.settle();
+            assert_eq!(window.app.status, left, "{kind}");
+            let shown = |window: &Window| window.app.preview_info_lines()[0].1.clone();
+            assert_eq!(shown(&window), "Main", "{kind}");
+            let here = window.app.preview_here();
+            assert_eq!(here, Some((Selection::Menu(main), None)), "{kind}");
+
+            window.app.send_remote(RemoteKey::Enter);
+            let _ = window.pass(Vec::new());
+            assert_eq!(shown(&window), "Film", "{kind}");
+            assert_eq!(window.app.preview_playback_timeline(), Some(film), "{kind}");
+            let here = window.app.preview_here().map(|(item, _)| item);
+            assert_eq!(here, Some(Selection::Timeline(film)), "{kind}");
+            assert_eq!(window.app.status, left, "{kind}");
+            assert_eq!(window.app.preview_stream_counts(), (1, 0), "{kind}");
+
+            for (from, name) in [
+                (Selection::Timeline(film), "Film"),
+                (Selection::Menu(main), "Main"),
+                // What is left off can be looked at all the same.
+                (Selection::Menu(bare), "Bare"),
+            ] {
+                window.app.preview_from(from);
+                let _ = window.pass(Vec::new());
+                assert_eq!(shown(&window), name, "{kind}: {}", window.app.status);
+            }
+        }
+    }
+
+    /// M6.1168: a button's transition plays, under its name, and then the film its button leads to: the title the disc has
+    /// for it is none of the project's, and the preview stood on black.
+    #[test]
+    fn a_buttons_transition_plays_and_leads_on() {
+        let dir = disccraft_test_support::TempDir::new("preview-transition").unwrap();
+        let (mut window, film, main, _) = window(dir.path(), "dvd", false);
+        let sweep = dir.join("sweep.m2v");
+        crate::evening_tests::video(&sweep, 1);
+        let asset = window.run("asset.import", json!({ "path": sweep }))["asset"].clone();
+        let set = json!({ "menu": main.0, "button": 0, "asset": asset });
+        let _ = window.run("button.setTransition", set);
+        window.app.open_project_preview(json!({}));
+        let _ = window.settle();
+        window.app.send_remote(RemoteKey::Enter);
+        let _ = window.pass(Vec::new());
+        assert_eq!(window.app.preview_info_lines()[0].1, "Transition: Play");
+        let item = window.app.preview_here();
+        assert_eq!(item, None, "no item of the project");
+        let started = std::time::Instant::now();
+        while window.app.preview_playback_timeline() != Some(film) {
+            assert!(started.elapsed().as_secs() < 120, "{}", window.app.status);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let _ = window.pass(Vec::new());
+        }
+        assert_eq!(window.app.preview_info_lines()[0].1, "Film");
+    }
+
+    /// M6.1176: each button of the preview's bar has a name for assistive technology, also while it cannot be pressed.
+    /// They show a picture alone, and had at most a description.
+    #[test]
+    fn the_bars_buttons_have_names() {
+        let dir = disccraft_test_support::TempDir::new("preview-names").unwrap();
+        let (mut window, _, _, _) = window(dir.path(), "bluRay", false);
+        window.app.open_project_preview(json!({}));
+        window.ctx.enable_accesskit();
+        let _ = window.settle();
+        // On the menu: nothing plays, the remote works.
+        let on_menu = [
+            ("Where the picture is shown", true),
+            ("Title", true),
+            ("Menu", false),
+            ("Pop-up Menu", false),
+            ("Arrows and Enter of the remote", true),
+            ("Previous Chapter", false),
+            ("Stop", true),
+            ("Pause", false),
+            ("Play", false),
+            ("Next Chapter", false),
+            ("Run the End Action", false),
+            ("Go to Chapter", false),
+        ];
+        let buttons = window.buttons();
+        for (name, enabled) in on_menu {
+            assert!(
+                buttons.contains(&(name.to_owned(), enabled)),
+                "{name}: {buttons:?}"
+            );
+        }
+        assert!(window.unnamed().is_empty(), "{:?}", window.unnamed());
+
+        // In the film they can be pressed.
+        window.app.send_remote(RemoteKey::Enter);
+        let _ = window.pass(Vec::new());
+        let buttons = window.buttons();
+        for name in ["Menu", "Previous Chapter", "Pause", "Run the End Action"] {
+            assert!(
+                buttons.contains(&(name.to_owned(), true)),
+                "{name}: {buttons:?}"
+            );
+        }
+        assert!(window.unnamed().is_empty(), "{:?}", window.unnamed());
     }
 }

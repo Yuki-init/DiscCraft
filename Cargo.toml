@@ -136,15 +136,15 @@ craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfc
 # craft-libs' suite theme store (MIT OR Apache-2.0), the same revision: the theme selection the Craft apps share
 # (`ArtCraft/themes`) and its library (M9.81).
 craft-theme-store = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
-photocraft-io = { git = "https://github.com/storytold/photocraft", rev = "892970771c8b07b26d0aac62b40eadcff07bed2e" }
-photocraft-doc = { git = "https://github.com/storytold/photocraft", rev = "892970771c8b07b26d0aac62b40eadcff07bed2e" }
-photocraft-compose = { git = "https://github.com/storytold/photocraft", rev = "892970771c8b07b26d0aac62b40eadcff07bed2e" }
-photocraft-geom = { git = "https://github.com/storytold/photocraft", rev = "892970771c8b07b26d0aac62b40eadcff07bed2e" }
-photocraft-raster = { git = "https://github.com/storytold/photocraft", rev = "892970771c8b07b26d0aac62b40eadcff07bed2e" }
+photocraft-io = { git = "https://github.com/storytold/photocraft", rev = "86c5a87da9730abcc08ec4a1f1428e8b72124aa5" }
+photocraft-doc = { git = "https://github.com/storytold/photocraft", rev = "86c5a87da9730abcc08ec4a1f1428e8b72124aa5" }
+photocraft-compose = { git = "https://github.com/storytold/photocraft", rev = "86c5a87da9730abcc08ec4a1f1428e8b72124aa5" }
+photocraft-geom = { git = "https://github.com/storytold/photocraft", rev = "86c5a87da9730abcc08ec4a1f1428e8b72124aa5" }
+photocraft-raster = { git = "https://github.com/storytold/photocraft", rev = "86c5a87da9730abcc08ec4a1f1428e8b72124aa5" }
 # Moving and scaling a button set's layers when a menu is written as a PSD (M6.589): PhotoCraft's own warp of a
 # surface and its type layer block. Both already came in through photocraft-io; the same revision.
-photocraft-algo = { git = "https://github.com/storytold/photocraft", rev = "892970771c8b07b26d0aac62b40eadcff07bed2e" }
-photocraft-text = { git = "https://github.com/storytold/photocraft", rev = "892970771c8b07b26d0aac62b40eadcff07bed2e" }
+photocraft-algo = { git = "https://github.com/storytold/photocraft", rev = "86c5a87da9730abcc08ec4a1f1428e8b72124aa5" }
+photocraft-text = { git = "https://github.com/storytold/photocraft", rev = "86c5a87da9730abcc08ec4a1f1428e8b72124aa5" }
 # PhotoCraft's PSD writer moved to craft-libs: the same revision, for writing test PSDs.
 craft-psd = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
 # craft-libs' caption files (MIT OR Apache-2.0), the same revision: the subtitle formats DiscCraft does not read
@@ -173,8 +173,8 @@ craft-sniff = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfc
 # craft-libs' picture files and colour management (MIT OR Apache-2.0): a photo with a colour profile of its own,
 # HEIC and AVIF pictures (M6.797). The revision PhotoCraft (above) uses, so that there is one copy of them: they move
 # with it.
-craft-cms = { git = "https://github.com/storytold/craft-libs", rev = "f8b06067d2eaad5253971e5210f02a0081750147" }
-craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "f8b06067d2eaad5253971e5210f02a0081750147", default-features = false }
+craft-cms = { git = "https://github.com/storytold/craft-libs", rev = "a7dccb62a08887643d84b1e85b37834d6ffc2de0" }
+craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "a7dccb62a08887643d84b1e85b37834d6ffc2de0", default-features = false }
 # craft-libs' settings storage (MIT OR Apache-2.0), the same revision: DiscCraft's settings in a config.toml with
 # atomic saves, a backup, damaged-file recovery and schema migration, as the other Craft apps keep theirs (M9.62).
 craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "799d5cfcf16e53ec8bf0e90e25ddbc58784dc6a2" }
@@ -271,15 +271,15 @@ craft-audio = { git = "https://github.com/mOqOm/craft-libs", rev = "addcadf6919e
 # linesweeper crates they draw with); consumers patch the same craft-libs revision (craft-libs crates/pdf README): the one
 # PhotoCraft's HEAD uses, for those of its crates that are in DiscCraft's graph.
 [patch.crates-io]
-hayro = { git = "https://github.com/storytold/craft-libs", rev = "f8b06067d2eaad5253971e5210f02a0081750147" }
-hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "f8b06067d2eaad5253971e5210f02a0081750147" }
-hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "f8b06067d2eaad5253971e5210f02a0081750147" }
-hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "f8b06067d2eaad5253971e5210f02a0081750147" }
-hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "f8b06067d2eaad5253971e5210f02a0081750147" }
-hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "f8b06067d2eaad5253971e5210f02a0081750147" }
-linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "f8b06067d2eaad5253971e5210f02a0081750147" }
-vello_common = { git = "https://github.com/storytold/craft-libs", rev = "f8b06067d2eaad5253971e5210f02a0081750147" }
-vello_cpu = { git = "https://github.com/storytold/craft-libs", rev = "f8b06067d2eaad5253971e5210f02a0081750147" }
+hayro = { git = "https://github.com/storytold/craft-libs", rev = "a7dccb62a08887643d84b1e85b37834d6ffc2de0" }
+hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "a7dccb62a08887643d84b1e85b37834d6ffc2de0" }
+hayro-interpret = { git = "https://github.com/storytold/craft-libs", rev = "a7dccb62a08887643d84b1e85b37834d6ffc2de0" }
+hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "a7dccb62a08887643d84b1e85b37834d6ffc2de0" }
+hayro-cmap = { git = "https://github.com/storytold/craft-libs", rev = "a7dccb62a08887643d84b1e85b37834d6ffc2de0" }
+hayro-postscript = { git = "https://github.com/storytold/craft-libs", rev = "a7dccb62a08887643d84b1e85b37834d6ffc2de0" }
+linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "a7dccb62a08887643d84b1e85b37834d6ffc2de0" }
+vello_common = { git = "https://github.com/storytold/craft-libs", rev = "a7dccb62a08887643d84b1e85b37834d6ffc2de0" }
+vello_cpu = { git = "https://github.com/storytold/craft-libs", rev = "a7dccb62a08887643d84b1e85b37834d6ffc2de0" }
 # The Craft suite's egui and winit (the same reviewed fork commits as FilmCraft and the other Craft apps), so the
 # suite's shared UI crates (craft-libs) and the UI ported from them work here as there.
 ecolor = { git = "https://github.com/storytold/egui.git", rev = "c4550042e06a4bb43b2c453464b21e247e295dff" }

@@ -1138,6 +1138,82 @@ fn interlaced_sources_become_moments_of_their_fields_on_the_card() {
     );
 }
 
+/// M6.1166: film that a file has in more pictures than its own (each for two of them and for three in turn, or in two fields
+/// and three), with video of the full rate after it, is found in the pictures that the card decodes: the frames are the CPU's,
+/// also those of a part that starts in the middle. (The card did not take such a file.)
+#[test]
+fn film_in_more_pictures_is_found_on_the_card() {
+    let _one = HARDWARE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("gpu-film").unwrap();
+    let p720 = HdOptions {
+        width: 1280,
+        height: 720,
+        ..options()
+    };
+    // Is there a card that takes a source without film at all?
+    let video = dir.join("video.mp4");
+    pattern(&ffmpeg, &video, (1280, 720, "60000/1001"), 30);
+    if on_card_and_cpu(&ffmpeg, &video, &p720, &dir).is_none() {
+        eprintln!("no NVIDIA card here; skipping");
+        return;
+    }
+    let coded = |name: &str, size: &str, after: &str, coder: &[&str]| {
+        let path = dir.join(name);
+        let part = |rate: &str, count: u32| {
+            format!(
+                "testsrc2=s={size}:r={rate}/1001,scroll=h=0.02,fps=60000/1001,trim=end_frame={count},setpts=N/(60000/1001)/TB"
+            )
+        };
+        let (film, video) = (part("24000", 200), part("60000", 80));
+        // (Small ones would be in an SD video's colours otherwise.)
+        let hd = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709";
+        let graph = format!("{film}[a];{video}[b];[a][b]concat=n=2:v=1{after},format=yuv420p,{hd}");
+        let mut arguments = vec!["-filter_complex", &graph];
+        arguments.extend(["-c:v", "libx264", "-preset", "ultrafast", "-qp", "8"]);
+        arguments.extend(coder);
+        let name = path.to_string_lossy().into_owned();
+        arguments.push(&name);
+        run(&ffmpeg, &arguments);
+        path
+    };
+    let fields = ",tinterlace=mode=interleave_top,setfield=tff";
+    let interlaced = ["-flags", "+ildct+ilme", "-x264-params", "tff=1:bframes=0"];
+    let sources = [
+        coded("same.mp4", "1280x720", "", &[]),
+        coded("smaller.mkv", "640x360", "", &[]),
+        coded("fields.m2ts", "640x480", fields, &interlaced),
+        coded("fields.mkv", "1280x720", fields, &interlaced),
+    ];
+    let p24 = HdOptions {
+        fps_num: 24,
+        fps_den: 1,
+        ..p720.clone()
+    };
+    for source in &sources {
+        for (options, start, frames) in [
+            (&p720, Tick(0), 112),
+            (&p24, Tick(254_016_000_000 * 3 / 2), 76),
+        ] {
+            let what = format!(
+                "{} at {}/{}",
+                source.display(),
+                options.fps_num,
+                options.fps_den
+            );
+            let (card, cpu, made) = on_card_and_cpu_from(&ffmpeg, (source, start), options, &dir)
+                .unwrap_or_else(|| panic!("the card did not take {what}"));
+            assert!(made.abs_diff(frames) <= 1, "{what}: {made} frames");
+            same_frames((&card, &cpu), 1280, (&[], &[]), &what);
+        }
+    }
+}
+
 /// The system's hardware H.264 encoder (Media Foundation's; NVIDIA's on an NVIDIA card) opened, fed a few small
 /// pictures, finished and dropped over and over on four threads at once. NVIDIA's encoder can still have a work item
 /// of its own queued when it is shut down: released at once, the item ran on the freed encoder (0xc0000005, the whole

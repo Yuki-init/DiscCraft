@@ -216,7 +216,9 @@ impl MovingThumbnails {
                     let Ok(reader) = FrameReader::open_own(&file) else {
                         continue;
                     };
-                    let reader = Arc::new(reader.on_a_disc_of(rate).with_same_times());
+                    let reader = reader.on_a_disc_of(rate).with_same_times();
+                    // M6.1167: a film in more pictures than its own, by its own.
+                    let reader = Arc::new(reader.with_the_films_own_pictures(rate, interlaced));
                     opened.push(reader.clone());
                     reader
                 }
@@ -464,6 +466,13 @@ mod tests {
 
     /// An NTSC elementary stream of flat pictures of these lumas.
     fn video(lumas: impl Iterator<Item = u8>) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        coded(lumas.map(|luma| vec![luma; 720 * 480]))
+    }
+
+    /// An NTSC elementary stream of grey pictures of these luma samples.
+    fn coded(
+        pictures: impl Iterator<Item = Vec<u8>>,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let mut encoder = Encoder::new(EncoderConfig {
             standard: disccraft_mpeg2venc::Standard::Ntsc,
             gop_size: 1,
@@ -474,11 +483,11 @@ mod tests {
             pulldown: false,
         })?;
         let mut stream = Vec::new();
-        for luma in lumas {
+        for y in pictures {
             stream.extend(encoder.encode_frame(&disccraft_mpeg2venc::Frame420 {
                 width: 720,
                 height: 480,
-                y: vec![luma; 720 * 480],
+                y,
                 cb: vec![128; 360 * 240],
                 cr: vec![128; 360 * 240],
             })?);
@@ -645,6 +654,82 @@ mod tests {
             }
             assert_eq!(left(), Some(then), "after {frames:?}");
         }
+        Ok(())
+    }
+
+    /// M6.1167: of a film that its file has in more pictures (in 29.97 a second every fourth one twice), a button on a disc of
+    /// the film's rate shows one after the other, and the same ones each time that it plays. (Chosen by the clock, every
+    /// fourth one came twice, and the next one was left out.)
+    #[test]
+    fn a_film_in_a_button_is_shown_one_picture_after_the_other()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = disccraft_test_support::TempDir::new("film-thumbnail")?;
+        let film = dir.path().join("film.m2v");
+        // A bar goes on by 8 pixels in each picture of the film, and is back after 80 of them.
+        let picture = |index: usize| -> Vec<u8> {
+            let bar = 24 + index * 4 / 5 % 80 * 8;
+            let line = (0..720).map(|x| {
+                if (bar..bar + 16).contains(&x) {
+                    235
+                } else {
+                    16
+                }
+            });
+            line.cycle().take(720 * 480).collect()
+        };
+        std::fs::write(&film, coded((0..150).map(picture))?)?;
+        let mut project = Project::default();
+        let asset = project.add_asset(&film)?;
+        let timeline = project.add_timeline(asset, None)?;
+        let menu = project.add_menu(None)?;
+        let area = Some(disccraft_project::Rect {
+            x: 60,
+            y: 60,
+            w: 360,
+            h: 240,
+        });
+        let link = Link::Timeline {
+            id: timeline,
+            chapter: 0,
+        };
+        let button = project.add_button(menu, String::new(), area, link)?;
+        project
+            .menu_mut(menu)
+            .and_then(|menu| menu.buttons.get_mut(button))
+            .ok_or("no button")?
+            .thumbnail = Some(disccraft_project::ThumbnailArea::WHOLE);
+        let menu = project.menu(menu).ok_or("no menu")?.clone();
+        // Where the bar is, in the film's pictures.
+        let shown = |frame: &super::ThumbnailFrame| -> Option<i64> {
+            let line = frame.rgb.chunks(frame.width * 3).nth(frame.height / 2)?;
+            let levels: Vec<f64> = line
+                .iter()
+                .step_by(3)
+                .map(|byte| f64::from(*byte))
+                .collect();
+            let sum: f64 = levels.iter().sum();
+            let middle: f64 = levels
+                .iter()
+                .enumerate()
+                .map(|(x, v)| (x as f64 + 0.5) * v)
+                .sum();
+            let middle = middle / sum * 720.0 / frame.width as f64;
+            Some(((middle - 32.0) / 8.0).round() as i64)
+        };
+        let moving = MovingThumbnails::open(&project, &menu, (24_000, 1001), false);
+        let mut numbers = Vec::new();
+        for frames in [0..50, 50..120, 120..180] {
+            for (pictures, _) in moving.frames_at(frames, 180)? {
+                numbers.push(pictures.first().and_then(shown).ok_or("no picture")?);
+            }
+        }
+        // (It plays for 120 of the disc's frames.)
+        let (first, second) = numbers.split_at(120);
+        let on =
+            |two: &[i64]| (two.last().unwrap_or(&0) - two.first().unwrap_or(&0)).rem_euclid(80);
+        let steps: Vec<i64> = first.windows(2).map(on).collect();
+        assert!(steps.iter().skip(1).all(|step| *step == 1), "{steps:?}");
+        assert_eq!(first.get(..second.len()), Some(second));
         Ok(())
     }
 

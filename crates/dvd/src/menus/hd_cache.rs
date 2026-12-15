@@ -133,8 +133,8 @@ fn transport_stream(codec: HdCodec, data: &[u8], units: &[AccessUnit]) -> Option
 
 /// Writes `path` whole with `write`: under another name first, then renamed.
 fn whole(path: &Path, write: impl FnOnce(&Path) -> Option<()>) -> Option<()> {
-    let part = path.with_extension(format!("{}.part", crate::prepare::part_number()));
-    let written = write(&part).and_then(|()| std::fs::rename(&part, path).ok());
+    let part = path.with_extension(format!("{}.part", crate::prepare::part_tag()));
+    let written = write(&part).and_then(|()| disccraft_project::finish_file(&part, path).ok());
     if written.is_none() {
         let _ = std::fs::remove_file(&part);
     }

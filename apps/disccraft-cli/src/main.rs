@@ -21,7 +21,7 @@ mod room;
 use clap::{Parser, Subcommand};
 use disccraft_build::{BuildOptions, OutputKind, Source};
 use disccraft_engine::{Session, commands};
-use disccraft_project::Project;
+use disccraft_project::{DiscKind, Project};
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,7 +43,11 @@ macro_rules! tell {
 const MAX_SCRIPT_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Parser)]
-#[command(name = "disccraft-cli", version, about = "DiscCraft headless CLI")]
+#[command(
+    name = "disccraft-cli",
+    version = disccraft_project::version::text(),
+    about = "DiscCraft headless CLI"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Sub,
@@ -164,6 +168,10 @@ enum Sub {
     /// object, and exits with 1 when there is an error. Nothing is written
     CheckDisc {
         path: PathBuf,
+        /// Also read the video of a Blu-ray's stream files as a player's decoder takes it (M6.1157): its headers, the buffer
+        /// it says it needs, the times, and the buffers its packets go through. All of the disc is read
+        #[arg(long)]
+        streams: bool,
         /// Print JSON (what was checked, and each problem's severity, kind, file, object and message)
         #[arg(long)]
         json: bool,
@@ -339,7 +347,11 @@ fn run(cli: Cli) -> Result<(), String> {
             erase,
             no_verify,
         } => burn_image(&image, recorder.as_deref(), speed, (erase, !no_verify)),
-        Sub::CheckDisc { path, json } => check_disc::run(&path, json),
+        Sub::CheckDisc {
+            path,
+            streams,
+            json,
+        } => check_disc::run(&path, streams, json),
         Sub::Verify { image, recorder } => verify_disc(&image, recorder.as_deref()),
         Sub::DiscInfo { recorder } => disc_info(recorder.as_deref()),
         Sub::DiscLabel {
@@ -896,6 +908,14 @@ fn build_project(
         // A closed error stream is not a reason to panic.
         let _ = writeln!(std::io::stderr(), "{warning}");
     }
+    // M6.1149: and what will not move smoothly in the Blu-ray format that was chosen.
+    if session.project.settings.kind == DiscKind::BluRay {
+        use std::io::Write;
+        let problems = disccraft_check::check_project(&session.project).into_iter();
+        for problem in problems.filter(|problem| problem.code == "picturesLeftOut") {
+            let _ = writeln!(std::io::stderr(), "warning: {}", problem.message);
+        }
+    }
     let mut params = Map::new();
     params.insert("output".to_string(), Value::String(output.to_string()));
     params.insert(
@@ -987,6 +1007,16 @@ fn print_build_summary(result: &Value) -> Result<(), String> {
     // In MiB (M6.494: 1 MiB = 1,048,576 bytes; it was millions of bytes, named MB).
     let tenths = (total_bytes.saturating_mul(10) + (1 << 19)) >> 20;
 
+    // M6.1143: what nothing leads to and would have stopped the build.
+    let left_off = result.get("leftOff").and_then(Value::as_array);
+    for item in left_off.into_iter().flatten() {
+        let of = |key| item.get(key).and_then(Value::as_str).unwrap_or_default();
+        eprintln!(
+            "warning: the {} \"{}\" is left off the disc: nothing leads to it, and it would stop the build",
+            of("kind"),
+            of("name")
+        );
+    }
     say(&format!("Wrote: {output}"))?;
     say(&format!(
         "{titles} titles / {chapters} chapters / {}.{} MiB / {seconds:.1} s",

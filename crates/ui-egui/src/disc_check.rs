@@ -78,6 +78,7 @@ fn stopped_report() -> VerifyReport {
     VerifyReport {
         format: None,
         checked: Vec::new(),
+        streams: Vec::new(),
         problems: vec![Problem {
             severity: Severity::Error,
             kind: "unreadable",

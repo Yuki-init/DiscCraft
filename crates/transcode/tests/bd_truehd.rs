@@ -212,6 +212,41 @@ fn a_truehd_streams_dolby_digital_is_taken_out() {
     }
 }
 
+/// M6.1153: parts of it that a timeline plays one after the other go on a disc as they are, frame by frame, as those of any
+/// Dolby Digital do; they were decoded and made Dolby Digital again.
+#[test]
+fn parts_of_a_truehd_streams_dolby_digital_are_taken_out() {
+    let dir = TempDir::new("bd-truehd-parts").unwrap();
+    let frames = ac3_frames(&dir);
+    let file = clip(&dir, &frames);
+    let form = disccraft_transcode::ac3_sound(&file, 0).expect("no Dolby Digital");
+    assert_eq!((form.kbps, form.acmod, form.lfe), (192, 2, false));
+    assert_eq!(disccraft_transcode::ac3_sound(&file, 1), None);
+
+    // Frames 10 to 19, two frames of silence, then 30 to 34.
+    let frame = i64::try_from(FRAME).unwrap();
+    let part = |at: i64, from: i64, to: i64| disccraft_transcode::SoundClip {
+        path: &file,
+        stream: 0,
+        at: at * frame,
+        from: from * frame,
+        to: Some(to * frame),
+        moved: None,
+    };
+    let out = dir.join("parts.ac3");
+    let delay = disccraft_transcode::write_ac3(&[part(0, 10, 20), part(12, 30, 35)], &out);
+    assert_eq!(delay.unwrap(), 0);
+    let written = std::fs::read(&out).unwrap();
+    let written: Vec<&[u8]> = written.chunks(768).collect();
+    assert_eq!(written.len(), 17);
+    assert_eq!(written[..10].concat(), frames[10..20].concat());
+    assert_eq!(written[10], written[11], "silence");
+    assert_eq!(written[12..].concat(), frames[30..35].concat());
+    if let Some(ffmpeg) = ffmpeg() {
+        assert_decodes(&ffmpeg, &out, 17);
+    }
+}
+
 /// E-AC-3 frames (made by ffmpeg) on a TrueHD stream's PID are not taken for AC-3: there is no Dolby Digital to take
 /// out.
 #[test]

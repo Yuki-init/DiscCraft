@@ -536,8 +536,10 @@ fn the_preview_model_is_the_discs() -> Result<(), Box<dyn Error>> {
     )?;
     {
         let menu = project.menu_mut(top).ok_or("menu")?;
-        // A moving menu (menu audio) played twice, then its end action.
+        // A moving menu (menu audio) played twice, then its end action. (A shorter one is on the disc twice in a row, and
+        // played once.)
         menu.audio = Some(song);
+        menu.duration_seconds = Some(10);
         menu.loops = Some(disccraft_project::MenuLoops::Times(2));
         menu.end_action = Link::Menu {
             id: second,
@@ -582,7 +584,8 @@ fn the_preview_model_is_the_discs() -> Result<(), Box<dyn Error>> {
 }
 
 /// A still menu with audio becomes a looping clip with an LPCM stream, and the VMGI declares the menu audio. It is as
-/// long as the audio, or as the menu's duration when it has one (M6.899: the duration was left out).
+/// long as the audio, or as the menu's duration when it has one (M6.899: the duration was left out), and there as often as
+/// makes ten seconds (M6.1179).
 #[test]
 fn builds_a_still_menu_with_audio() -> Result<(), Box<dyn Error>> {
     let fixtures = fixtures();
@@ -654,13 +657,14 @@ fn builds_a_still_menu_with_audio() -> Result<(), Box<dyn Error>> {
         }
         let vm = Vm::start(&model)?;
         expect_location(vm.location(), &Location::Menu { pgcn: 1, button: 1 })?;
-        assert_eq!(pgc.playback_time.0[2], 1);
+        // (The time is in decimal digits.)
+        assert_eq!(pgc.playback_time.0[2], 0x10);
         project.menu_mut(menu).ok_or("menu")?.duration_seconds = Some(3);
         build_video_ts(&project, &out)?;
         let vmgi = disccraft_ifo::read_vmgi(&fs::read(video_ts.join("VIDEO_TS.IFO"))?)?;
         let menus = vmgi.menus.ok_or("no menus")?;
         let pgc = &menus.pgcs.first().ok_or("no menu PGC")?.pgc;
-        assert_eq!((pgc.audio_streams, pgc.playback_time.0[2]), (1, 3));
+        assert_eq!((pgc.audio_streams, pgc.playback_time.0[2]), (1, 0x12));
         Ok(())
     })();
     let _ = fs::remove_dir_all(&dir);

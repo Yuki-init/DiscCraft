@@ -20,7 +20,7 @@ use disccraft_transcode::{Answers, NearUnits, video_start_90k};
 use crate::DvdError;
 use crate::closed_up::ClosedUp;
 use crate::prepare::{
-    audio_cache_key, first_sequence_header_matches, first_sequence_header_size, part_number,
+    audio_cache_key, first_sequence_header_matches, first_sequence_header_size, part_tag,
 };
 
 /// The fastest AC-3 a DVD carries, kbit/s.
@@ -160,11 +160,14 @@ pub(crate) fn inside_to_cache(
     fs::create_dir_all(cache_dir).map_err(|err| crate::io_error(cache_dir, err))?;
     let key = audio_cache_key(path)?;
     let out = crate::cache::file(cache_dir, &format!("{key}.inside.ac3"));
+    // M6.1188: made once, however many titles want it at the same time.
+    let lock = crate::cache::making(&out);
+    let _alone = crate::cache::alone(&lock);
     if !out.is_file() {
-        let part = format!("{key}.inside.{}.part", part_number());
+        let part = format!("{key}.inside.{}.part", part_tag());
         let part = crate::cache::file(cache_dir, &part);
         let _ = fs::copy(&sound.path, &part).map_err(|err| crate::io_error(&part, err))?;
-        fs::rename(&part, &out).map_err(|err| crate::io_error(&part, err))?;
+        disccraft_project::finish_cached(&part, &out).map_err(|err| crate::io_error(&out, err))?;
     }
     Ok(Some(out))
 }
@@ -327,17 +330,34 @@ fn video_plan(
 /// when they go on a disc as they are, so that the others are at their times ([`crate::on_time`]): it is taken out by its
 /// index then. The answer is remembered.
 pub(crate) fn is_evened(path: &Path) -> bool {
-    disccraft_transcode::remembered("shown on time", path, || {
+    is_held_within(path)
+        || disccraft_transcode::remembered("shown on time", path, || {
+            let (source, file) = open(path)?;
+            let evened = || {
+                let index = file.find(Kind::Video, |codec| *codec == Codec::Mpeg2Video)?;
+                let joints = disccraft_transcode::ts_index::joints(path);
+                let recordings = crate::open_start::recordings(&source, &file, index, &joints)?;
+                let start = video_start_90k(&file)?;
+                let none = |_| None;
+                crate::on_time::evened((&source, &file), index, &recordings, start, &none)
+            };
+            Some(evened().is_some())
+        })
+}
+
+/// M6.1190: whether some of those pictures are shown for longer in the middle of a group of pictures ([`is_evened`]): what
+/// was taken out of it before is taken out again. The answer is remembered.
+pub(crate) fn is_held_within(path: &Path) -> bool {
+    disccraft_transcode::remembered("held within groups", path, || {
         let (source, file) = open(path)?;
-        let evened = || {
+        let held = || {
             let index = file.find(Kind::Video, |codec| *codec == Codec::Mpeg2Video)?;
             let joints = disccraft_transcode::ts_index::joints(path);
             let recordings = crate::open_start::recordings(&source, &file, index, &joints)?;
             let start = video_start_90k(&file)?;
-            let none = |_| None;
-            crate::on_time::evened((&source, &file), index, &recordings, start, &none)
+            crate::on_time::holds_within((&source, &file), index, &recordings, start)
         };
-        Some(evened().is_some())
+        Some(held() == Some(true))
     })
 }
 
@@ -701,6 +721,8 @@ pub(crate) fn demux_to_cache(
         }
     };
     let (name, extension) = match &sound {
+        // "4": M6.1190, and in the middle of a group of pictures where packets were lost.
+        None if is_held_within(path) => ("demux-video-4".to_owned(), "m2v"),
         // "3": each at its time, where a recording was paused (M6.1082).
         None if is_evened(path) => ("demux-video-3".to_owned(), "m2v"),
         // "2": without the picture a recording is cut in (M6.783).
@@ -713,6 +735,9 @@ pub(crate) fn demux_to_cache(
     };
     let out = crate::cache::file(cache_dir, &format!("{key}.{name}.{extension}"));
     let marker = crate::cache::file(cache_dir, &format!("{key}.{name}.ok"));
+    // M6.1188: made once, however many titles want it at the same time.
+    let lock = crate::cache::making(&out);
+    let _alone = crate::cache::alone(&lock);
     if marker.is_file() && out.is_file() {
         return Ok(out);
     }
@@ -755,7 +780,7 @@ pub(crate) fn demux_to_cache(
         }
     };
 
-    let partial = crate::cache::file(cache_dir, &format!("{key}.{name}.{}.part", part_number()));
+    let partial = crate::cache::file(cache_dir, &format!("{key}.{name}.{}.part", part_tag()));
     let write = || -> Result<(), DvdError> {
         let created = fs::File::create(&partial).map_err(|err| crate::io_error(&partial, err))?;
         let mut writer = std::io::BufWriter::with_capacity(1 << 20, created);
@@ -781,7 +806,7 @@ pub(crate) fn demux_to_cache(
         fs::remove_file(&partial).unwrap_or(());
         return Err(err);
     }
-    fs::rename(&partial, &out).map_err(|err| crate::io_error(&partial, err))?;
+    disccraft_project::finish_file(&partial, &out).map_err(|err| crate::io_error(&out, err))?;
     fs::write(&marker, b"ok").map_err(|err| crate::io_error(&marker, err))?;
     Ok(out)
 }
@@ -1200,7 +1225,7 @@ impl TsUnits {
                 self.path.display()
             )));
         }
-        Ok(bytes)
+        Ok(crate::demux_mkv::starting_with_its_delimiter(bytes))
     }
 }
 
@@ -1381,10 +1406,11 @@ fn mpeg2_es_for_bd(
             })
         })
         .collect::<Result<_, DvdError>>()?;
-    let index_part = crate::cache::file(cache_dir, &format!("{key}.{}.es.idx.part", part_number()));
+    let index_part = crate::cache::file(cache_dir, &format!("{key}.{}.es.idx.part", part_tag()));
     disccraft_transcode::hd::write_h264_index(&index_part, &units)
         .map_err(|err| unsupported(err.to_string()))?;
-    fs::rename(&index_part, &index_path).map_err(|err| crate::io_error(&index_part, err))?;
+    disccraft_project::finish_file(&index_part, &index_path)
+        .map_err(|err| crate::io_error(&index_path, err))?;
     fs::write(&marker, b"ok").map_err(|err| crate::io_error(&marker, err))?;
     Ok(Some(Passthrough::Mpeg2 {
         es,
@@ -1932,7 +1958,7 @@ fn copy_h264_for_bd(path: &Path, cache_dir: &Path) -> Result<(PathBuf, PathBuf),
     let marker = crate::cache::file(cache_dir, &format!("{key}.copied.ok"));
     let unsupported =
         |what: String| DvdError::Unsupported(format!("demux {}: {what}", path.display()));
-    let number = part_number();
+    let number = part_tag();
     let es_part = crate::cache::file(cache_dir, &format!("{key}.{number}.h264.part"));
     let index_part = crate::cache::file(cache_dir, &format!("{key}.{number}.idx.part"));
     let write = || -> Result<(), DvdError> {
@@ -1972,8 +1998,9 @@ fn copy_h264_for_bd(path: &Path, cache_dir: &Path) -> Result<(PathBuf, PathBuf),
         fs::remove_file(&index_part).unwrap_or(());
         return Err(err);
     }
-    fs::rename(&es_part, &es).map_err(|err| crate::io_error(&es_part, err))?;
-    fs::rename(&index_part, &index_path).map_err(|err| crate::io_error(&index_part, err))?;
+    disccraft_project::finish_file(&es_part, &es).map_err(|err| crate::io_error(&es, err))?;
+    disccraft_project::finish_file(&index_part, &index_path)
+        .map_err(|err| crate::io_error(&index_path, err))?;
     fs::write(&marker, b"ok").map_err(|err| crate::io_error(&marker, err))?;
     Ok((es, index_path))
 }
@@ -2329,6 +2356,23 @@ mod tests {
                     if let Some(cached) = cached {
                         assert!(std::fs::read(cached)? == of_sound, "{what}");
                     }
+                    // M6.1153: so does that of the film with a part cut out.
+                    let mut project = disccraft_project::Project::default();
+                    project.settings.kind = kind;
+                    let asset = project.add_asset(&film)?;
+                    let cut = disccraft_project::AudioTrack {
+                        trim_end: Some(20),
+                        more: vec![disccraft_project::AudioClip {
+                            asset,
+                            start: 20,
+                            trim_start: 30,
+                            trim_end: None,
+                        }],
+                        ..disccraft_project::AudioTrack::of(asset)
+                    };
+                    let parts = crate::ac3_track::of_track(&project, &cut);
+                    let parts = parts.map(|form| form.kbps);
+                    assert_eq!(parts, fits.then_some(kbps), "{what}");
                 }
             }
         }

@@ -41,17 +41,30 @@ inside it too.
 
 - Without either option the server stops with an error before it serves anything, and a folder that does not exist
   is refused the same way.
-- A command that names a file outside the roots is not run; the tool's result says which file and which roots.
+- A command that would use a file outside the roots is not run; the tool's result says which file, which roots and what
+  to do. That includes the files a command uses without being told them: the pictures an image script or an SVG drawing
+  names, the media of an EffectCraft project or a SoundCraft session, the rest of the disc around a Blu-ray's `.mpls`,
+  and what is made beside a disc image (`<name>.files`, `<name>.iso.part`, `<name>.layerbreak.txt`). For this reason a
+  DDP image goes into a folder inside a write root, not into the root itself.
 - Opening a project whose media (or other files it refers to) lie outside the read roots is refused: give their
   folder as a read root too.
+- A project in a folder that may only be read can be opened and built. Its transcodes are then kept beside the disc
+  instead of beside the project (`<project>.cache`), unless `cache` names a folder inside a write root; and **Save As**
+  leaves the transcodes it has where they are.
 - **Save** without a path writes the project's own file, so that file must lie inside a write root. Commands that may
-  take subtitles out of a video (into the `<project>.subtitles` folder beside the project) also need that folder
-  inside a write root once the project is saved.
-- Paths are compared after `..` and links are resolved, so a path that only looks as if it were inside a root is
-  refused. A relative path is taken from the folder the server was started in, and handed to the command as a full
-  path.
-- Not covered: DiscCraft's own files (settings, caches, the temporary folder), and the files that a Craft document
-  (such as an EffectCraft project) refers to inside itself, which that app opens.
+  take subtitles or menu pictures out of a video or a disc (into the `<project>.subtitles` and `<project>.menus`
+  folders beside the project) also need these folders inside a write root once the project is saved. `asset.setMetadata`
+  writes into the media file or beside it, so it needs that file inside a write root.
+- Paths are compared after `..` and links (symbolic links, Windows junctions) are resolved, so a path that only looks
+  as if it were inside a root is refused. A relative path is taken from the folder the server was started in, and
+  handed to the command as a full path.
+- Where a command uses all that is in a folder (the ROM content, a disc's folders, the transcodes), the links in that
+  folder may lead only into the roots too. The ROM content is checked when it is set, when a project that has it is
+  opened, and again when the disc is built, as the folder may have changed. With `--bridge`, the ROM content set in the
+  window must therefore lie inside a read root as well. (The window itself and the other `disccraft-cli` commands follow
+  your own links as before.)
+- Not covered: DiscCraft's own files (settings, caches, the temporary folder). The check is made before a command runs:
+  it does not hold another program on the computer that changes the folders while the command runs.
 
 ## 21.2 Driving the running DiscCraft (--bridge)
 
@@ -99,7 +112,7 @@ the window's picture, `disccraft_screenshot`, is added.
 >   Mac), `ui.release`, `ui.type` (`{"text"}`), `ui.focus`, `ui.drop` (`{"paths"}`, files dropped). Positions are in
 >   points from the window's top left. The reply comes once the window has handled the input.
 > - DiscCraft's own: `ui.select` (`{"kind", "id"}`: selects a Project panel item; `kind` is `asset`, `timeline`,
->   `menu`, `slideshow`, `playlist`, `chapterPlaylist` or `none`), `ui.show` (`{"panel"}`: a panel to the front),
+>   `menu`, `slideshow`, `playlist`, `chapterPlaylist`, `folder` or `none`), `ui.show` (`{"panel"}`: a panel to the front),
 >   `ui.action` (`{"action"}`: a menu command), `ui.preview` (opens the Project Preview, or says why it cannot),
 >   `ui.remote` (`{"key"}`: the preview's remote: `Up`, `Down`, `Left`, `Right`, `Enter`, `Title`, `Menu`, `Popup`,
 >   `Next`, `Previous`) and `ui.closePreview`.

@@ -156,7 +156,10 @@ impl Themes {
         if std::env::var_os("DISCCRAFT_CAPTURE").is_none() {
             use craft_theme_store::{StoreOptions, SuiteDir, SuiteWatch};
             let ctx = ctx.clone();
-            let options = StoreOptions::new(concat!("disccraft ", env!("CARGO_PKG_VERSION")));
+            let options = StoreOptions::new(format!(
+                "disccraft {}",
+                disccraft_project::version::number()
+            ));
             let watch = SuiteWatch::open(&SuiteDir::resolve(false), options, move || {
                 ctx.request_repaint();
             });

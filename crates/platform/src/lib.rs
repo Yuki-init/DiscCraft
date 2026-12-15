@@ -10,6 +10,7 @@
     clippy::unreachable
 )]
 
+pub mod alert;
 pub mod awake;
 #[cfg(target_os = "linux")]
 mod awake_desktop;
@@ -21,6 +22,7 @@ pub mod displays;
 pub mod file_panel;
 pub mod foreground;
 pub mod gpu_convert;
+pub mod held_keys;
 pub mod hw_video;
 pub mod memory;
 pub mod mmc;
@@ -35,11 +37,12 @@ pub use awake::{Awake, awake_during, stay_awake};
 pub use burn::{BurnError, BurnRequest, BurnStep, LayerBoundary, Media, MediaKind, Recorder};
 #[cfg(not(windows))]
 pub use default_app::open_address;
-pub use default_app::open_with_default_app;
+pub use default_app::{open_with_default_app, opens_kind, show_in_file_manager};
 pub use displays::{Display, displays, keep_on_top};
 pub use file_panel::no_file_panel;
 pub use foreground::allow_foreground;
 pub use gpu_convert::{gpu_adapter, use_gpu_conversion};
+pub use held_keys::control_and_shift_held;
 pub use hw_video::{
     HardwareSpeed, HwCodec, HwPacket, HwVideoConfig, HwVideoEncoder, gpu_transcode_factory,
     gpu_transcodes, hardware_encoders, hardware_h264_encoders, hardware_speed, set_hardware_speed,
@@ -47,6 +50,6 @@ pub use hw_video::{
 };
 pub use memory::{bound_transcodes_by_memory, installed_memory_bytes};
 pub use nvdec::{
-    GpuColours, GpuMoments, GpuPlace, GpuScale, GpuSourceCodec, GpuTaps, GpuTimes, GpuTranscoder,
+    GpuColours, GpuMoments, GpuPlace, GpuScale, GpuSourceCodec, GpuTaps, GpuTranscoder,
 };
 pub use priority::{decode_what_is_shown_first, give_way, raise_this_thread};

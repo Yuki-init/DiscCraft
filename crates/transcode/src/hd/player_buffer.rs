@@ -7,6 +7,9 @@
 //! of pictures that do not fit are encoded again, all at one quantiser, the finest at which they do (it is looked for with a
 //! few trials; the same size in two passes looked a little worse). A stream that fits stays as it is.
 //!
+//! M6.1159: the same for a picture that is larger than the level allows one to be ([`Buffer::room`]): a photograph full of
+//! detail, which a slideshow's encoder makes as fine as there is room in the buffer, or the first picture of a scene.
+//!
 //! The new groups take the old ones' place in the file. They are never larger; the rest is zeros, which may stand before any
 //! start code (ITU-T H.264 B.1), and belongs to no access unit.
 
@@ -14,7 +17,7 @@ use std::ops::Range;
 
 use super::AccessUnit;
 use crate::TranscodeError;
-use crate::h264_hrd::{BIT_RATE, CPB_SIZE};
+use crate::h264_hrd::{BIT_RATE, CPB_SIZE, nals};
 
 /// The bits left free of the buffer by the groups that are encoded again.
 const SPARE: i64 = 500_000;
@@ -41,31 +44,58 @@ pub(super) struct Buffer {
     rate: i64,
     /// The bytes an access unit gets on its way onto the disc, at most.
     added: i64,
+    /// The macroblocks of a frame of H.264; 0 for MPEG-2, whose levels have no limit for a picture alone.
+    blocks: i64,
+    /// How long after its first field an interlaced stream's frame has its second one (90 kHz); 0 for frames.
+    field: i64,
+}
+
+/// The most bits a second of time is for the pictures of level 4.1 (ITU-T H.264 A.3.1 d, A.3.3 j): 384 samples of each of
+/// 245,760 macroblocks, compressed to a half at the least.
+const LEVEL_RATE: i64 = 384 * 8 * 245_760 / 2;
+
+/// The most bytes the first picture of a stream at level 4.1 has that is a frame of `width` by `height` (A.3.1 c, A.3.3 i).
+pub(super) fn largest_first(width: u32, height: u32) -> i64 {
+    blocks(width, height) * 384 / 2
+}
+
+/// The macroblocks of a frame; for a small one as many as take the least time between pictures (1/172 s).
+fn blocks(width: u32, height: u32) -> i64 {
+    let across = |size: u32| i64::from(size.div_ceil(16));
+    (across(width) * across(height)).max(245_760 / 172)
 }
 
 impl Buffer {
     /// The buffer of a stream of at most `kbps`. Of an interlaced stream's frame, the second field's bits may come no earlier
     /// than half a frame after the first one's: `field` is how long that is (90 kHz).
-    pub(super) fn new(kbps: u32, field: Option<i64>) -> Self {
+    pub(super) fn new(kbps: u32, field: Option<i64>, (width, height): (u32, u32)) -> Self {
         let most = i64::from(BIT_RATE);
         let late = field.map_or(0, |field| field.saturating_mul(most) / 90_000);
         Self {
             size: i64::from(CPB_SIZE).saturating_sub(late),
             rate: i64::from(kbps).saturating_mul(1000).clamp(1, most),
             added: MESSAGES,
+            blocks: blocks(width, height),
+            field: field.unwrap_or(0).max(0),
         }
     }
 
     /// M6.1030: the buffer of `bits` of an MPEG-2 stream of at most `kbps`. Its encoder fills it to the last bit, counted in
     /// pictures: the times here are rounded, so it gets as much more as comes in a few of their ticks.
     pub(super) fn of_mpeg2(bits: u64, kbps: u32) -> Self {
-        let all = Self::new(kbps, None);
+        let all = Self::new(kbps, None, (0, 0));
         let size = i64::try_from(bits).unwrap_or(i64::MAX);
         Self {
             size: size.saturating_add(all.rate / 90_000 * 8),
             added: 0,
+            blocks: 0,
             ..all
         }
+    }
+
+    /// The same buffer, whatever a picture alone has.
+    pub(super) fn alone(self) -> Self {
+        Self { blocks: 0, ..self }
     }
 
     /// The bits of an access unit.
@@ -73,16 +103,84 @@ impl Buffer {
         (i64::from(unit.len) + self.added) * 8
     }
 
-    /// The bits of each of `units`.
-    fn sizes(self, units: &[AccessUnit]) -> Vec<i64> {
-        units.iter().map(|unit| self.bits(unit)).collect()
+    /// M6.1159: how much of their size (1: all of it) the level allows the pictures of an access unit of `len` bytes, the first
+    /// `first` of them its first field's if it is two (0: it is a frame). Each may be as large as the time since the picture
+    /// before it allows: `passed` is the time since the access unit before (`None`: there is none), `behind_two` whether that
+    /// one was two fields, the second of which came later.
+    fn room(self, passed: Option<i64>, behind_two: bool, (len, first): (u32, u32)) -> f64 {
+        if self.blocks == 0 {
+            return f64::MAX;
+        }
+        let most = |time: i64| time.clamp(0, 90_000) * LEVEL_RATE / 90_000;
+        let of = |bytes: u32, most: i64| most as f64 / ((i64::from(bytes) + self.added) * 8) as f64;
+        let parts = if first > 0 { 2 } else { 1 };
+        let own = passed.map_or(self.blocks * 384 * 4 / parts, |passed| {
+            most(passed.saturating_sub(if behind_two { self.field } else { 0 }))
+        });
+        if first == 0 {
+            return of(len, own);
+        }
+        of(first, own).min(of(len.saturating_sub(first), most(self.field)))
+    }
+
+    /// M6.1159: the bytes of the first field of each of `units` that was coded as two pictures, a field each (0: as a frame), as
+    /// far as it matters: of those that are too large if it came right behind a second field, and of those before them.
+    /// `read` gets the bytes of one.
+    pub(super) fn firsts(
+        self,
+        units: &[AccessUnit],
+        read: &mut dyn FnMut(&AccessUnit) -> Option<Vec<u8>>,
+    ) -> Vec<u32> {
+        let mut firsts = vec![0; units.len()];
+        if self.field == 0 {
+            return firsts;
+        }
+        let large = |unit: &AccessUnit| self.room(Some(self.field), false, (unit.len, 0)) < 1.0;
+        for (number, unit) in units.iter().enumerate() {
+            let next = units.get(number.saturating_add(1));
+            if (large(unit) || next.is_some_and(large))
+                && let Some(first) = firsts.get_mut(number)
+            {
+                *first = read(unit).map_or(0, |data| first_field(&data));
+            }
+        }
+        firsts
     }
 }
 
-/// Groups of pictures encoded again: their bytes, and their access units in them.
+/// The bytes of the first picture of the access units `unit` (Annex B) of a frame's two fields; 0 for a frame.
+fn first_field(unit: &[u8]) -> u32 {
+    let nals = nals(unit, false);
+    let mut delimiters = nals.iter().filter(|nal| nal.kind == 9);
+    let second = delimiters.nth(1).map_or(0, |nal| nal.from);
+    u32::try_from(second).unwrap_or(0)
+}
+
+/// Groups of pictures encoded again: their bytes, and their access units in them, and the bytes of each one's first field
+/// ([`Buffer::firsts`]).
 pub(super) struct Made {
     pub(super) data: Vec<u8>,
     pub(super) units: Vec<AccessUnit>,
+    pub(super) firsts: Vec<u32>,
+}
+
+impl Made {
+    pub(super) fn of(data: Vec<u8>, units: Vec<AccessUnit>) -> Self {
+        let firsts = units
+            .iter()
+            .map(|unit| bytes(&data, unit).map_or(0, first_field));
+        Self {
+            firsts: firsts.collect(),
+            units,
+            data,
+        }
+    }
+}
+
+/// The bytes of `unit` in its stream `data`.
+pub(super) fn bytes<'a>(data: &'a [u8], unit: &AccessUnit) -> Option<&'a [u8]> {
+    let start = usize::try_from(unit.offset).ok()?;
+    data.get(start..start.checked_add(usize::try_from(unit.len).ok()?)?)
 }
 
 /// Encodes the pictures of a range again, at a quantiser.
@@ -91,22 +189,36 @@ pub(super) type Encode<'a> =
 /// Puts bytes in the place of those of a range of the stream.
 pub(super) type Put<'a> = dyn FnMut(Range<u64>, &[u8]) -> Result<(), TranscodeError> + 'a;
 
-/// The access units of a stream, and the buffer they go through.
+/// The access units of a stream, the bytes of their first fields ([`Buffer::firsts`]; none: they are all frames), and the buffer
+/// they go through.
+#[derive(Clone, Copy)]
 struct Stream<'a> {
     units: &'a [AccessUnit],
+    firsts: &'a [u32],
     buffer: Buffer,
 }
 
-/// A unit that is not all there when it is decoded.
+/// The sizes (bits) of access units, and how much of them the level allows all of them.
+struct Sizes {
+    bits: Vec<i64>,
+    room: f64,
+}
+
+/// A unit that is not all there when it is decoded, or is too large by itself.
 struct Late {
     unit: usize,
     /// The last unit before it (or itself) that the buffer was full for.
     full: usize,
 }
 
-/// Whether the buffer holds `units`.
-pub(super) fn fits(units: &[AccessUnit], buffer: Buffer) -> bool {
-    late(units, buffer, 0).is_none()
+/// Whether the buffer holds `units`, whose first fields have `firsts` bytes ([`Buffer::firsts`]; none: they are all frames).
+pub(super) fn fits(units: &[AccessUnit], firsts: &[u32], buffer: Buffer) -> bool {
+    let stream = Stream {
+        units,
+        firsts,
+        buffer,
+    };
+    late(stream, 0).is_none()
 }
 
 /// The bits that come between the access unit before `unit` and it.
@@ -119,8 +231,9 @@ fn coming(units: &[AccessUnit], unit: usize, buffer: Buffer) -> i64 {
     passed.saturating_mul(buffer.rate) / 90_000
 }
 
-/// The first unit, from `from` on, that comes late.
-fn late(units: &[AccessUnit], buffer: Buffer, from: usize) -> Option<Late> {
+/// The first unit, from `from` on, that comes late or is too large.
+fn late(stream: Stream<'_>, from: usize) -> Option<Late> {
+    let Stream { units, buffer, .. } = stream;
     let mut held = buffer.size;
     let mut full = 0;
     for (number, unit) in units.iter().enumerate() {
@@ -128,7 +241,15 @@ fn late(units: &[AccessUnit], buffer: Buffer, from: usize) -> Option<Late> {
         if before >= buffer.size {
             full = number;
         }
-        held = before.min(buffer.size).saturating_sub(buffer.bits(unit));
+        let size = buffer.bits(unit);
+        held = before.min(buffer.size).saturating_sub(size);
+        if stream.room(number) < 1.0 && number >= from {
+            // (Its own group alone has to get smaller.)
+            return Some(Late {
+                unit: number,
+                full: number,
+            });
+        }
         if held < 0 {
             if number >= from {
                 return Some(Late { unit: number, full });
@@ -141,6 +262,54 @@ fn late(units: &[AccessUnit], buffer: Buffer, from: usize) -> Option<Late> {
 }
 
 impl Stream<'_> {
+    /// The bytes of the first field of unit `unit` (0: it is a frame).
+    fn first(&self, unit: usize) -> u32 {
+        self.firsts.get(unit).copied().unwrap_or(0)
+    }
+
+    /// How much of its size the level allows unit `unit` ([`Buffer::room`]).
+    fn room(&self, unit: usize) -> f64 {
+        let of = |unit: usize| self.units.get(unit);
+        let before = unit.checked_sub(1);
+        let passed = before.and_then(|before| of(unit)?.dts.checked_sub(of(before)?.dts));
+        let behind_two = before.is_some_and(|before| self.first(before) > 0);
+        let len = of(unit).map_or(0, |unit| unit.len);
+        self.buffer
+            .room(passed, behind_two, (len, self.first(unit)))
+    }
+
+    /// The sizes of `made`, whose first fields have `firsts` bytes, in the place of the units from `start` on.
+    fn sizes(&self, start: usize, made: &[AccessUnit], firsts: &[u32]) -> Sizes {
+        // (The unit before them is the stream's.)
+        let lead = start.saturating_sub(1)..start;
+        let own = |unit: &AccessUnit| unit.clone();
+        let units = self.units.get(lead.clone()).unwrap_or_default().iter();
+        let units: Vec<AccessUnit> = units.chain(made).map(own).collect();
+        let behind = firsts.iter().copied().chain(std::iter::repeat(0));
+        let firsts: Vec<u32> = lead
+            .clone()
+            .map(|unit| self.first(unit))
+            .chain(behind.take(made.len()))
+            .collect();
+        let placed = Stream {
+            units: &units,
+            firsts: &firsts,
+            buffer: self.buffer,
+        };
+        let rooms = (lead.len()..units.len()).map(|unit| placed.room(unit));
+        Sizes {
+            bits: made.iter().map(|unit| self.buffer.bits(unit)).collect(),
+            room: rooms.fold(f64::MAX, f64::min),
+        }
+    }
+
+    /// The sizes of the units `range` as they are.
+    fn own_sizes(&self, range: &Range<usize>) -> Sizes {
+        let units = self.units.get(range.clone()).unwrap_or_default();
+        let firsts: Vec<u32> = range.clone().map(|unit| self.first(unit)).collect();
+        self.sizes(range.start, units, &firsts)
+    }
+
     /// The units that start a group of pictures nothing before is shown after, as [`crate::hd`] makes all of them: the
     /// pictures before one are those of the units before it. The first is 0.
     fn groups(&self) -> Vec<usize> {
@@ -192,9 +361,10 @@ impl Stream<'_> {
         wanted
     }
 
-    /// How much of their size the access units `sizes` (bits, in the place of the stream's `range`) may have (1: all of it)
-    /// for the buffer to hold them and leave what those behind them want, and for them to be no larger than the old ones.
-    fn share(&self, range: &Range<usize>, sizes: &[i64]) -> f64 {
+    /// How much of their size the access units of `sizes` (in the place of the stream's `range`) may have (1: all of it) for the
+    /// buffer to hold them and leave what those behind them want, for them to be no larger than the old ones, and for the
+    /// level to allow each of them.
+    fn share(&self, range: &Range<usize>, sizes: &Sizes) -> f64 {
         let held = self.held_after(range.start.checked_sub(1));
         // (No more than two thirds: a group that wants more is one to encode again itself.)
         let behind = if range.end < self.units.len() {
@@ -213,7 +383,7 @@ impl Stream<'_> {
         let holds = |share: f64| {
             let mut held = held;
             let mut all = 0_i64;
-            for (number, size) in range.clone().zip(sizes) {
+            for (number, size) in range.clone().zip(&sizes.bits) {
                 // `as` saturates.
                 let size = (*size as f64 * share) as i64;
                 let before = held.saturating_add(coming(self.units, number, self.buffer));
@@ -225,7 +395,7 @@ impl Stream<'_> {
             }
             held >= SPARE.max(behind) && all <= old
         };
-        let (mut low, mut high) = (0.0, 8.0);
+        let (mut low, mut high) = (0.0, sizes.room.min(8.0));
         for _ in 0..24 {
             let middle = (low + high) / 2.0;
             if holds(middle) {
@@ -256,8 +426,7 @@ impl Stream<'_> {
         let earliest = of(late.full)?;
         while first > earliest && end.saturating_sub(first) < MOST_GROUPS {
             let range = start(first)..start(end);
-            let sizes = self.buffer.sizes(self.units.get(range.clone())?);
-            if self.share(&range, &sizes) >= SMALLER {
+            if self.share(&range, &self.own_sizes(&range)) >= SMALLER {
                 break;
             }
             first = first.saturating_sub(1);
@@ -297,7 +466,7 @@ impl Stream<'_> {
             if made.units.len() != range.len() || !apart {
                 return Ok(None);
             }
-            let sizes = self.buffer.sizes(&made.units);
+            let sizes = self.sizes(range.start, &made.units, &made.firsts);
             let share = self.share(range, &sizes).max(0.001);
             if let Some((other, other_share)) = before {
                 let halved = (share / other_share).log2().abs();
@@ -334,9 +503,11 @@ impl Stream<'_> {
 }
 
 /// Encodes the groups of pictures of a stream of `units` again that `buffer` does not hold ([`Encode`]), and puts them in the
-/// place of the old ones ([`Put`]): whether there were any. `units` always says what is in the stream, after an error too.
+/// place of the old ones ([`Put`]): whether there were any. `units` always says what is in the stream, after an error too;
+/// `firsts` are the bytes of their first fields ([`Buffer::firsts`]).
 pub(super) fn keep(
     units: &mut Vec<AccessUnit>,
+    mut firsts: Vec<u32>,
     buffer: Buffer,
     encode: &mut Encode<'_>,
     put: &mut Put<'_>,
@@ -344,8 +515,16 @@ pub(super) fn keep(
     let mut changed = false;
     let mut from = 0;
     let mut quantiser = FIRST_TRIAL;
-    while let Some(late) = late(units, buffer, from) {
-        let stream = Stream { units, buffer };
+    firsts.resize(units.len(), 0);
+    loop {
+        let stream = Stream {
+            units,
+            firsts: &firsts,
+            buffer,
+        };
+        let Some(late) = late(stream, from) else {
+            break;
+        };
         let groups = stream.groups();
         // (Every stream made here starts with a group, and there is one at least.)
         let Some(range) = stream
@@ -378,7 +557,8 @@ pub(super) fn keep(
             offset: unit.offset.saturating_add(place),
             ..unit
         });
-        let _ = units.splice(range, moved);
+        let _ = units.splice(range.clone(), moved);
+        let _ = firsts.splice(range, made.firsts);
         changed = true;
     }
     Ok(changed)
@@ -390,8 +570,12 @@ pub(super) fn late_groups(
     buffer: Buffer,
     from: usize,
 ) -> Option<super::LateGroups> {
-    let late = late(units, buffer, from)?;
-    let stream = Stream { units, buffer };
+    let stream = Stream {
+        units,
+        firsts: &[],
+        buffer,
+    };
+    let late = late(stream, from)?;
     let groups = stream.stretch(&stream.groups(), &late);
     Some(super::LateGroups {
         since: late.full,
@@ -402,8 +586,12 @@ pub(super) fn late_groups(
 
 /// M6.1030: how much of their size the units `range` of `units` may have for `buffer` to hold them ([`super::share_in_time`]).
 pub(super) fn share_in_time(units: &[AccessUnit], buffer: Buffer, range: &Range<usize>) -> f64 {
-    let sizes = buffer.sizes(units.get(range.clone()).unwrap_or_default());
-    Stream { units, buffer }.share(range, &sizes)
+    let stream = Stream {
+        units,
+        firsts: &[],
+        buffer,
+    };
+    stream.share(range, &stream.own_sizes(range))
 }
 
 #[cfg(test)]
@@ -416,7 +604,27 @@ mod tests {
         size: 30_000_000,
         rate: 40_000_000,
         added: MESSAGES,
+        blocks: 120 * 68,
+        field: 0,
     };
+
+    /// [`super::fits`] for frames.
+    fn fits(units: &[AccessUnit], buffer: Buffer) -> bool {
+        super::fits(units, &[], buffer)
+    }
+
+    /// [`super::late`] for frames.
+    fn late(units: &[AccessUnit], buffer: Buffer, from: usize) -> Option<Late> {
+        let firsts = &[];
+        super::late(
+            Stream {
+                units,
+                firsts,
+                buffer,
+            },
+            from,
+        )
+    }
     /// A picture of 23.976 a second, 90 kHz.
     const PICTURE: i64 = 3_754;
 
@@ -478,15 +686,13 @@ mod tests {
         let mut tried = Vec::new();
         let changed = keep(
             &mut units,
+            Vec::new(),
             buffer,
             &mut |pictures, quantiser| {
                 tried.push((pictures.clone(), quantiser));
                 let units = title.units(pictures, quantiser);
                 let size = units.iter().map(|unit| unit.len as usize).sum();
-                Ok(Some(Made {
-                    data: vec![quantiser; size],
-                    units,
-                }))
+                Ok(Some(Made::of(vec![quantiser; size], units)))
             },
             &mut |place, new| {
                 let place = place.start as usize..place.end as usize;
@@ -555,10 +761,11 @@ mod tests {
         let _ = finer.splice(48..72, title.units(48..72, found[2] - 1));
         let share = {
             let stream = Stream {
-                units: &mut finer.clone(),
+                units: &finer,
+                firsts: &[],
                 buffer: BUFFER,
             };
-            stream.share(&(48..72), &BUFFER.sizes(&finer[48..72]))
+            stream.share(&(48..72), &stream.own_sizes(&(48..72)))
         };
         assert!(share < 1.0, "{share} at {}", found[2] - 1);
         // The old bytes that are left over are zeros.
@@ -606,8 +813,96 @@ mod tests {
         assert!(kept.tried.len() < 12, "{:?}", kept.tried);
     }
 
+    /// M6.1159: slides of photographs full of detail, whose first pictures the buffer holds.
+    #[test]
+    fn a_picture_is_no_larger_than_its_level_allows() {
+        let mut pictures = vec![2_000; 96];
+        // 1,566,720 bytes are the most for the stream's first picture, and 1,968,236 for another one.
+        (pictures[0], pictures[24]) = (1_700_000, 1_900_000);
+        (pictures[48], pictures[72]) = (2_100_000, 1_000_000);
+        let title = Title {
+            pictures,
+            groups: vec![0, 24, 48, 72],
+        };
+        let units = title.units(0..96, 26);
+        assert!(fits(&units, BUFFER.alone()));
+        let found = late(&units, BUFFER, 0).map(|late| (late.unit, late.full));
+        assert_eq!(found, Some((0, 0)));
+        let found = late(&units, BUFFER, 1).map(|late| (late.unit, late.full));
+        assert_eq!(found, Some((48, 48)));
+        let kept = kept(&title, &[26; 4], BUFFER);
+        assert!(kept.changed && fits(&kept.units, BUFFER));
+        assert_eq!(quantisers(&kept, &title), [27, 26, 27, 26]);
+        assert_eq!(largest_first(1920, 1080), 1_566_720);
+        assert_eq!(largest_first(1280, 720), 691_200);
+    }
+
+    /// M6.1159: a frame coded as two pictures has its second field half a frame later, and the frame behind it half the time.
+    #[test]
+    fn a_picture_behind_a_second_field_has_half_the_time() {
+        let buffer = Buffer::new(40_000, Some(1_501), (1920, 1080));
+        // A frame of 29.97 a second may have 1,574,700 bytes, a picture half a frame behind another 786,956.
+        let delimiter = [0, 0, 0, 1, 9, 0x10];
+        let frame = |len: usize| [&delimiter[..], &vec![0xFF; len - 6]].concat();
+        let fields = |first: usize, second: usize| [frame(first), frame(second)].concat();
+        let late = |coded: &[Vec<u8>]| {
+            let data = coded.concat();
+            let mut offset = 0;
+            let units: Vec<AccessUnit> = (0..)
+                .zip(coded)
+                .map(|(number, unit)| {
+                    let len = unit.len() as u32;
+                    offset += u64::from(len);
+                    AccessUnit {
+                        offset: offset - u64::from(len),
+                        len,
+                        pts: number * 3_003,
+                        dts: number * 3_003,
+                        keyframe: true,
+                    }
+                })
+                .collect();
+            let mut read = 0;
+            let firsts = buffer.firsts(&units, &mut |unit| {
+                read += 1;
+                bytes(&data, unit).map(<[u8]>::to_vec)
+            });
+            let made = Made::of(data.clone(), units.clone());
+            let of = |firsts: &[u32]| {
+                let units = &units;
+                let stream = Stream {
+                    units,
+                    firsts,
+                    buffer,
+                };
+                super::late(stream, 0).map(|late| late.unit)
+            };
+            // (What is not looked at does not matter.)
+            assert_eq!(of(&firsts), of(&made.firsts));
+            (of(&firsts), read)
+        };
+        let small = fields(50_000, 40_000);
+        assert_eq!(late(&[small.clone(), small.clone()]), (None, 0));
+        assert_eq!(late(&[frame(90_000), frame(1_500_000)]), (None, 2));
+        assert_eq!(late(&[small.clone(), frame(1_500_000)]), (Some(1), 2));
+        assert_eq!(late(&[small.clone(), frame(780_000)]), (None, 0));
+        // Each field by itself.
+        assert_eq!(late(&[small.clone(), fields(780_000, 700_000)]), (None, 2));
+        assert_eq!(late(&[small, fields(900_000, 100_000)]), (Some(1), 2));
+        let first = frame(90_000);
+        assert_eq!(
+            late(&[first.clone(), fields(1_500_000, 780_000)]),
+            (None, 2)
+        );
+        assert_eq!(late(&[first, fields(100_000, 800_000)]), (Some(1), 2));
+        // The stream's first: half a frame's 1,566,720.
+        assert_eq!(late(&[fields(780_000, 780_000)]), (None, 1));
+        assert_eq!(late(&[fields(790_000, 100)]), (Some(0), 1));
+    }
+
     #[test]
     fn two_encoders_idr_pictures_never_follow_each_other() {
+        let buffer = BUFFER.alone();
         // 32 Mbit in the first picture of a group, behind a group of one picture.
         let mut pictures = vec![100; 73];
         pictures[25] = 4_000_000;
@@ -615,16 +910,16 @@ mod tests {
             pictures: pictures.clone(),
             groups: vec![0, 24, 25, 49],
         };
-        let found = kept(&behind, &[26; 4], BUFFER);
-        assert!(found.changed && fits(&found.units, BUFFER));
+        let found = kept(&behind, &[26; 4], buffer);
+        assert!(found.changed && fits(&found.units, buffer));
         assert_eq!(quantisers(&found, &behind), [26, 27, 27, 26]);
         // And in a group of one picture.
         let alone = Title {
             pictures,
             groups: vec![0, 25, 26, 50],
         };
-        let found = kept(&alone, &[26; 4], BUFFER);
-        assert!(found.changed && fits(&found.units, BUFFER));
+        let found = kept(&alone, &[26; 4], buffer);
+        assert!(found.changed && fits(&found.units, buffer));
         assert_eq!(quantisers(&found, &alone), [26, 27, 27, 26]);
     }
 
@@ -636,6 +931,7 @@ mod tests {
         let mut tries = 0;
         let changed = keep(
             &mut units,
+            Vec::new(),
             BUFFER,
             &mut |_, _| {
                 tries += 1;
@@ -649,13 +945,14 @@ mod tests {
 
     #[test]
     fn a_frames_second_field_comes_half_a_frame_later() {
-        let whole = Buffer::new(40_000, None);
+        let full = (1920, 1080);
+        let whole = Buffer::new(40_000, None, full);
         assert_eq!(whole, BUFFER);
-        let fields = Buffer::new(40_000, Some(1_501));
+        let fields = Buffer::new(40_000, Some(1_501), full);
         assert_eq!(fields.size, 30_000_000 - 667_111);
         // (More than a Blu-ray's video may have is not filled faster.)
-        assert_eq!(Buffer::new(60_000, None), BUFFER);
-        // 29.6 Mbit at once.
+        assert_eq!(Buffer::new(60_000, None, full), BUFFER);
+        // 29.6 Mbit at once (more than the level allows a picture).
         let unit = AccessUnit {
             offset: 0,
             len: 3_700_000,
@@ -663,7 +960,8 @@ mod tests {
             dts: 0,
             keyframe: true,
         };
-        assert!(fits(std::slice::from_ref(&unit), whole));
-        assert!(!fits(&[unit], fields));
+        let units = [unit];
+        assert!(fits(&units, whole.alone()) && !fits(&units, whole));
+        assert!(!fits(&units, fields.alone()));
     }
 }

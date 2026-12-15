@@ -114,6 +114,9 @@ the arrows below the viewer.
   link and the look (effects, text format, drop shadow, subpicture, video thumbnail, PSD button set), also when pasted
   into another menu. Pasted into another project, it keeps the look; a link that leads to nothing of the same name there
   is unset
+- **Link**: right-click a button and choose where it goes from **Link**, at the top of the menu (timelines and their
+  chapters, slideshows, playlists, other menus and their buttons); it sets all the selected buttons. **Specify Link…**
+  below it opens the dialog. Other ways: [17.7](17-advanced.md#177-five-ways-to-link-buttons)
 - Maximum 36 buttons per menu. Set the **Default button** (the button highlighted when the menu opens, where the arrow keys start) via
   Properties or right-click
 - For 16:9 DVD menus, if there are 18 or fewer buttons, highlights for 4:3 TVs viewing the menu in letterbox are
@@ -349,9 +352,10 @@ Set in the menu sheet of Properties (**Basic / Motion / Pop-up**).
 - On a menu with pages, the background, audio, duration, loops, loop point, motion buttons, aspect ratio, rich color
   highlights and user operations set on one page also go to the pages that had the same setting as that page (in Encore
   all pages are one menu). **End Action** and **Override** are set for each page
-- **Loop** (how many seconds of the video the menu uses, 1 to 30), **Loop #** (how many times it plays), **Loop Point**,
+- **Loop** (how many seconds of the video the menu uses, 1 to 30; at first as long as the video), **Loop #** (how many times it plays), **Loop Point**,
   and for a menu without a video the **Duration** (up to 254 seconds)
-- **End Action** (destination on timeout; also via Menu ▸ Set End Action…) and **Override**
+- **End Action** (destination on timeout; also via Menu ▸ Set End Action…, or the right-click menu outside the menu's
+  buttons) and **Override**
 - Set as Pop-up Menu in **Pop-up** sheet (applies to all pages of that menu), define background timeline / background
   frame (Blu-ray; [16.1](16-bluray.md#161-pop-up-menus))
 

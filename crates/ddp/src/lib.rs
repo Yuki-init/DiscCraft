@@ -341,6 +341,20 @@ fn put(out: &mut [u8], at: usize, bytes: &[u8]) {
 ///
 /// When MAIN.DAT is not the image's size, the layout does not fit a disc, or a file cannot be written.
 pub fn finish(dir: &Path, layout: &Layout) -> Result<(), DdpError> {
+    finish_with(dir, layout, &|_, change| change())
+}
+
+/// A change of a file (it is at the path), made by the caller: again while another program holds the file for a
+/// moment, say (M6.1189).
+pub type Change<'a> = &'a dyn Fn(&Path, &mut dyn FnMut() -> io::Result<()>) -> io::Result<()>;
+
+/// [`finish`], with each change of the image's MAIN.DAT (cut or padded, moved into layer 0's folder) made by `change`:
+/// the image was just written, and a virus scanner may be reading it (M6.1189).
+///
+/// # Errors
+///
+/// As [`finish`].
+pub fn finish_with(dir: &Path, layout: &Layout, change: Change<'_>) -> Result<(), DdpError> {
     let sectors = layout.layer_sectors()?;
     let main = dir.join(MAIN_FILE);
     let held = std::fs::metadata(&main)?.len();
@@ -353,10 +367,9 @@ pub fn finish(dir: &Path, layout: &Layout) -> Result<(), DdpError> {
     let Some(layer_break) = layout.layer_break else {
         let padded = u64::from(sectors.first().copied().unwrap_or(0)) * SECTOR_BYTES;
         // Growing a file fills it with zeros.
-        OpenOptions::new()
-            .write(true)
-            .open(&main)?
-            .set_len(padded)?;
+        change(&main, &mut || {
+            OpenOptions::new().write(true).open(&main)?.set_len(padded)
+        })?;
         std::fs::write(dir.join(CONTROL_FILE), control_data(layout)?)?;
         std::fs::write(dir.join(ID_FILE), ddp_id(layout)?)?;
         return Ok(());
@@ -375,11 +388,10 @@ pub fn finish(dir: &Path, layout: &Layout) -> Result<(), DdpError> {
         tail.set_len(padded)?;
     }
     let moved = first.join(MAIN_FILE);
-    std::fs::rename(&main, &moved)?;
-    OpenOptions::new()
-        .write(true)
-        .open(&moved)?
-        .set_len(split)?;
+    change(&moved, &mut || std::fs::rename(&main, &moved))?;
+    change(&moved, &mut || {
+        OpenOptions::new().write(true).open(&moved)?.set_len(split)
+    })?;
     std::fs::write(first.join(CONTROL_FILE), control_data(layout)?)?;
     std::fs::write(first.join(ID_FILE), ddp_id(layout)?)?;
     if let Some(id) = second_layer_id(layout)? {

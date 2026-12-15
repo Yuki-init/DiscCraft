@@ -216,7 +216,8 @@ fn encoded_h264_says_what_buffer_it_needs() {
     assert!(check(&first, "title") > FRAMES / 2);
     assert_eq!(check(&units(&out, "00002.m2ts"), "still menu"), 0);
     let moving = units(&out, "00003.m2ts");
-    assert!((29..=31).contains(&moving.len()), "{}", moving.len());
+    // M6.1180: a loop of a second is there 30 times in a row.
+    assert!((870..=930).contains(&moving.len()), "{}", moving.len());
     let _ = check(&moving, "moving menu");
 
     // All else is the encode's in the cache, which has none of it.

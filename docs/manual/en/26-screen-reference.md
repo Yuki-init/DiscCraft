@@ -9,7 +9,14 @@
 Every control of the window that the chapters before name only in passing, with what it does: the toggles and buttons
 of each panel, the choices of each list, the tips that appear when the pointer rests on a control, and the names
 DiscCraft gives items that have none of their own. The words are those of the screen (in English when the interface is
-in English); ‹ › marks what DiscCraft fills in (a name, a number, a path). The messages of the status bar are
+in English); ‹ › marks what DiscCraft fills in (a name, a number, a path). A screen reader reads the tip of a button
+that shows only a picture or a symbol as its name. A row of a list or a tree, a slide, a recent project, a box of the
+Flowchart, a button or a text on the menu in the Menu Viewer, and a clip, a subtitle or a chapter point of the Timeline
+it reads by what is seen there: the name and the kind (**Main, Timeline**, **Slide ‹n›**), whether it is chosen and
+whether a folder is open. What of these has the keyboard is outlined in the colour of the panel being worked in,
+after a key (not after a click). Each list is one stop of Tab, and the window's keys work on its chosen rows as after
+a click; the keys of the lists are in
+[19.6 Lists and Slides](19-shortcuts.md#196-lists-and-slides). The messages of the status bar are
 in [23.5 Messages](23-troubleshooting.md#235-messages), the problems of the project check in
 [12.1 Problems and What to Do](12-check.md#121-problems-and-what-to-do).
 
@@ -17,15 +24,18 @@ in [23.5 Messages](23-troubleshooting.md#235-messages), the problems of the proj
 
 | Item | What it does |
 |---|---|
-| The kind icons above the list | **Toggle the kinds of items shown**: click a kind's icon to show only that kind (click again: every kind); Ctrl+click adds or removes it |
+| **▽** at the bottom left (**▼** while a kind is hidden) | **Toggle the kinds of items shown**: a menu of the kinds (**Assets**, **Menus**, **Timelines**, **Slideshows**, **Playlists**, **Chapter Playlists**); the list has those with a check mark |
 | **Show / Hide Columns** | The right-click menu of the column headings: each column on or off |
 | **DVD Transcode Settings** / **Blu-ray Transcode Settings** (columns) | The quality preset each asset is transcoded with for a DVD and for a Blu-ray ([Transcode Settings](05-assets.md#transcode-settings)) |
 | The size column | **Estimated size on the disc after the build** |
 | The type column | **Video file**, **Audio file**, **Image file**, **Subtitle file**, **Other file** |
 | Properties with nothing chosen | **Nothing selected** |
+| Properties with a folder chosen | **Folder** and its **Name:** |
 | The columns hidden at first | **Dimensions**, **Media Category**, **Description**, **File Path** and **Bitrate**: turn them on with **Show / Hide Columns** |
 | **N/A** in the transcode columns | A picture, a subtitle file or another file: nothing is transcoded |
 | The chapters under a selected timeline | Columns **Chapter**, **Name**, **Timeline**, **Chapter In** (where it starts) and **Poster** (its poster frame); a click selects the chapter |
+| A double-click or Enter on an item | Opens it in its viewer, also when it was chosen already: a timeline in the Timeline Viewer, a menu in the Menu Viewer, a slideshow in the Slideshow Viewer, a chapter playlist in the Chapter Playlist Viewer, a playlist in Properties. An asset is chosen, and the preview at the top shows it. A double-click in the Menus and Timelines panels opens a menu or a timeline the same way |
+| A folder's row | A click chooses it (a right-click too); a double-click or Enter opens or closes it, and so does a click on its triangle (**▸** / **▾**), which chooses nothing. **Edit ▸ Rename** (Alt+Ctrl+R) or its **Rename…** gives it a name, typed in the row; Delete or its **Clear** takes it away, what is in it going up to the folder above (Undo puts it back). Drag it onto another folder to put it in there. **Copy** and **Duplicate** are not for a folder |
 | The delete button | **Delete the selected item. Links to it become not set. An asset that is in use cannot be deleted.** |
 | Files dragged over the window | **Drop to import ‹n› items into the project** |
 | A project (`.dcproj`) dragged over the window | **Drop to open this project** |
@@ -171,6 +181,7 @@ index templates ([8.3](08-playlists.md#83-chapter-index)).
 | A track heading's speaker | **Hear This Track in Monitor** |
 | A subtitle track heading's eye | **Show Subtitles in Monitor** |
 | Right-click the ruler or a track | **Add Chapter Point Here**; on a chapter marker **Delete Chapter Point** |
+| Ctrl+wheel over the ruler or the tracks | The playhead a frame back (rolled up) or on (rolled down) a notch, and the Monitor with it; Shift+wheel scrolls sideways, Alt+wheel zooms about the pointer |
 | **Add Audio Clip Here** | The project's audio, or **(no audio assets)** when there is none |
 | **Clear Video Clip** | Removes the clip and leaves its place empty |
 | **Ripple Delete** | **Removes the clip and moves the clips after it up into its place** |
@@ -274,6 +285,9 @@ moves the panel (**Drag the tab to move the panel**).
 | The screen icon | **Where the picture is shown**: **In This Window** or Full Screen on Display n (its size and place) |
 | **Exit Here** | **Close the preview and open what it shows** |
 | **Exit and Return** | **Close the preview and go back to where you were** |
+| The status bar when it opens | **Project Preview**, or what the disc goes without: **Left off the disc, as nothing leads there and it would stop the build: ‹names›** |
+| The third line of a motion menu | **Motion**, **Motion (not rendered)**, or **Rendering** and **Rendering ‹n›%** |
+| **Render** | **A motion menu stands still here until it is rendered** |
 | **Go to Chapter** | Asks for a number (**Enter a chapter number** when it is not one) |
 | The remote's buttons | **Arrows and Enter of the remote** |
 | **Magnification** | 100% or 50% |
@@ -284,7 +298,7 @@ moves the panel (**Drag the tab to move the panel**).
 
 | Dialog | Items |
 |---|---|
-| **New Project** | **Name and Location** (the name starts as **Untitled**; the **▾** beside the location is a menu of the folders used before, **No recent folders** at first); the summary lines **Audio: Dolby Digital (AC-3) 192 kbps stereo, 448 kbps 5.1 (AC-3 and WAV sources are kept)** and **Bitrate: automatic, to fit the disc (video up to 9.8 Mbps)**; Blu-ray sizes **BD100 (100 GB, BDXL 3 layers)** and **BD128 (128 GB, BDXL 4 layers)** |
+| **New Project** | **Name and Location** (the name starts as **Untitled**; the **▾** beside the location, **Recent Folders**, is a menu of the folders used before, **No recent folders** at first); the summary lines **Audio: Dolby Digital (AC-3) 192 kbps stereo, 448 kbps 5.1 (AC-3 and WAV sources are kept)** and **Bitrate: automatic, to fit the disc (video up to 9.8 Mbps)**; Blu-ray sizes **BD100 (100 GB, BDXL 3 layers)** and **BD128 (128 GB, BDXL 4 layers)** |
 | More of **New Project** | **You can change the authoring mode and TV standard later in the disc properties.** **Leave the location empty to choose where to save later.** The summary lines also say **Video: ‹codec›, ‹width› x ‹height›, ‹rate› fps (files that fit go on as they are)**, **Video: MPEG-2, ‹width› x ‹height›, ‹rate› fps, progressive**, **Bitrate: ‹target› Mbps on average, up to ‹rate› (more when the disc has room, less when it is short)** and **Standard definition: HD sources are converted down to SD.** |
 | The start dialog | **No recent projects** until a project is opened; a recent project's **Remove from List** |
 | **Transcode Settings** | **Don't Transcode**: **This video goes on the disc as it is: it is not transcoded**; **Automatic**: **The project's Blu-ray format and codec, at the rate that fits the disc**; the project's row: **The project's settings: its TV standard and Blu-ray format**; **New Preset** (**No presets yet** while there is none). Notes on presets that do not apply: **SD titles are made on an SD Blu-ray (the project's Blu-ray video, Transcode Defaults…)**, **HD titles are made on an HD Blu-ray (the project's Blu-ray video, Transcode Defaults…)**, **An SD Blu-ray's titles all take the project's codec (Transcode Defaults…)**, **A DVD preset is an SD Blu-ray's in MPEG-2 (Transcode Defaults…)**, **Film shown by 3:2 pulldown is a DVD's**, **The project's Blu-ray video is SD: an asset's own format is chosen on an HD Blu-ray (Transcode Defaults…)** |
@@ -314,8 +328,10 @@ moves the panel (**Drag the tab to move the panel**).
 | The file dialogs | The filters **DiscCraft project**, **Video files**, **Image files**, **Menu files**, **Library Files**, **All files** |
 | **About DiscCraft** | **DVD and Blu-ray authoring.** **Version ‹version›**, **License: ‹license›** |
 | **Add Chapter Points at Interval** | **Chapter points are added at every interval from the start.** **‹n› chapter points will be added.** |
+| Ctrl+Shift held as DiscCraft starts | **Ctrl and Shift were held down as DiscCraft started.** **Reset the preferences to their defaults?** **Don't Reset** (the default, and Enter, Esc or closing it) starts with the preferences as they were; **Reset** puts them back ([18. Preferences](18-preferences.md#18-preferences)) |
 | Closing or opening with unsaved changes | **Save changes to ‹name›?**: **Yes** saves, **No** does not, **Cancel** stays |
-| **Build Failed** | **The build stopped with this error. What was already transcoded stays for the next build.** and the error; **Copy** copies it, **OK** closes |
+| **Build Progress** at the end of a build | **The build is done.**, the place, **Titles ‹n› / chapters ‹n› / ‹size›**, **Elapsed: ‹time›** and what was left off; **Open Folder** shows the disc in the file manager, **OK** closes. After writing a disc, what the status bar says |
+| **Build Failed** | **The build stopped with this error. What was already transcoded stays for the next build.** and the error; **Copy** copies it, **OK** closes. For the usual causes it also says what to do: [23.5](23-troubleshooting.md#235-messages) |
 | **Not Enough Free Space** | **The build needs about ‹size›, and there is ‹size› free where it writes (‹folder›). It would stop when the drive is full.** **Cancel** starts no build; **Ignore and Continue** builds all the same (the need is an estimate) |
 | **Project Not Opened** | Why a project could not be opened (from **File ▸ Open Project…**, the recent projects, a dropped file or the command line): [23.5](23-troubleshooting.md#235-messages). The project that was open stays; **OK** closes |
 | **Project Not Saved** | Why the project could not be saved: a full or missing drive, a write-protected folder. **The changes are still in the window. File ▸ Save As… saves them under another name or in another folder.** |
@@ -335,6 +351,9 @@ The small circle beside a link field or an asset field:
 ## 26.16 Layers Panel
 
 A layer's lock is **locked** or **unlocked** (as a screen reader reads it); click the lock to change it.
+The eye and the lock of a row are its **hidden** and **locked** marks for a screen reader, and a row says them after its
+name. A row takes the keyboard as a click: Enter or Space selects it, ← closes a button's set and → opens it, ↑ / ↓
+select the row above / below, and Shift with them selects the button sets from the one selected last.
 
 ## 26.17 Preferences
 

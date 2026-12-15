@@ -360,12 +360,8 @@ fn said(path: &Path, stream: usize) -> Option<Speakers> {
         in_mp4(path, stream)
     } else if crate::ts_probe::looks_like_ts(path) || crate::ts_probe::looks_like_ps(path) {
         let (source, file) = crate::ts_index::open(path)?;
-        let (number, audio) = file
-            .streams
-            .iter()
-            .enumerate()
-            .filter(|(_, stream)| stream.kind() == craft_media::mpegts::Kind::Audio)
-            .nth(stream)?;
+        let number = (*crate::undecoded::in_order(path, &file).get(stream)?)?;
+        let audio = file.streams.get(number)?;
         let read = |unit: usize| crate::near_units::read_unit(&source, &file, number, unit).ok();
         let first = read(0)?;
         in_packets(&audio.codec_params(), &[&first]).or_else(|| {

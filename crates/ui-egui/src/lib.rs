@@ -11,11 +11,14 @@
 //! egui desktop UI for DiscCraft.
 
 mod about;
+mod accessible;
 mod actions;
 mod app;
 mod audio_out;
 mod background;
 mod bluray_import;
+mod build_done;
+mod build_failure;
 mod build_panel;
 mod build_progress;
 mod build_source;
@@ -63,6 +66,7 @@ mod library_files;
 mod library_icons;
 mod library_panel;
 mod link_dialog;
+mod list_keys;
 mod menu_commands;
 mod menu_editor;
 mod menu_graphic;
@@ -89,6 +93,7 @@ mod project_preview;
 mod properties;
 mod recovery;
 mod refresh;
+mod reset_question;
 mod room_check;
 mod route_drag;
 mod sandbox;
@@ -122,6 +127,7 @@ pub use app::DiscCraftApp;
 pub use control::{Control, TOKEN_VAR as CONTROL_TOKEN_VAR};
 pub use fonts::install_fonts;
 pub use help::{enable_media_cache, install_crash_log};
+pub use reset_question::ResetQuestion;
 pub use theme::apply_theme;
 pub use updates::UPDATE_APP;
 
@@ -247,6 +253,7 @@ mod tests {
             total_bytes: 3,
             seconds: 4.0,
             layer_break: None,
+            left_off: Vec::new(),
         };
 
         let mut job = BuildJob::default();

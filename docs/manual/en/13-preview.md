@@ -12,7 +12,11 @@
 Choose **File ▸ Preview** (Alt+Ctrl+Space), or click the play button in the toolbar. This opens a window that plays your
 current project using the built-in VM, without building it. Playback starts from First Play. If you choose **Preview
 from Here** from the right-click menu on a menu or timeline, playback starts from there. You can also test menus with
-overlapping buttons (the build process refuses to proceed until overlaps are fixed).
+overlapping buttons (a DVD is not built until the overlaps are fixed).
+The preview shows the disc as it will be built. What is left off the disc ([Chapter 12](12-check.md#12-checking-the-project))
+is not in it either: the status bar names it when the preview opens (**Left off the disc, as nothing leads there and it
+would stop the build: ‹names›**), and so does the box with the current item when the pointer is over it. A menu that is
+left off can still be looked at with **Preview from Here**.
 The window's size follows the disc's picture and the magnification; it cannot be resized or maximized by hand. At 100%
 the picture is 480 lines high for a DVD (576 for PAL) in its 4:3 or 16:9 shape, and 1920 × 1080 for an HD Blu-ray; the
 window holds it exactly. When that does not
@@ -24,14 +28,14 @@ The control bar at the bottom contains the following items, from left to right.
 
 | Part | Content |
 |---|---|
-| Where it is shown | Click the screen icon to choose **In This Window** or **Full Screen on Display n**. Full screen, the disc's picture fills the chosen display (keeping its shape), and this window shrinks to the control bar and stays above it. On the full-screen side the arrow keys and Enter are the directional pad and Enter too, and Esc brings the picture back into this window |
+| Where it is shown | Click the screen icon to choose **In This Window** or **Full Screen on Display n**. Full screen, the disc's picture fills the chosen display (keeping its shape), and this window shrinks to the control bar and stays above it. On the same display the bar hides after 3 seconds without the mouse or a key, so that the whole picture is seen, and comes back when you move the mouse or press a key (it stays while the pointer is on it or one of its lists is open). On the full-screen side the arrow keys and Enter are the directional pad and Enter too, and Esc brings the picture back into this window |
 | Magnification | Below the screen icons. **100%** (to start with) or **50%**. Choosing one resizes the window |
 | Audio / Subtitles | Next to the speaker and subtitle icons, select the track to play (only while playing a title) |
-| Current Item | Three lines. For a menu: Menu Name / Selected Button / Still or Motion. For a title: Title Name / Chapter / Playback Time |
+| Current Item | Three lines. For a menu: Menu Name / Selected Button / Still or Motion (**Motion (not rendered)** while it stands still, **Rendering ‹n›%** while it is rendered). For a title: Title Name / Chapter / Playback Time |
 | Title / Menu | The T button is the remote control's Title Button. The list button is the Menu button (on Blu-ray, the Pop-up Menu appears below it; [16.1](16-bluray.md#161-pop-up-menus)) |
 | Directional Keys | Use the up, down, left, and right of the round directional pad to move between buttons. The center circle is Enter |
 | Playback | Previous Chapter / Stop / Pause / Play / Next Chapter. Below these are **Run the End Action** and a field for the chapter number (**Go to Chapter**) |
-| Exit | **Exit Here** (opens the item you are viewing and exits) and **Exit and Return** (returns to before opening) |
+| Exit | **Exit Here** (opens the item you are viewing and exits) and **Exit and Return** (returns to before opening). Below them **Render** renders the motion menu that is shown |
 
 ![Project Preview playing a title](../images/en/preview/preview-title.png)
 
@@ -39,6 +43,7 @@ The control bar at the bottom contains the following items, from left to right.
 - Titles play with video and audio. When they finish, the End Action runs. Use the arrow keys and Enter for remote
   control functions, and Space to pause. The digits 1 to 9 press the menu's button of that number, and there are keys
   for the chapters, Title, Menu and the end action ([19.7](19-shortcuts.md#197-project-preview)).
+- The video of a button's **Transition** plays before what the button leads to, as on the disc.
 - A Chapter Playlist plays entries in order (each chapter on the timeline up to the next chapter point). A Slideshow
   displays slides for their specified lengths while playing audio clips.
 
@@ -56,7 +61,7 @@ The control bar at the bottom contains the following items, from left to right.
   >   item each time (up to 99 times here), playing them like a standard player.
 - Rendered Motion Menus (**File ▸ Render ▸ Motion Menu**) play the background video and Motion Buttons, looping from
   the loop point, just like on disc. Before rendering, or after changing the project, it displays the unrendered menu
-  (the first frame of the background). HD Blu-ray Motion Menus also play here after rendering (or after building a disc
+  (the first frame of the background) and says **Motion (not rendered)**; **Render** in the control bar renders it, and then it moves. HD Blu-ray Motion Menus also play here after rendering (or after building a disc
   using the same cache).
 - A title's picture is shown at the disc's size (SD for a DVD, HD for an HD Blu-ray). A clip converted by a build or
   a transcode (**Transcode Now**) plays from the converted video in the build's cache ([14.6](14-build.md#146-about-output); or from

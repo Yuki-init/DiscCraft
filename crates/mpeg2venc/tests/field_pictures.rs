@@ -215,3 +215,58 @@ fn frames_coded_as_field_pictures_decode_as_reconstructed() {
         );
     }
 }
+
+/// FNV-1a of `bytes`.
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The stream of the first `frames` frames of the woven scene at 4 Mbit/s with two B pictures, its pictures each two
+/// field pictures (`field_pictures`) or frames.
+fn woven_stream(frames: usize, field_pictures: bool) -> Vec<Vec<u8>> {
+    let (w, h) = (720, 480);
+    let mut encoder = Encoder::new(EncoderConfig {
+        standard: Standard::Ntsc,
+        gop_size: 15,
+        bitrate: 4_000_000,
+        max_bitrate: 9_800_000,
+        wide: false,
+        format: Format::Sd,
+        pulldown: false,
+    })
+    .unwrap();
+    encoder.set_b_frames(2);
+    if field_pictures {
+        encoder.set_field_pictures(true);
+    } else {
+        encoder.set_interlaced(true);
+    }
+    let mut coded: Vec<CodedPicture> = Vec::new();
+    for index in 0..frames {
+        coded.extend(encoder.push_frame(&woven(w, h, index), index == 0).unwrap());
+    }
+    coded.extend(encoder.flush().unwrap());
+    coded.into_iter().map(|picture| picture.data).collect()
+}
+
+/// M6.1193: the frame pictures' rate-distortion mode decision leaves the field pictures' macroblocks and the intra
+/// pictures alone: the same bytes as before it.
+#[test]
+fn field_pictures_and_intra_pictures_code_as_before() {
+    let fields = woven_stream(7, true);
+    assert_eq!(fields.len(), 7);
+    assert_eq!(
+        fnv(&fields.concat()),
+        7_704_571_797_588_444_682,
+        "field pictures"
+    );
+    let frames = woven_stream(1, false);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        fnv(&frames.concat()),
+        13_570_014_707_769_793_348,
+        "an intra frame picture"
+    );
+}

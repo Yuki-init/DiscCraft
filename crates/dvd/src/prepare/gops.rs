@@ -101,14 +101,25 @@ impl LongGop {
     }
 }
 
-/// The GOPs of `path` longer than a DVD of `standard` allows, in order. Looked up once while the file stays as it is: it is
-/// asked for whenever it is asked whether a video goes on the disc as it is.
+/// What is looked up once of the GOPs of a file while it stays as it is: it is asked for whenever it is asked whether a video
+/// goes on the disc as it is.
+struct Known {
+    /// Those longer than a DVD allows, in order.
+    long: Arc<[LongGop]>,
+    /// M6.1196: of film with 3:2 pulldown, the frames they start on, and how many frames it is shown for.
+    film: Option<(Vec<i64>, i64)>,
+}
+
+/// The GOPs of `path` longer than a DVD of `standard` allows, in order.
 pub(super) fn long_ones(path: &Path, standard: VideoStandard) -> Arc<[LongGop]> {
+    known(path, standard).map_or_else(|| Arc::from([]), |known| Arc::clone(&known.long))
+}
+
+/// [`Known`] of the GOPs of `path` on a DVD of `standard`; `None` while they cannot be read.
+fn known(path: &Path, standard: VideoStandard) -> Option<Arc<Known>> {
     type Key = (PathBuf, u64, Option<std::time::SystemTime>, bool);
-    static KNOWN: OnceLock<Mutex<HashMap<Key, Arc<[LongGop]>>>> = OnceLock::new();
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return Arc::from([]);
-    };
+    static KNOWN: OnceLock<Mutex<HashMap<Key, Arc<Known>>>> = OnceLock::new();
+    let metadata = std::fs::metadata(path).ok()?;
     let pal = standard == VideoStandard::Pal;
     let key = (
         path.to_path_buf(),
@@ -118,26 +129,26 @@ pub(super) fn long_ones(path: &Path, standard: VideoStandard) -> Arc<[LongGop]> 
     );
     let known = KNOWN.get_or_init(Mutex::default);
     let found = known.lock().ok().and_then(|known| known.get(&key).cloned());
-    if let Some(found) = found {
+    if found.is_some() {
         return found;
     }
     // (A file that cannot be read now may be the next time.)
-    let Some(gops) = file_gops(path, standard) else {
-        return Arc::from([]);
-    };
+    let gops = file_gops(path, standard)?;
     let all = gops.starts.iter().zip(&gops.fields);
     let long = all.filter(|(_, fields)| **fields > LongGop::most(standard));
-    let found: Arc<[LongGop]> = long
+    let long = long
         .map(|(&start, &fields)| LongGop {
             fields,
             start,
             standard,
         })
         .collect();
+    let film = gops.film.then_some((gops.starts, gops.frames));
+    let found = Arc::new(Known { long, film });
     if let Ok(mut known) = known.lock() {
         let _ = known.insert(key, Arc::clone(&found));
     }
-    found
+    Some(found)
 }
 
 /// Why the GOPs of the video at `path`, which fits a DVD otherwise, have it converted for one: the longest over what a DVD
@@ -146,11 +157,14 @@ pub(super) fn long_ones(path: &Path, standard: VideoStandard) -> Arc<[LongGop]> 
 pub(super) fn misfit(project: &Project, path: &Path) -> Option<DvdMisfit> {
     let standard = project.settings.standard;
     let long = long_ones(path, standard);
+    let mut parts = played_parts(project, path);
+    if long.is_empty() {
+        return film_cut_inside_a_gop(path, standard, &parts).then_some(DvdMisfit::Cut);
+    }
     // M6.1122: a few of them are converted alone.
-    if long.is_empty() || super::anew::few(project, path).is_some() {
+    if super::anew::few(project, path).is_some() {
         return None;
     }
-    let mut parts = played_parts(project, path);
     if parts.is_empty() {
         parts.push(ClipTrim::default());
     }
@@ -178,14 +192,48 @@ pub(super) fn misfit(project: &Project, path: &Path) -> Option<DvdMisfit> {
                 .all(|part| at_a_gop(part.start) && part.end.is_none_or(at_a_gop));
             (!gops.film && !cut).then_some(DvdMisfit::Cut)
         })
+        .or_else(|| film_cut_inside_a_gop(path, standard, &parts).then_some(DvdMisfit::Cut))
+}
+
+/// M6.1196: whether the video at `path` is film with 3:2 pulldown of which `parts` are played, one of them cut inside a GOP
+/// (while it was converted for another reason, as another shape than its timeline's, gone since). Film used as it is takes
+/// the GOP nearest a trim (M6.812: a project's trims were counted by its pictures once, and a GOP may start on a second
+/// field), so the timeline lost the frames up to it, and everything after the clip was that much early on the disc. A trim
+/// one frame from a GOP is one of those.
+fn film_cut_inside_a_gop(path: &Path, standard: VideoStandard, parts: &[ClipTrim]) -> bool {
+    if parts.iter().all(|part| *part == ClipTrim::default()) {
+        return false;
+    }
+    let known = known(path, standard);
+    let Some((starts, frames)) = known.as_ref().and_then(|known| known.film.as_ref()) else {
+        return false;
+    };
+    let at_a_gop = |frame: u32| {
+        let frame = i64::from(frame);
+        let after = starts.partition_point(|start| *start <= frame);
+        let near = |at: usize| {
+            starts
+                .get(at)
+                .is_some_and(|start| start.abs_diff(frame) <= 1)
+        };
+        frame >= frames.saturating_sub(1) || near(after) || after.checked_sub(1).is_some_and(near)
+    };
+    parts
+        .iter()
+        .any(|part| !at_a_gop(part.start) || part.end.is_some_and(|end| !at_a_gop(end)))
 }
 
 /// The frames a clip of the video at `path` can be cut on once it goes on a DVD as it is (its GOPs and its end), when it has
-/// GOPs longer than a DVD allows: a trim that leaves those out goes to one of them.
+/// GOPs longer than a DVD allows: a trim that leaves those out goes to one of them. M6.1196: and when it is film, which is
+/// converted where it is cut inside a GOP ([`film_cut_inside_a_gop`]).
 #[must_use]
 pub fn long_gop_cuts(project: &Project, path: &Path) -> Option<Vec<i64>> {
     let standard = project.settings.standard;
-    if project.settings.kind != DiscKind::Dvd || long_ones(path, standard).is_empty() {
+    if project.settings.kind != DiscKind::Dvd {
+        return None;
+    }
+    let known = known(path, standard)?;
+    if known.film.is_none() && known.long.is_empty() {
         return None;
     }
     let gops = file_gops(path, standard)?;
@@ -258,7 +306,7 @@ fn longest_on_bd(project: &Project, path: &Path, parts: &[ClipTrim]) -> Option<B
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::{LongGop, file_gops};
+    use super::{LongGop, file_gops, long_gop_cuts};
     use crate::prepare::{
         DvdMisfit, asset_goes_as_is, dvd_mismatch, long_gops, plays_other_kinds, video_fits_as_is,
     };
@@ -468,6 +516,56 @@ pub(super) mod tests {
             assert_eq!(longest(&project, asset), Some((25, 0)));
             assert!(!plays_other_kinds(&project, &path));
         }
+        Ok(())
+    }
+
+    /// M6.1196: film used as it is goes on a DVD from the GOP nearest a trim, so one cut inside a GOP (while it was converted
+    /// for another shape) is converted: the timeline after it was early on the disc by the frames up to that GOP. One a frame
+    /// from a GOP stays as it is (a GOP may start on a second field), and the engine cuts it at its GOPs.
+    #[test]
+    fn film_cut_inside_a_gop_is_converted() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("film-cut-inside")?;
+        // 48 pictures in 60 frames, a GOP every 15.
+        let stream = video(VideoStandard::Ntsc, &[12, 12, 12, 12], true)?;
+        let (bare, pack) = (dir.path().join("a.m2v"), dir.path().join("a.vob"));
+        std::fs::write(&bare, &stream)?;
+        std::fs::write(&pack, packed(&stream, true)?)?;
+        for path in [bare, pack] {
+            let gops = file_gops(&path, VideoStandard::Ntsc).ok_or("no GOPs")?;
+            assert!(gops.film);
+            assert_eq!((gops.starts, gops.frames), (vec![0, 15, 30, 45], 60));
+            let (mut project, asset, timeline) = playing(&path, VideoStandard::Ntsc)?;
+            assert_eq!(
+                long_gop_cuts(&project, &path),
+                Some(vec![0, 15, 30, 45, 60])
+            );
+            let trim = |start, end| ClipTrim { start, end };
+            for (trims, cut) in [
+                (vec![trim(0, None)], false),
+                (vec![trim(15, Some(45))], false),
+                (vec![trim(16, Some(44)), trim(30, Some(59))], false),
+                (vec![trim(22, Some(45))], true),
+                (vec![trim(0, Some(40))], true),
+                (vec![trim(15, Some(30)), trim(33, None)], true),
+            ] {
+                let found = project.timeline_mut(timeline).ok_or("no timeline")?;
+                found.more_video = vec![asset; trims.len().saturating_sub(1)];
+                found.video_trims.clone_from(&trims);
+                let misfit = cut.then_some(DvdMisfit::Cut);
+                assert_eq!(dvd_mismatch(&project, asset), misfit, "{trims:?}");
+                assert_eq!(asset_goes_as_is(&project, asset), !cut, "{trims:?}");
+                assert_eq!(build_stops(&project), [], "{trims:?}");
+            }
+            // Not on a Blu-ray.
+            project.settings.kind = DiscKind::BluRay;
+            project.settings.bd_video = disccraft_project::BdVideo::Sd;
+            assert_eq!(long_gop_cuts(&project, &path), None);
+        }
+        // Nor of video that is not film, which has no GOPs too long.
+        let other = dir.path().join("b.m2v");
+        std::fs::write(&other, video(VideoStandard::Ntsc, &[15, 15], false)?)?;
+        let (project, _, _) = playing(&other, VideoStandard::Ntsc)?;
+        assert_eq!(long_gop_cuts(&project, &other), None);
         Ok(())
     }
 

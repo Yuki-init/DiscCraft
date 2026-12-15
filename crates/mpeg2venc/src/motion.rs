@@ -178,6 +178,21 @@ impl Window {
     }
 }
 
+/// M6.1204: whether the 16 x `rows` block at (`mbx`, `mby`) moved by `(vx, vy)` (half pixels) lies inside `reference`, as
+/// a prediction has to (a half-pixel component reads one sample further right or down).
+pub(crate) fn inside(
+    reference: &Frame420,
+    (mbx, mby, rows): (usize, usize, usize),
+    (vx, vy): (i32, i32),
+) -> bool {
+    let fits = |base: usize, half: i32, size: usize, room: u16| {
+        let start = i64::try_from(base).unwrap_or(i64::MAX) + i64::from(half >> 1);
+        let end = start + i64::try_from(size).unwrap_or(i64::MAX) + i64::from(half & 1);
+        start >= 0 && end <= i64::from(room)
+    };
+    fits(mbx, vx, 16, reference.width) && fits(mby, vy, rows, reference.height)
+}
+
 /// Best of the current candidate and `(dx, dy)`, preferring the vector closer to zero on ties.
 fn better(best: (i32, i32, u32), dx: i32, dy: i32, sad: u32) -> bool {
     sad < best.2 || (sad == best.2 && closer_to_zero(dx, dy, best.0, best.1))
@@ -1137,6 +1152,31 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// M6.1204: a block moved by a vector lies inside the picture up to its edges, a half pixel reading one sample
+    /// further right or down.
+    #[test]
+    fn a_moved_block_is_inside_up_to_the_edges() {
+        let picture = blank_frame(64, 32);
+        for (place, vector, inside) in [
+            ((16, 0), (0, 0), true),
+            ((16, 0), (-32, 0), true),
+            ((16, 0), (-33, 0), false),
+            ((16, 0), (-34, 0), false),
+            ((32, 0), (32, 0), true),
+            ((32, 0), (33, 0), false),
+            ((32, 16), (0, 0), true),
+            ((32, 16), (0, 1), false),
+            ((0, 16), (0, -32), true),
+            ((0, 16), (0, -33), false),
+        ] {
+            assert_eq!(
+                super::inside(&picture, (place.0, place.1, 16), vector),
+                inside,
+                "{place:?} {vector:?}"
+            );
         }
     }
 

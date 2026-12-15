@@ -289,6 +289,18 @@ fn subtitles_come_in(ffmpeg: &Path, disc: &Path) {
     let found = session.project.timeline(TimelineId(timeline)).unwrap();
     let asset = &session.project.assets[&found.subtitles[0].asset];
     assert_decodes(ffmpeg, Path::new(&asset.path));
+    // M6.1128: the clip has the same subtitles in itself: they are there already.
+    let again = session
+        .execute(
+            "timeline.importSourceSubtitles",
+            &json!({ "timeline": timeline }),
+        )
+        .unwrap();
+    assert_eq!(
+        (&again["added"], &again["there"]),
+        (&json!(0), &json!(1)),
+        "{again}"
+    );
     // A job stopped as it starts writes nothing.
     assert!(disccraft_engine::take_bluray_subtitle(&jobs[0], &|| false).is_err());
     assert!(disccraft_engine::take_bluray_subtitle(&json!({ "pid": 1 }), &|| true).is_err());

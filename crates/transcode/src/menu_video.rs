@@ -13,6 +13,7 @@ use filmcraft_time::Tick;
 
 use crate::decoded_room::{DecodedRoom, Needs};
 use crate::deinterlace::{Moment, Woven, both_moments, weave_lines};
+use crate::film_pictures::{FilmPictures, picture_at};
 use crate::hd::HdOptions;
 use crate::readers::{Reading, to_convert};
 use crate::source::Source;
@@ -76,6 +77,8 @@ pub struct MenuVideo {
     shape: Shape,
     fields: Option<FieldsFrom>,
     woven: Option<Woven>,
+    /// M6.1148: the pictures of a film in a video of more.
+    film: Option<FilmPictures>,
     /// M6.1098: menus that are made side by side, and the window, do not move its decoder away.
     _reading: Reading,
 }
@@ -137,12 +140,14 @@ impl MenuVideo {
     }
 
     fn new((source, reading): (Source, Reading), shape: Shape, fields: Option<FieldsFrom>) -> Self {
-        let woven = Woven::of(&source);
+        let mut film = FilmPictures::of(&source, shape.rate(), fields);
+        let woven = Woven::of(&source).map(|woven| woven.with_film(film.take()));
         Self {
             source,
             shape,
             fields,
             woven,
+            film,
             _reading: reading,
         }
     }
@@ -166,7 +171,7 @@ impl MenuVideo {
         let parts = match (self.fields, self.woven.as_mut()) {
             (Some(FieldsFrom::Frames), _) => {
                 let [top, bottom] = picture_times(&self.source, time, self.shape.rate())
-                    .map(|time: Tick| self.source.video_frame(time));
+                    .map(|time: Tick| picture_at(&self.source, self.film.as_mut(), time));
                 Parts::Pair(top?, bottom?)
             }
             (Some(FieldsFrom::Moments), Some(woven)) => {
@@ -180,7 +185,10 @@ impl MenuVideo {
                 Parts::Fields(frame, around, top_first)
             }
             (None, Some(woven)) => Parts::Moment(woven.moment(&self.source, time)?),
-            (_, None) => Parts::Moment(Moment::whole(self.source.video_frame(time)?)),
+            (_, None) => {
+                let picture = picture_at(&self.source, self.film.as_mut(), time)?;
+                Parts::Moment(Moment::whole(picture))
+            }
         };
         Ok(MenuVideoFrame {
             parts,

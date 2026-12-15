@@ -243,6 +243,14 @@ pub fn write_metadata(
     Ok(Written::Sidecar(sidecar))
 }
 
+/// M6.1132: the files [`write_metadata`] may write for the file at `path`: it, the sidecars it has, and the one it would
+/// get.
+pub(crate) fn written_files(path: &Path) -> Vec<PathBuf> {
+    let mut files = vec![path.to_path_buf(), new_sidecar(path)];
+    files.extend(crate::metadata::sidecars(path));
+    files
+}
+
 /// The packet `text` (`<x:xmpmeta …>…</x:xmpmeta>`) with `edits` made; `None` when it is not XMP's RDF.
 fn edit_packet(text: &str, edits: &[(EditableProperty, String)]) -> Option<String> {
     let document = document_of(text)?;
@@ -411,7 +419,7 @@ fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = std::fs::remove_file(&temporary);
         return Err(error(problem));
     }
-    std::fs::rename(&temporary, path).map_err(|problem| {
+    disccraft_project::finish_file(&temporary, path).map_err(|problem| {
         let _ = std::fs::remove_file(&temporary);
         error(problem)
     })

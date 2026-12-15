@@ -1,5 +1,5 @@
-//! M6.693: a menu PSD is read once while its file stays as it is. PhotoCraft's reader starts some 30 threads for each
-//! file (photocraft#19880): seconds on a busy machine, and Create Subpicture read the PSD twice each time.
+//! M6.693: a menu PSD is read once while its file stays as it is. A read took seconds on a busy machine (a large PSD's
+//! still does, photocraft#19880), and Create Subpicture read the PSD twice each time.
 //!
 //! In a test binary of its own: the count of reads is the process's.
 

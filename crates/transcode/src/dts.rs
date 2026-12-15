@@ -8,14 +8,15 @@
 //! The frames are found by [`disccraft_psmux::es::dts::Cores`]: DTS-HD's extension is left out, as on an imported
 //! Blu-ray ([`crate::bd_dts`]).
 //!
-//! A DTS stream of a transport stream is not listed by the media reader. Those a disc carries are listed behind the
-//! streams it lists ([`crate::listed`]), so that the streams of projects made before keep their numbers.
+//! A DTS stream of a transport stream is not listed by the media reader, nor (M6.1113) is one of a program stream beside
+//! other sound. Those a disc carries are listed behind the streams it lists ([`crate::listed`]), so that the streams of
+//! projects made before keep their numbers.
 
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 
-use craft_media::mpegts::{self, Codec, Kind, StreamId};
+use craft_media::mpegts::{Codec, Kind};
 use disccraft_psmux::es::DtsForm;
 use disccraft_psmux::es::dts::{self, Cores};
 
@@ -185,10 +186,10 @@ fn dts_streams(path: &Path, container: Container) -> Option<Vec<Option<DtsSound>
                 .collect(),
         )
     };
+    let own = listed_sound(path);
     match container {
         Container::Raw | Container::Wave => facts(path, look),
-        Container::Transport => {
-            let own = listed_sound(path);
+        Container::Transport | Container::Program if !own.is_empty() => {
             if !own.iter().any(|(_, sound)| sound.dts().is_some()) {
                 return Some(Vec::new());
             }
@@ -196,6 +197,7 @@ fn dts_streams(path: &Path, container: Container) -> Option<Vec<Option<DtsSound>
             let own = own.into_iter().map(|(_, sound)| sound.dts());
             Some(std::iter::repeat_n(None, before).chain(own).collect())
         }
+        Container::Transport => Some(Vec::new()),
         Container::Matroska | Container::Mp4 | Container::Program => {
             // Only a file that has any is looked into, and the streams must be the ones the media reader lists, one for
             // one.
@@ -270,17 +272,19 @@ fn streams(path: &Path, container: Container) -> Option<Vec<Option<Stream>>> {
 
 /// The stream `stream`, as DiscCraft numbers a file's, of the file at `path`.
 fn opened(path: &Path, stream: usize) -> Option<Stream> {
-    let container = Container::of(path)?;
-    if container != Container::Transport {
-        return streams(path, container)?.get_mut(stream)?.take();
-    }
-    // (Those of a transport stream come after the ones the media reader lists.)
     let own = listed_sound(path);
+    if own.is_empty() {
+        return streams(path, Container::of(path)?)?.get_mut(stream)?.take();
+    }
+    // (They come after the ones the media reader lists.)
     let before = crate::audio_stream_count(path).checked_sub(own.len())?;
-    let (pid, _) = own.get(stream.checked_sub(before)?)?;
+    let (id, _) = own.get(stream.checked_sub(before)?)?;
     let (_, file) = crate::ts_index::open(path)?;
-    let is_it = |stream: &mpegts::Stream| matches!(stream.id, StreamId::Pid(id) if id == *pid);
-    in_stream(path, &file, file.streams.iter().position(is_it)?)
+    in_stream(
+        path,
+        &file,
+        file.streams.iter().position(|one| one.id == *id)?,
+    )
 }
 
 /// Whether the DTS file at `path` is core frames of one form one after another and nothing else, as a disc's
@@ -483,7 +487,11 @@ mod tests {
                 heard(time).map(|at| at / FRAME)
             );
         }
-        assert!(!dir.join("out.dts.frames.part").exists(), "{name}");
+        let mut left = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        assert!(
+            !left.any(|entry| entry.path().extension().is_some_and(|it| it == "part")),
+            "{name}"
+        );
         (delay, written.len())
     }
 
@@ -706,6 +714,62 @@ mod tests {
         assert!(source.media().audio_stream(0, 0, 480, 48_000).is_ok());
         let refused = source.media().audio_stream(1, 0, 480, 48_000).unwrap_err();
         assert!(refused.to_string().contains("DTS"), "{refused}");
+    }
+
+    /// M6.1113: so is the DTS of a program stream (a DVD's file): the media reader does not list it beside other sound. DTS
+    /// that no disc carries is named as sound that is left out.
+    #[test]
+    fn dts_of_a_program_stream_is_listed_last() {
+        let Some((dir, sound)) = material("dts-dvd") else {
+            return;
+        };
+        let cd = ["-ar", "44100", "-c:a", "dca", "-strict", "-2", "cd.dts"];
+        ffmpeg(&dir, &[&["-i", "s.dts"][..], &cd].concat());
+        // Where the DTS is in the file, and what is beside it.
+        for (name, dts, codecs) in [
+            ("a.vob", "s.dts", ["copy", "ac3"]),
+            ("b.mpg", "s.dts", ["copy", "pcm_s16be"]),
+            ("c.vob", "s.dts", ["mp2", "copy"]),
+            ("d.vob", "cd.dts", ["copy", "ac3"]),
+        ] {
+            let sources = ["-i", "v.mkv", "-i", dts, "-i", "s.dts"];
+            let from = codecs.map(|codec| if codec == "copy" { "1:a" } else { "2:a" });
+            let maps = ["-map", "0:v", "-map", from[0], "-map", from[1]];
+            let coding = ["-c:v", "copy", "-c:a:0", codecs[0], "-c:a:1", codecs[1]];
+            let form = ["-strict", "-2", "-f", "dvd", name];
+            ffmpeg(&dir, &[&sources[..], &maps, &coding, &form].concat());
+            let path = dir.join(name);
+            assert_eq!(crate::undecoded_sound(&path, 0), None, "{name}");
+            let source = crate::source::Source::open(&path).unwrap();
+            let heard = source.media().audio_stream(0, 24_000, 480, 48_000).unwrap();
+            assert!(heard.peaks().iter().any(|peak| *peak > 0.01), "{name}");
+            let is_ac3 = crate::ac3_sound(&path, 0).is_some();
+            assert_eq!(is_ac3, codecs.contains(&"ac3"), "{name}");
+            if dts == "cd.dts" {
+                assert_eq!(crate::audio_stream_count(&path), 1, "{name}");
+                assert_eq!(crate::unlisted_sound(&path), Some("DTS"), "{name}");
+                continue;
+            }
+            assert_eq!(crate::audio_stream_count(&path), 2, "{name}");
+            assert_eq!(crate::unlisted_sound(&path), None, "{name}");
+            assert_eq!(dts_sound(&path, 0), None, "{name}");
+            let found = dts_sound(&path, 1).unwrap();
+            assert_eq!(found.frame_bytes, sound[0].len(), "{name}");
+            let undecoded = crate::undecoded_sound(&path, 1);
+            assert_eq!(undecoded.as_deref(), Some("DTS"), "{name}");
+            let refused = source.media().audio_stream(1, 0, 480, 48_000).unwrap_err();
+            assert!(refused.to_string().contains("DTS"), "{name}: {refused}");
+            let clip = SoundClip {
+                path: &path,
+                stream: 1,
+                at: 0,
+                from: 0,
+                to: None,
+                moved: None,
+            };
+            let (delay, count) = checked(&dir, name, &[clip], &sound, Some);
+            assert_eq!((delay, count), (0, sound.len()), "{name}");
+        }
     }
 
     /// What is remembered of a sound is read back, and nonsense is nothing.

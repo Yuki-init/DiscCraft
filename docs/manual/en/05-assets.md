@@ -101,6 +101,12 @@ too: no picture stays twice as long as the others.
 >   moving menu; on a PAL disc for two fields, and once every half second for three. (A film DVD holds the film's own
 >   frames, and the player shows them by 3:2 pull-down.) Progressive video of the disc's own frame rate stays whole
 >   frames.
+> - Film inside a file of more pictures a second (24p or 25p saved at 50, 59.94 or 60) is told by its pictures, each there
+>   two or three times in a row. On a disc of another frame rate than the file's (a 1080p 23.976 or 24 Blu-ray, a PAL
+>   disc) and in a moving menu, behind it and in its buttons, the film's own frames are shown one after the other (25p video loses one
+>   a second at 24). Where every picture of the file is another one, as where titles scroll over the film, the picture of
+>   each moment is shown. The same goes for film in the fields of interlaced video (24p or 25p in 59.94i): each frame of the
+>   film is put together of its two fields, with all its lines. The monitor always shows the picture of the moment.
 > - Interlaced video of another frame rate than the disc's (50i on an NTSC disc, 59.94i on a PAL one) keeps its motion too:
 >   each of the disc's fields shows the moment of the video's field at its own time.
 > - Interlaced video made into a format that does not keep fields apart (a progressive Blu-ray, a film DVD), or into
@@ -191,6 +197,15 @@ before its I-picture (open GOP), the out point is on the first of those, a few f
 another clip of the same file, a point also snaps to where that clip is cut: the two go onto the disc in one piece, with
 every picture around the cut.
 
+> **More detail**
+>
+> - A timeline counts 29.97 frames a second (25 on PAL), so a clip of 23.976p, 24p or 59.94p video can end a little less
+>   than a picture from its end on the timeline. For the clip behind it to start where the timeline has it, such a clip
+>   gets one more picture, or its last one is left out. Only that picture, or the last GOP, is converted for this (all of a
+>   short clip that is a single GOP). With **Keep source video** on, nothing is converted: a last picture is left out only
+>   where that needs no converting, and otherwise the clips keep their own lengths, with the sound, the chapters and the
+>   subtitles where their pictures are
+
 ### HD MPEG-2 for Direct Inclusion in HD Blu-ray
 
 MPEG-2 from HDV camcorders (1440×1080i) or broadcast recordings (1920×1080i, 1440×1080i, 1280×720p) also goes onto the
@@ -210,6 +225,9 @@ disc without re-encoding if conditions are met.
 >   directly too. The first picture that can be shown stays on screen in place of those before it. The same goes for
 >   recordings that end in the middle of a picture, which is left out, and for recordings joined into one file when each
 >   meets the conditions and their pictures have the same size, shape, frame rate, and scanning.
+> - In a title whose clips say different maximum bitrates, the headers of all of them say the highest one on the disc, as
+>   one stream has to (with **Keep source video** on as well). Only those numbers in the headers change: the pictures go
+>   onto the disc bit for bit
 > - On 1080i discs, 1920 x 1080 clips go onto the disc directly even when placed alongside other clips in the title.
 > - HDV 1440 x 1080 clips go onto the disc directly if they outnumber the 1920 x 1080 direct-inclusion clips in the
 >   title. That title is created at 1440 x 1080 (displayed as 16:9), and gaps with other clips are encoded at that size
@@ -228,7 +246,10 @@ example) is imported as what it is when its format is one DiscCraft reads (the v
 When the contents do not tell (subtitles, Craft documents, raw AC-3 or DTS streams, a file that is not found), the
 extension decides. An MP4, MOV, 3GP, MKV, WebM, AVI or transport stream (`.ts`, `.m2ts`) with sound and no picture
 ("audio only" downloads, voice recordings, radio recorded from television) is an audio file. One with Dolby TrueHD alone
-cannot be imported, as a `.thd` file cannot.
+cannot be imported, as a `.thd` file cannot. Of a transport stream that holds several programs (a whole channel recorded
+at once, or one with a small picture for telephones beside the main one), DiscCraft uses the program with the largest
+picture, of equal ones the first with sound, and the status bar says how many there are. Its sound and subtitles are those
+of that program.
 
 | Type | Extensions |
 |---|---|
@@ -346,9 +367,9 @@ in slideshows and in menus.
 - DTS sound goes directly onto DVD and Blu-ray audio tracks without decoding (48 kHz, up to 1509.75 kbps; of DTS-HD,
   its core): that of DTS files (`.dts`, `.dtshd`, `.dtsma`) and that in a video (MKV, MP4, MOV, MPEG program and
   transport streams). It does not play in the monitor or preview.
-- Dolby Digital (AC-3) in a video (MKV, MP4, MOV, `.mpg`, `.vob`, `.ts`, `.m2ts`) goes onto the audio tracks as it is too,
-  in each of its languages: at 48 kHz and up to 448 kbps on a DVD, 640 kbps on a Blu-ray. Faster sound, Dolby Digital Plus,
-  and the Dolby Digital in an AVI are converted. (On a DVD, choose **PCM** for the asset's sound to have it converted to PCM.)
+- Dolby Digital (AC-3) in a video (MKV, MP4, MOV, AVI, `.mpg`, `.vob`, `.ts`, `.m2ts`) goes onto the audio tracks as it is
+  too, in each of its languages: at 48 kHz and up to 448 kbps on a DVD, 640 kbps on a Blu-ray. Faster sound and Dolby
+  Digital Plus are converted. (On a DVD, choose **PCM** for the asset's sound to have it converted to PCM.)
 - A WAV can hold DTS or Dolby Digital in place of plain sound (a DTS music CD read into the computer, a recorded S/PDIF
   output), which other players play as noise. It is recognized: the DTS goes onto the disc as it is, and the Dolby
   Digital as it is or converted. A DTS music CD has 44.1 kHz, which neither a DVD nor a Blu-ray takes: the project check
@@ -357,7 +378,8 @@ in slideshows and in menus.
   converted to Dolby Digital, and `.thd` and `.mlp` files cannot be imported. A timeline made from a video gets a track
   for each of its sound tracks but those in Dolby TrueHD and those in DTS that cannot go on a disc as it is, which the
   status bar names. The Dolby TrueHD of an `.m2ts` or `.ts` copied out of a Blu-ray carries the same sound in Dolby
-  Digital: the timeline gets that one.
+  Digital: the timeline gets that one. A video with no other sound than such makes a silent title, which the project
+  check names: an old telephone's `.3gp`, for example, whose sound is AMR.
 - SD ProRes whose frames leave the color matrix unsaid (as ffmpeg writes it by default) is read as BT.601, as its file
   description says.
 - A file cut short (a copy or a download that stopped, a recording that stopped) opens as long as what it holds: a

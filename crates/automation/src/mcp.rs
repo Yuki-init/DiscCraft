@@ -5,9 +5,13 @@
 
 use crate::roots::PathGuard;
 use craft_mcp_server::{Effect, Info, Server, Tools, object, string, text_result, tool};
+use disccraft_engine::files::OpenProject;
 use disccraft_engine::{Session, commands};
+use disccraft_project::Project;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::rc::Rc;
 
 /// What every client is told at `initialize`.
 const INSTRUCTIONS: &str = "DiscCraft is a disc authoring project editor. Every edit is an engine command; call disccraft_commands first to discover command ids and parameter descriptions, then call disccraft_execute with a command id and params. Numeric ids returned by commands identify assets, timelines, chapters, menus, and other project objects.";
@@ -16,12 +20,14 @@ const INSTRUCTIONS: &str = "DiscCraft is a disc authoring project editor. Every 
 const MAX_LINE: usize = 16 << 20;
 
 /// Who the server says it is.
-const INFO: Info = Info {
-    name: "disccraft",
-    title: "DiscCraft",
-    version: env!("CARGO_PKG_VERSION"),
-    max_line: MAX_LINE,
-};
+fn info() -> Info {
+    Info {
+        name: "disccraft",
+        title: "DiscCraft",
+        version: disccraft_project::version::text(),
+        max_line: MAX_LINE,
+    }
+}
 
 /// MCP server that owns one engine session.
 pub struct McpServer {
@@ -35,7 +41,7 @@ impl McpServer {
     pub fn new(guard: PathGuard) -> Self {
         Self {
             server: Server::new(
-                INFO,
+                info(),
                 EngineTools {
                     session: Session::default(),
                     guard,
@@ -146,20 +152,37 @@ pub(crate) fn command_list() -> Value {
 pub(crate) fn roots_instructions(instructions: &str, guard: &PathGuard) -> String {
     format!(
         "{instructions} Commands may read files only inside the read roots and write only inside the write roots \
-         ({}); a command that names a file elsewhere is refused.",
+         ({}); a command that names or would use a file elsewhere is refused.",
         guard.describe()
     )
 }
 
+/// The project of the server's own session, for the check of the files a command uses.
+struct OwnProject<'a>(&'a Session);
+
+impl OpenProject for OwnProject<'_> {
+    fn file(&mut self) -> Result<Option<PathBuf>, String> {
+        Ok(self.0.path.clone())
+    }
+
+    /// (Only the application's window takes the transcodes of an unsaved project along.)
+    fn unsaved_cache(&mut self) -> Result<Option<PathBuf>, String> {
+        Ok(None)
+    }
+
+    fn project(&mut self) -> Result<Rc<Project>, String> {
+        Ok(Rc::new(self.0.project.clone()))
+    }
+}
+
 /// Runs `disccraft_execute`: its arguments were checked against the tool's schema (a string `command`, `params` an
-/// object or left out), and the files its parameters name are checked against the roots (M9.79).
+/// object or left out), and the files it uses are checked against the roots (M9.79, M6.1132).
 fn execute_tool(session: &mut Session, guard: &PathGuard, args: &Value) -> Value {
     let Some(command) = args.get("command").and_then(Value::as_str) else {
         return text_result("command required", true);
     };
     let params = args.get("params").cloned().unwrap_or(Value::Null);
-    let own = session.path.clone();
-    let params = match guard.check(command, &params, &mut || Ok(own.clone())) {
+    let params = match guard.check(command, &params, &mut OwnProject(session)) {
         Ok(params) => params,
         Err(message) => return text_result(message, true),
     };

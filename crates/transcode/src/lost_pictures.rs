@@ -140,6 +140,27 @@ pub fn is_joined_apart(path: &Path) -> bool {
     apart
 }
 
+/// M6.1191: whether `path`, a program or transport stream of clips joined by copying, was taken to be up to a frame longer at
+/// each place where one starts on the last picture of the one before, or less than a frame after it: the stream does not say
+/// the times of all its pictures, and the media reader counted them one after the other. What was made of it is made again,
+/// and its length measured again. The answer is remembered.
+#[must_use]
+pub fn was_counted_over_joints(path: &Path) -> bool {
+    const FACT: &str = "counted over joints";
+    if !crate::ts_probe::looks_like_ts(path) && !crate::ts_probe::looks_like_ps(path) {
+        return false;
+    }
+    if let Some(known) = crate::media_cache::fact(FACT, path) {
+        return known == "1";
+    }
+    let Ok(source) = crate::source::Source::open(path) else {
+        return false;
+    };
+    let over = source.was_counted_over();
+    crate::media_cache::remember(FACT, path, if over { "1" } else { "0" });
+    over
+}
+
 #[cfg(test)]
 mod tests {
     use super::{in_order, rate_beside_gaps, steps_beside_gaps};

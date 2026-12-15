@@ -4,8 +4,8 @@
 
 use disccraft_m2tsmux::{Buffer, MuxConfig, Picture, Room, Sound, StreamKind};
 use disccraft_project::{
-    AssetId, DiscKind, DiscSettings, Project, Tick, Timeline, TimelineId, VideoStandard,
-    format_time,
+    AssetId, AudioTrack, DiscKind, DiscSettings, Project, Tick, Timeline, TimelineId,
+    VideoStandard, format_time,
 };
 
 use super::hd_budget::{Title, frame_seconds, goes_as_it_is, sound_in_stream, video_room_kbps};
@@ -330,17 +330,37 @@ fn sounds(project: &Project, timeline: &Timeline, surely: bool) -> Vec<Sound> {
             .into_iter()
             .collect();
     }
-    let tracks = timeline.audio.iter().filter_map(|track| {
-        let sound = track_sound(project, track, f64::INFINITY).ok()?;
-        // (M6.1073, M6.1085: DTS of a video, of a WAV and of several clips too.)
-        let dts = matches!(of_track(project, track), DtsTrack::All(_));
-        Some(steady(
-            sound.playing,
-            dts,
-            until(track_end(project, track))?,
-        ))
-    });
+    let tracks = timeline.audio.iter();
+    let tracks = tracks.filter_map(|track| of_sound(project, track, until));
     tracks.collect()
+}
+
+/// The sound of `track` as it is on a Blu-ray, up to what `until` makes of where it ends.
+fn of_sound(
+    project: &Project,
+    track: &AudioTrack,
+    until: impl Fn(Option<f64>) -> Option<u64>,
+) -> Option<Sound> {
+    let sound = track_sound(project, track, f64::INFINITY).ok()?;
+    // (M6.1073, M6.1085: DTS of a video, of a WAV and of several clips too.)
+    let dts = matches!(of_track(project, track), DtsTrack::All(_));
+    let until = until(track_end(project, track))?;
+    Some(steady(sound.playing, dts, until))
+}
+
+/// M6.1161: the numbers (from 1) of `timeline`'s audio tracks of which a unit starts at `end` (seconds) or later: what a
+/// Blu-ray's title that is as long as its video has no place for.
+pub(crate) fn tracks_past(project: &Project, timeline: &Timeline, end: f64) -> Vec<usize> {
+    // `as` saturates.
+    let ticks = |seconds: f64| (seconds.max(0.0) * 90_000.0) as u64;
+    let picture = (end.max(0.0) * 90_000.0).round() as u64;
+    let past = |track: &AudioTrack| {
+        let sound = of_sound(project, track, |end| end.map(ticks));
+        sound.is_some_and(|sound| sound.last >= picture)
+    };
+    let tracks = (1..).zip(&timeline.audio);
+    let tracks = tracks.filter(|(_, track)| past(track));
+    tracks.map(|(number, _)| number).collect()
 }
 
 /// A sound of `rate` bits a second up to `until` (90 kHz), in the units a Blu-ray has it in: 200 of LPCM a second, each
@@ -509,6 +529,48 @@ mod tests {
         assert_eq!(found[0], found[1]);
         // The last of 60 frames, each 512 samples after the one before.
         assert_eq!(found[0][0].last, 59 * 960);
+        Ok(())
+    }
+
+    /// M6.1161: sound that starts after the last picture stops the build at its start when nothing may be left off, and
+    /// Project Check names its track. It stopped once everything was converted.
+    #[test]
+    fn sound_past_the_end_of_the_video_is_told_beforehand() -> Result<(), Box<dyn Error>> {
+        let dir = disccraft_test_support::TempDir::new("sound-past-end")?;
+        // 2.002 seconds.
+        let film = dir.join("film.m2v");
+        video(&film, 60, 0..0)?;
+        let short = wav(&dir.join("short.wav"), (2, 48_000), 2)?;
+        let long = wav(&dir.join("long.wav"), (2, 48_000), 3)?;
+        // The file, where its clip starts and ends (frames), and whether it goes on after the video.
+        for (sound, start, end, past) in [
+            (&short, 0, None, false),
+            (&short, 1, None, true),
+            (&long, 0, None, true),
+            (&long, 0, Some(60), false),
+            (&long, 0, Some(61), true),
+        ] {
+            let case = format!("{sound:?} {start} {end:?}");
+            let (mut project, title) = project(&[&film], &short)?;
+            let mut track = AudioTrack::of(project.add_asset(sound)?);
+            (track.start, track.trim_end) = (start, end);
+            let timeline = project.timeline_mut(title).ok_or("no timeline")?;
+            timeline.audio.push(track);
+            assert_eq!(refusal(&project), None, "{case}");
+            project.settings.bd_reject_audio_tail = true;
+            let found = build_stops(&project);
+            let codes: Vec<_> = found.iter().map(|stop| stop.code).collect();
+            assert_eq!(codes, ["soundPastEnd"].repeat(usize::from(past)), "{case}");
+            assert!(
+                found
+                    .iter()
+                    .all(|stop| stop.text.starts_with("audio track 2 "))
+            );
+            // (A DVD has no such option.)
+            project.settings.kind = DiscKind::Dvd;
+            let told = build_stops(&project);
+            assert!(told.iter().all(|stop| stop.code != "soundPastEnd"));
+        }
         Ok(())
     }
 

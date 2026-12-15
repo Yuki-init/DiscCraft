@@ -11,7 +11,8 @@
 //! left out. The buttons keep their places, scaled from the menu's picture
 //! (1920 x 1080) to the DVD frame, and their highlights are the shapes of their selected pictures (the IG objects'
 //! opaque pixels). The background is the first 30 seconds (a DVD motion menu's loop at most) of the menu playlist's
-//! video, with its sound, played as often as the disc plays it; of a still menu it is the picture that stays
+//! video, with its sound, played as often as the disc plays it (M6.1180: of a clip that has the same play several times in
+//! a row, the one play); of a still menu it is the picture that stays
 //! (M6.1025); over it, as one picture, what the disc draws of the buttons themselves (their normal pictures, M6.1025).
 //! The menu is a draft: a DVD menu of the same buttons, to be arranged further by hand or with
 //! an AI agent (MCP).
@@ -23,6 +24,7 @@ use super::bluray::{
     Disc, Layout, answer_subtitles, clip_file, disc_title, file_stem, frames_of, import_playlist,
     job_file, layout, mark_frame, open_disc, outline_of,
 };
+use super::bluray_rounds::{self, Rounds};
 use super::bluray_streams::{self, Kind};
 use super::{always_enabled, object};
 use crate::params::{opt_bool, req_str};
@@ -54,6 +56,8 @@ const SD_LINES: u16 = 576;
 const MAX_PICTURE: (usize, usize) = (3840, 2160);
 /// The alpha from which a highlight picture's pixel counts as part of its shape.
 const OPAQUE: u8 = 128;
+/// The longest clip looked through for a play that comes again in it: 90 seconds at 45 kHz.
+const MAX_ROUNDS: u32 = 4_050_000;
 /// The opacity of a selected button's highlight, per cent.
 const HIGHLIGHT_OPACITY: u8 = 50;
 /// The opacity of an activated button's highlight, per cent.
@@ -603,7 +607,7 @@ fn run_import_menu(session: &mut Session, params: &Value) -> CommandResult {
         .first()
         .ok_or_else(|| "the menu plays nothing".to_string())?;
     // M6.1025: and where it goes without one. A menu that stays on its last picture goes nowhere.
-    let alone = match first.still {
+    let mut alone = match first.still {
         OutlineStill::Forever => LeftAlone {
             times: 1,
             again_from: None,
@@ -662,8 +666,46 @@ fn run_import_menu(session: &mut Session, params: &Value) -> CommandResult {
     let is_still = still.is_some();
     let source = still.unwrap_or_else(|| background_file.clone());
     let background = asset_of(session, &source, &mut assets)?;
+    // M6.1180: of a clip that has its play several times in a row (a short loop), the one play.
+    let pictures_before = |rounds: &Rounds, mark: u32| {
+        let time = menu_outline.marks.get(usize::try_from(mark).ok()?)?.time;
+        let time = u64::from(time.checked_sub(first.in_time)?);
+        let length = u64::from(first.length().max(1));
+        let all = u64::try_from(rounds.all).ok()?;
+        usize::try_from((time * all + length / 2) / length).ok()
+    };
+    let rounds = (first.still == OutlineStill::None && first.length() <= MAX_ROUNDS)
+        .then(|| bluray_rounds::of(&background_file, !first.audio.is_empty()))
+        .flatten()
+        .and_then(|rounds| {
+            let from = match alone.again_from {
+                Some(mark) => pictures_before(&rounds, mark)?,
+                None => 0,
+            };
+            // (Of one that plays for ever, only where it comes back to is looked at.)
+            let plays = rounds.plays(alone.times.max(2), from);
+            let plays = if alone.times == 1 {
+                rounds.plays(1, 0)
+            } else {
+                plays
+            };
+            Some((rounds, plays?))
+        });
+    if let Some((_, plays)) = rounds
+        && alone.times > 0
+    {
+        alone.times = plays;
+    }
+    let pictures = |pictures: usize, rounds: &Rounds| {
+        let length = u64::from(first.length()).saturating_mul(u64::try_from(pictures).unwrap_or(0));
+        length / u64::try_from(rounds.all.max(1)).unwrap_or(1)
+    };
+    let length = rounds.as_ref().map_or_else(
+        || u64::from(first.length()),
+        |(rounds, _)| pictures(rounds.intro.saturating_add(rounds.part), rounds),
+    );
     // `as` saturates; a menu's loop is minutes long at most.
-    let seconds = ((f64::from(first.length()) / 45_000.0).floor() as u32).clamp(1, MOTION_SECONDS);
+    let seconds = ((length as f64 / 45_000.0).floor() as u32).clamp(1, MOTION_SECONDS);
     let has_sound = !is_still
         && first
             .audio
@@ -677,11 +719,16 @@ fn run_import_menu(session: &mut Session, params: &Value) -> CommandResult {
     let frame = disccraft_project::frame_size(&session.project.settings);
     // M6.1025: a menu plays again from its loop point, and has its picture's shape: 16:9 in HD, in SD what the video
     // says (720 x 480 was always 4:3).
-    let loop_point = alone
-        .again_from
-        .and_then(|mark| menu_outline.marks.get(usize::try_from(mark).ok()?))
-        .filter(|mark| mark.play_item == 0 && mark.time > first.in_time)
-        .map(|mark| frames_of(rate, u64::from(mark.time - first.in_time)))
+    let loop_point = match &rounds {
+        Some((rounds, _)) => Some(pictures(rounds.intro, rounds)),
+        None => alone
+            .again_from
+            .and_then(|mark| menu_outline.marks.get(usize::try_from(mark).ok()?))
+            .filter(|mark| mark.play_item == 0 && mark.time > first.in_time)
+            .map(|mark| u64::from(mark.time - first.in_time)),
+    };
+    let loop_point = loop_point
+        .map(|time| frames_of(rate, time))
         .filter(|frame| *frame > 0)
         .map(|frame| rate.tick_of(i64::from(frame)));
     let wide = menu.size.1 > SD_LINES

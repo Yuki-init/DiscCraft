@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Packages the Linux build of DiscCraft (.github/workflows/release.yml runs it).
 #
-#   VERSION=0.1.0-alpha.6 ARCH=x86_64 BIN_DIR=target/release FORMATS="tar deb rpm arch appimage" \
-#     packaging/linux/package.sh
+#   VERSION=0.1.0-alpha.6 ARCH=x86_64 BIN_DIR=target/release LICENSES=target/licenses/THIRD-PARTY-LICENSES.txt \
+#     FORMATS="tar deb rpm arch appimage" packaging/linux/package.sh
 #
 # - VERSION: the release without its "v" ("test" in a dry run).
 # - ARCH: x86_64, aarch64 or riscv64.
 # - BIN_DIR: where disccraft and disccraft-cli are.
+# - LICENSES: the licenses of the crates in them (`cargo xtask licenses`), which goes beside NOTICE.
 # - FORMATS: any of tar (.tar.gz), deb, rpm, arch (.pkg.tar.zst), appimage (.AppImage and its .zsync).
 # - OUT: where the packages go (default dist).
 #
@@ -17,7 +18,7 @@
 # without it, and what they open by name once they run.
 set -euo pipefail
 
-: "${VERSION:?}" "${ARCH:?}" "${BIN_DIR:?}"
+: "${VERSION:?}" "${ARCH:?}" "${BIN_DIR:?}" "${LICENSES:?}"
 FORMATS="${FORMATS:-tar deb rpm arch appimage}"
 OUT="${OUT:-dist}"
 APP_ID=io.github.mOqOm.DiscCraft
@@ -47,6 +48,7 @@ cp -r "$root/assets/app-icon/hicolor" "$stage/usr/share/icons/hicolor"
 for doc in README.md README.ja.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do
   install -Dm644 "$root/$doc" "$stage/usr/share/doc/disccraft/$doc"
 done
+install -Dm644 "$LICENSES" "$stage/usr/share/doc/disccraft/THIRD-PARTY-LICENSES.txt"
 tar -C "$stage" -czf "$OUT/$base-stage.tar.gz" usr
 
 # The library packages each distribution names for a library the programs load.

@@ -1,10 +1,10 @@
 //! M6.694: the layered documents (PSDs) the window needs, read on threads of their own.
 //!
-//! PhotoCraft's reader starts some 30 threads for each file (photocraft#19880): a PSD takes seconds to read on a
-//! busy machine. Since M6.693 a file is read once while it stays as it is ([`disccraft_photo::prefetch`] keeps what
-//! is read); the first read of a file was still the window's to wait for. Now the window's pass does not wait
-//! ([`disccraft_photo::NoWait`]): what it draws from a document not read yet (a menu, its layers, a library preview)
-//! is drawn when the read is done, and a command that reads a file the user just chose waits for its read here
+//! A large PSD takes PhotoCraft's reader seconds on a busy machine (a small one did too until M9.164,
+//! photocraft#19880). Since M6.693 a file is read once while it stays as it is ([`disccraft_photo::prefetch`] keeps
+//! what is read); the first read of a file was still the window's to wait for. Now the window's pass does not wait
+//! ([`disccraft_photo::NoWait`]): what it draws from a document not read yet (a menu, its layers, a library preview) is
+//! drawn when the read is done, and a command that reads a file the user just chose waits for its read here
 //! ([`DiscCraftApp::after_reading`]) before it runs, once, as one step to undo.
 
 use std::path::PathBuf;

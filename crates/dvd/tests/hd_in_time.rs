@@ -145,7 +145,9 @@ fn a_menu_that_fades_in_from_black_is_in_time() {
         encode_hd_motion_menu(&project, menu, &cache, &options).unwrap()
     };
     let first = encoded();
-    check(&first.data, &first.units, 72);
+    // M6.1180: the loop of half a second from the frame 60 on is there 60 times in a row.
+    let pictures = 60 + 60 * 12;
+    check(&first.data, &first.units, pictures);
     let held = waiting(&first.units, 40);
     assert!(held <= 30e6 && held > 20e6, "{held}");
     assert!(fits_the_buffer(&first.units, &options));
@@ -157,14 +159,15 @@ fn a_menu_that_fades_in_from_black_is_in_time() {
         shown.sort_unstable();
         shown
     };
-    let every = (0..72).map(|picture| picture * 90_000 * 1001 / 24_000);
+    let every = (0..pictures as i64).map(|picture| picture * 90_000 * 1001 / 24_000);
     assert!(shown(&first.units).into_iter().eq(every));
 
     // From the cache, unless the one there is late.
     let index = hurried(&cache);
     let again = encoded();
     assert!(again.data == first.data && times(&again.units) == times(&first.units));
-    assert_eq!(read_h264_index(&index).unwrap(), first.units);
+    // (The cache has the one play.)
+    assert_eq!(read_h264_index(&index).unwrap(), first.units[..72]);
 }
 
 #[test]

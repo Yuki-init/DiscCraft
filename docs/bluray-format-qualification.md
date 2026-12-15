@@ -33,11 +33,13 @@ below were checked with FFmpeg 8.1.1 with libbluray, dovi_tool 2.3.4 and hdr10pl
 ffprobe -v error -show_streams -of json "source.mkv"
 ffprobe -v error -show_streams -of json "bluray:disc.iso"
 ffprobe -v error -select_streams v:0 -read_intervals "%+#64" -show_frames -show_entries frame=best_effort_timestamp_time,color_transfer:frame_side_data -of json "bluray:disc.iso"
-disccraft-cli check-disc --json "disc.iso"
+disccraft-cli check-disc --streams --json "disc.iso"
 ```
 
 With a libbluray-enabled build, `bluray:` opens the image for stream inspection. Pass `-playlist N` before the input to
 select a specific playlist when comparing a multi-title disc. Record which video index and PID carry each layer.
+`check-disc --streams` reads the H.264 and MPEG-2 of every stream file as a player's decoder takes it (headers, level limits,
+the buffer the video says it needs, times and packet arrival); it does not read HEVC.
 
 For a short metadata spot check, the following example assumes a separate enhancement layer at the second video index.
 Use the mapped video stream containing the RPU for other layouts. Write the temporary files to a local working directory.

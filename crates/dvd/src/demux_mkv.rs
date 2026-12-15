@@ -13,7 +13,7 @@ use disccraft_transcode::hd::AccessUnit;
 use crate::DvdError;
 use crate::demux::{BdVideoFormat, sps_fits};
 use crate::h264_cut::{A_MOMENT, Encoded, Part, TICKS_PER_SECOND};
-use crate::prepare::{audio_cache_key, part_number};
+use crate::prepare::{audio_cache_key, part_tag};
 use disccraft_project::Tick;
 use disccraft_transcode::{h264_sps, h264_start};
 
@@ -125,6 +125,59 @@ fn is_key(sample: &[u8], config: &Config) -> bool {
     })
 }
 
+/// M6.1158: the NAL units `nals` (each with its type) of a sample with its access unit delimiter first (ITU-T H.264 7.4.1.2.3). x264 writes
+/// the text that tells its settings as a message of its own, and ffmpeg puts it into the first sample, in front of the
+/// delimiter: without this the disc's video started with the parameter sets and that message, and the delimiter after
+/// them started the picture. The messages in front of it go behind the others, the first of which a buffering period's
+/// has to be.
+fn delimiter_first(mut nals: Vec<(u8, &[u8])>) -> Vec<(u8, &[u8])> {
+    let first = |kind: &dyn Fn(u8) -> bool| nals.iter().position(|nal| kind(nal.0));
+    let slices = first(&|kind| matches!(kind, 1..=5)).unwrap_or(nals.len());
+    let Some(delimiter) = first(&|kind| kind == 9).filter(|at| (1..slices).contains(at)) else {
+        return nals;
+    };
+    let mut messages: Vec<(u8, &[u8])> = nals.drain(..delimiter).collect();
+    let others: Vec<(u8, &[u8])> = messages.extract_if(.., |nal| nal.0 != 6).collect();
+    let lead = slices - delimiter;
+    let _ = nals.splice(lead..lead, messages);
+    let _ = nals.splice(1..1, others);
+    nals
+}
+
+/// M6.1174: the access unit `unit` of a transport stream (Annex B) with its delimiter first, as long as it was: ffmpeg copies
+/// x264's video out of an MP4 or a Matroska file into one with that message in front ([`delimiter_first`]). MPEG-2 stays as
+/// it is.
+pub(crate) fn starting_with_its_delimiter(unit: Vec<u8>) -> Vec<u8> {
+    const START_CODE: [u8; 3] = [0, 0, 1];
+    let starts = |from: usize| {
+        let rest = unit.get(from..).unwrap_or_default();
+        let at = rest.windows(3).position(|code| code == START_CODE)?;
+        at.checked_add(from)
+    };
+    let kind = |at: usize| unit.get(at.saturating_add(3)).map(|header| header & 0x1F);
+    // (What stands in front of it: a message, or parameter sets.)
+    let Some(start) = starts(0).filter(|at| matches!(kind(*at), Some(6..=8))) else {
+        return unit;
+    };
+    let mut nals = Vec::new();
+    let mut at = start;
+    // Up to the first slice: what follows stays there. The zero byte before a start code goes with what is before that.
+    while let Some(own) = kind(at).filter(|kind| !matches!(kind, 1..=5)) {
+        let Some(next) = starts(at.saturating_add(3)) else {
+            return unit;
+        };
+        nals.extend(unit.get(at..next).map(|nal| (own, nal)));
+        at = next;
+    }
+    let mut out = Vec::with_capacity(unit.len());
+    out.extend_from_slice(unit.get(..start).unwrap_or_default());
+    for (_, nal) in delimiter_first(nals) {
+        out.extend_from_slice(nal);
+    }
+    out.extend_from_slice(unit.get(at..).unwrap_or_default());
+    out
+}
+
 /// One Matroska sample as Annex B: every picture in it (a frame, or the two fields of one) led by an access unit
 /// delimiter, and a key frame without parameter sets of its own given the track's.
 fn annex_b(sample: &[u8], config: &Config, keyframe: bool) -> Option<Vec<u8>> {
@@ -139,6 +192,8 @@ fn annex_b_with(
     keyframe: bool,
 ) -> Option<Vec<u8>> {
     let nals = nals(sample, config.length_size)?;
+    let nals = nals.into_iter().map(|nal| (nal_type(nal), nal)).collect();
+    let nals: Vec<&[u8]> = delimiter_first(nals).into_iter().map(|nal| nal.1).collect();
     // Where a delimiter is missing: in front of the sample, and in front of a second picture's first slice, ahead
     // of the supplemental and parameter NALs that lead it.
     let mut delimit = vec![false; nals.len()];
@@ -517,6 +572,7 @@ impl H264Samples {
         (self.encoded > 0).then(|| Encoded {
             from: Tick(self.middle.0.max(0)),
             frames: self.encoded,
+            held: false,
         })
     }
 
@@ -943,12 +999,13 @@ pub(crate) fn demux_pictures(
         fs::write(&refused, b"no").map_err(|err| crate::io_error(&refused, err))?;
         return Ok(None);
     };
-    let part = crate::cache::file(cache_dir, &format!("{key}.{}.src.part", part_number()));
+    let part = crate::cache::file(cache_dir, &format!("{key}.{}.src.part", part_tag()));
     if let Err(err) = samples.store(&part) {
         fs::remove_file(&part).unwrap_or(());
         return Err(crate::io_error(&part, err));
     }
-    fs::rename(&part, &index_path).map_err(|err| crate::io_error(&part, err))?;
+    disccraft_project::finish_file(&part, &index_path)
+        .map_err(|err| crate::io_error(&index_path, err))?;
     // The copy of the video an earlier version kept here is not read any more.
     for old in ["h264", "idx", "ok"] {
         fs::remove_file(crate::cache::file(
@@ -1083,6 +1140,67 @@ mod tests {
         let input = sample(&[&[9, 0xF0], &[0x67, 1], &[0x68, 2], &[6, 1], &[0x65, 0x88]]);
         let out = annex_b(&input, &test_config(), true);
         assert_eq!(out.as_deref().map(types), Some(vec![9, 7, 8, 6, 5]));
+    }
+
+    /// M6.1158: what ffmpeg makes of x264's video in an MP4 or a Matroska file starts with x264's message.
+    #[test]
+    fn a_message_before_the_delimiter_goes_behind_the_others() {
+        let input = sample(&[
+            &[6, 5],
+            &[9, 0xF0],
+            &[6, 0],
+            &[6, 1],
+            &[0x65, 0x88],
+            &[0x65, 0x1A],
+        ]);
+        let out = annex_b(&input, &test_config(), true).unwrap();
+        assert_eq!(types(&out), [9, 7, 8, 6, 6, 6, 5, 5]);
+        let of: Vec<u8> = out
+            .array_windows()
+            .filter(|&&[a, b, c, kind, _]| [a, b, c, kind] == [0, 0, 1, 6])
+            .map(|&[.., payload]| payload)
+            .collect();
+        assert_eq!(of, [0, 1, 5]);
+        // Its own parameter sets in front of it stay in front of the messages.
+        let input = sample(&[
+            &[0x67, 1],
+            &[0x68, 2],
+            &[6, 5],
+            &[9, 0xF0],
+            &[6, 0],
+            &[0x65, 0x88],
+        ]);
+        let out = annex_b(&input, &test_config(), true).unwrap();
+        assert_eq!(types(&out), [9, 7, 8, 6, 6, 5]);
+        // A delimiter behind the slices is the second field's.
+        let input = sample(&[&[6, 1], &[0x41, 0x9A], &[9, 0xF0], &[0x41, 0x9A]]);
+        let out = annex_b(&input, &test_config(), false).unwrap();
+        assert_eq!(types(&out), [9, 6, 1, 9, 1]);
+    }
+
+    /// M6.1174: the same in a transport stream ffmpeg made of one.
+    #[test]
+    fn a_unit_of_a_transport_stream_starts_with_its_delimiter() {
+        let message = [0, 0, 1, 6, 5, 9, 9, 0x80];
+        let delimiter = [0, 0, 1, 9, 0xF0];
+        let sets = [0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2];
+        let buffering = [0, 0, 1, 6, 0, 1, 0x80];
+        let slices = [0, 0, 1, 0x65, 0x88, 7, 0, 0, 1, 0x65, 0x1A, 7];
+        let unit = [&[0][..], &message, &delimiter, &sets, &buffering, &slices].concat();
+        let right = [&[0][..], &delimiter, &sets, &buffering, &message, &slices].concat();
+        assert_eq!(starting_with_its_delimiter(unit.clone()), right);
+        // One that does already, one without any, the second field's, and MPEG-2 stay as they are.
+        let fields = [&buffering[..], &slices, &delimiter, &slices].concat();
+        let others = [right.clone(), slices.to_vec(), buffering.to_vec(), fields];
+        for other in others {
+            assert_eq!(starting_with_its_delimiter(other.clone()), other);
+        }
+        let mpeg2 = [0, 0, 1, 0xB3, 9, 9, 0, 0, 1, 0, 9, 9, 0, 0, 1, 6, 9].to_vec();
+        assert_eq!(starting_with_its_delimiter(mpeg2.clone()), mpeg2);
+        for end in 0..unit.len() {
+            let cut = unit.get(..end).unwrap().to_vec();
+            assert_eq!(starting_with_its_delimiter(cut).len(), end);
+        }
     }
 
     #[test]

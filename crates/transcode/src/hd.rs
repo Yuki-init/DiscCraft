@@ -20,6 +20,8 @@ use filmcraft_frame::{Chroma, PixelData, VideoFrame};
 use filmcraft_time::Tick;
 
 use crate::decoded_room::{DecodedRoom, Needs, Work, photo_of};
+use crate::film_on_card::{Decoded, FilmOnCard};
+use crate::film_pictures::{FilmPictures, Shots, picture_at};
 use crate::plane_colour::{PlanePicture, colour_map};
 use crate::resample::{Samples, Shrink};
 use crate::source::Source;
@@ -193,14 +195,63 @@ fn hardware_encoder() -> Option<HardwareFactory> {
     HARDWARE.read().ok().and_then(|slot| *slot)
 }
 
-/// The times (100 ns) at which a [`GpuVideo`] codes a picture shown at the first time, the next picture shown at the
-/// second (`None`: it is the last): none, one or several (M12.56: another frame rate).
-pub type GpuTimes<'a> = dyn FnMut(i64, Option<i64>) -> Vec<i64> + 'a;
+/// What a [`GpuVideo`] codes of the pictures that it decodes, which are numbered from 0 as they are shown: it says each of
+/// them, and is told what to code of those that it has. (M6.1166: before, only when the last one was.)
+pub trait GpuShows {
+    /// The next picture is decoded, which is shown at `time` (100 ns), with the `lines` of it that were wanted
+    /// ([`GpuSource::film`]): what is coded now, in this order.
+    ///
+    /// # Errors
+    ///
+    /// When what it needs is not there.
+    fn decoded(&mut self, time: i64, lines: Vec<u8>) -> Result<Vec<GpuShown>, String>;
+
+    /// There are no more: the rest of what is coded.
+    ///
+    /// # Errors
+    ///
+    /// When what it needs is not there.
+    fn ended(&mut self) -> Result<Vec<GpuShown>, String>;
+
+    /// The number of the first picture that may still be asked for.
+    fn needed(&self) -> u64;
+}
+
+/// A picture that a [`GpuVideo`] codes: when (100 ns, in the stream) and which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuShown {
+    /// When it is shown in the stream (100 ns).
+    pub time: i64,
+    /// Which it is.
+    pub picture: GpuPicture,
+}
+
+/// One of the pictures of a [`GpuVideo`], or what is made of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuPicture {
+    /// The one of this number.
+    Decoded(u64),
+    /// M6.1166: the moment of the first or the second field of an interlaced source's frame ([`GpuFilm`]).
+    Moment {
+        /// The frame's number.
+        frame: u64,
+        /// Whether it is the second field's.
+        is_second: bool,
+    },
+    /// M6.1166: the lines of one frame's top field and another's bottom one (or the same one's), which are one picture of a
+    /// film.
+    Fields {
+        /// The number of the frame with the top field.
+        top: u64,
+        /// The number of the one with the bottom field.
+        bottom: u64,
+    },
+}
 
 /// M12.55: a transcode kept on the graphics card, from outside this crate (the platform's: NVIDIA's decoder scales the
 /// source's pictures there and its encoder codes them, no picture coming back to the processor). It takes the
-/// source's coded access units with their times (100 ns), asks `times` at what times (100 ns) to code each picture it
-/// decodes, once the next one's time is known, and gives the access units it coded, as a [`HardwareVideo`] does.
+/// source's coded access units with their times (100 ns), codes what `shows` wants of the pictures it decodes, and gives the
+/// access units it coded, as a [`HardwareVideo`] does.
 pub trait GpuVideo {
     /// Takes one access unit (Annex B) shown at `pts`.
     ///
@@ -211,16 +262,15 @@ pub trait GpuVideo {
         &mut self,
         unit: &[u8],
         pts: i64,
-        times: &mut GpuTimes<'_>,
+        shows: &mut dyn GpuShows,
     ) -> Result<Vec<HardwarePacket>, String>;
 
-    /// The pictures held back (the last one's times asked with no next picture) and the last access units, at the
-    /// end.
+    /// The pictures held back and the last access units, at the end.
     ///
     /// # Errors
     ///
     /// When the decoder or the encoder fails.
-    fn finish(&mut self, times: &mut GpuTimes<'_>) -> Result<Vec<HardwarePacket>, String>;
+    fn finish(&mut self, shows: &mut dyn GpuShows) -> Result<Vec<HardwarePacket>, String>;
 }
 
 /// The coding of the source a [`GpuVideo`] decodes.
@@ -265,7 +315,7 @@ pub struct GpuSource {
     /// another height too: each frame's lines woven from the moments of its two fields.
     pub fields: bool,
     /// M6.785: a progressive source of another rate than the frames coded, each frame woven of two of its pictures, or
-    /// (M6.955) both its fields from one ([`FieldsFrom::Frames`]): the times asked for a picture are its fields' then, a
+    /// (M6.955) both its fields from one ([`FieldsFrom::Frames`]): what [`GpuShows`] wants are its fields' pictures then, a
     /// frame's time once for each of its fields, the top one's first. M6.956: with [`GpuSource::moments`], an interlaced
     /// source of another rate, its moments woven so ([`FieldsFrom::Moments`]).
     pub pairs: bool,
@@ -277,6 +327,19 @@ pub struct GpuSource {
     /// [`GpuSource::area`] as the processor's path scales them; none: they have the area's size, or (an odd size) the
     /// decoder scales them.
     pub scale: Option<GpuScale>,
+    /// M6.1166: a film is looked for in the pictures, which are chosen by how they differ.
+    pub film: Option<GpuFilm>,
+}
+
+/// M6.1166: what a [`GpuVideo`] gives back of each picture that it decodes, for a film to be found in them: lines of its
+/// luma as decoded, at their whole width, one after another. With [`GpuSource::moments`] its pictures are the source's frames
+/// as they are, of which [`GpuPicture::Moment`] and [`GpuPicture::Fields`] are made when they are wanted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuFilm {
+    /// The first line's number.
+    pub first: u32,
+    /// How many lines each is from the one before (not 0).
+    pub apart: u32,
 }
 
 /// M12.69: the weights the card's scaler gives each output sample's source samples along an axis, the same number for
@@ -1753,7 +1816,41 @@ fn transcode_part(
 /// bit rate: the ones that come late otherwise are encoded again ([`keep_h264_to_the_buffer`]).
 #[must_use]
 pub fn fits_the_buffer(units: &[AccessUnit], options: &HdOptions) -> bool {
-    options.codec != HdCodec::H264 || player_buffer::fits(units, buffer_of(options))
+    options.codec != HdCodec::H264 || player_buffer::fits(units, &[], buffer_of(options))
+}
+
+/// M6.1159: [`fits_the_buffer`] of the access units `units` of the stream in the file `es`, which also says which of an
+/// interlaced stream's frames are two pictures: the picture behind such a frame may only be half as large.
+#[must_use]
+pub fn file_fits_the_buffer(es: &Path, units: &[AccessUnit], options: &HdOptions) -> bool {
+    fits_the_buffer(units, options)
+        && (options.codec != HdCodec::H264
+            || player_buffer::fits(units, &firsts_in(es, units, options), buffer_of(options)))
+}
+
+/// M6.1159: [`file_fits_the_buffer`] of the stream `data`.
+#[must_use]
+pub fn data_fits_the_buffer(data: &[u8], units: &[AccessUnit], options: &HdOptions) -> bool {
+    fits_the_buffer(units, options)
+        && (options.codec != HdCodec::H264
+            || player_buffer::fits(units, &firsts_of(data, units, options), buffer_of(options)))
+}
+
+/// [`player_buffer::Buffer::firsts`] of the stream in the file `es`.
+fn firsts_in(es: &Path, units: &[AccessUnit], options: &HdOptions) -> Vec<u32> {
+    let mut file = None;
+    buffer_of(options).firsts(units, &mut |unit| {
+        if file.is_none() {
+            file = fs::File::open(es).ok();
+        }
+        read_unit(file.as_mut()?, unit.offset, unit.len).ok()
+    })
+}
+
+/// [`player_buffer::Buffer::firsts`] of the stream `data`.
+fn firsts_of(data: &[u8], units: &[AccessUnit], options: &HdOptions) -> Vec<u32> {
+    let mut read = |unit: &AccessUnit| player_buffer::bytes(data, unit).map(<[u8]>::to_vec);
+    buffer_of(options).firsts(units, &mut read)
 }
 
 /// M6.1030: pictures of a title that a player's buffer does not hold in time ([`late_groups`]).
@@ -1784,10 +1881,11 @@ pub fn share_in_time(units: &[AccessUnit], options: &HdOptions, range: &Range<us
     })
 }
 
-/// The buffer of a player for video encoded with `options`.
+/// The buffer of a player for a title's clips encoded with `options`, each of whose pictures is as small as it has to be by
+/// itself.
 fn title_buffer(options: &HdOptions) -> Option<player_buffer::Buffer> {
     match options.codec {
-        HdCodec::H264 => Some(buffer_of(options)),
+        HdCodec::H264 => Some(buffer_of(options).alone()),
         HdCodec::Mpeg2 => {
             let (config, _) = mpeg2_config(options).ok()?;
             let bits = config.format.vbv_bits();
@@ -1811,7 +1909,7 @@ fn buffer_of(options: &HdOptions) -> player_buffer::Buffer {
     let field = options
         .interlaced
         .then(|| i64::from(options.fps_den) * 45_000 / i64::from(options.fps_num.max(1)));
-    player_buffer::Buffer::new(most_kbps(options), field)
+    player_buffer::Buffer::new(most_kbps(options), field, (options.width, options.height))
 }
 
 /// M6.1028: what [`transcode_h264_part`] does to its own encodes since M6.1027, to one in the files `out` from before:
@@ -1830,7 +1928,7 @@ pub fn keep_h264_to_the_buffer(
 ) -> Result<bool, TranscodeError> {
     validate_options(options)?;
     let mut units = read_h264_index(index)?;
-    if fits_the_buffer(&units, options) {
+    if file_fits_the_buffer(es, &units, options) {
         return Ok(false);
     }
     let (source, _reading) = crate::readers::to_convert(input)?;
@@ -1858,7 +1956,7 @@ fn keep_to_the_buffer(
     units: &mut Vec<AccessUnit>,
 ) -> Result<bool, TranscodeError> {
     use std::io::{Read, Seek, SeekFrom};
-    if fits_the_buffer(units, options) || u64::try_from(units.len()) != Ok(frames) {
+    if file_fits_the_buffer(es, units, options) || u64::try_from(units.len()) != Ok(frames) {
         return Ok(false);
     }
     let wrong = |error: std::io::Error| io_error(es, error);
@@ -1876,8 +1974,10 @@ fn keep_to_the_buffer(
     if set.is_none() || set != Some(HdEncoder::parameter_set(options, kept)?) {
         return Ok(false);
     }
+    let firsts = firsts_in(es, units, options);
     player_buffer::keep(
         units,
+        firsts,
         buffer_of(options),
         &mut |pictures, quantiser| {
             let first = u64::try_from(pictures.start).unwrap_or(u64::MAX);
@@ -1895,7 +1995,7 @@ fn keep_to_the_buffer(
                 &mut |_| {},
             )?;
             let units = packets.units;
-            Ok(Some(player_buffer::Made { data, units }))
+            Ok(Some(player_buffer::Made::of(data, units)))
         },
         &mut |place, data| {
             let rest = place.end.saturating_sub(place.start);
@@ -1982,12 +2082,12 @@ fn second_hardware_pass(
     }
     // The index first: if it cannot be put in place, the first pass is still whole; once it is, the stream must
     // follow (an error otherwise, rather than an index of one pass beside the stream of the other).
-    if fs::rename(&index_second, index_out).is_err() {
+    if disccraft_project::finish_file(&index_second, index_out).is_err() {
         let _ = fs::remove_file(&es_second);
         let _ = fs::remove_file(&index_second);
         return Ok(());
     }
-    fs::rename(&es_second, es_out).map_err(|error| io_error(es_out, error))
+    disccraft_project::finish_file(&es_second, es_out).map_err(|error| io_error(es_out, error))
 }
 
 /// The average bit rate of a pass on the graphics card: the target (NVIDIA's encoder keeps to it, M12.54), or the
@@ -2001,7 +2101,7 @@ fn gpu_config(options: &HdOptions, mean: Option<u32>, kept: Option<bool>) -> Har
 }
 
 /// `ticks` as 100 ns units.
-fn ticks_to_100ns(ticks: Tick) -> i64 {
+pub(crate) fn ticks_to_100ns(ticks: Tick) -> i64 {
     i64::try_from(i128::from(ticks.0) * 10_000_000 / i128::from(TICKS_PER_SECOND))
         .unwrap_or(i64::MAX)
 }
@@ -2070,6 +2170,81 @@ impl GpuFrames {
         }
         times
     }
+}
+
+/// The pictures of a source by their times: each is coded as the frames of [`GpuFrames::times`], once the next one is there.
+struct ByTime {
+    frames: GpuFrames,
+    /// How many pictures there were.
+    count: u64,
+}
+
+impl ByTime {
+    /// What is coded of the last picture, the next one being shown at `next`.
+    fn of_the_last(&mut self, next: Option<i64>) -> Vec<GpuShown> {
+        let Some(last) = self.count.checked_sub(1) else {
+            return Vec::new();
+        };
+        let picture = GpuPicture::Decoded(last);
+        let times = self.frames.times(next).into_iter();
+        times.map(|time| GpuShown { time, picture }).collect()
+    }
+}
+
+impl GpuShows for ByTime {
+    fn decoded(&mut self, time: i64, _: Vec<u8>) -> Result<Vec<GpuShown>, String> {
+        let shown = self.of_the_last(Some(time));
+        self.count = self.count.saturating_add(1);
+        Ok(shown)
+    }
+
+    fn ended(&mut self) -> Result<Vec<GpuShown>, String> {
+        Ok(self.of_the_last(None))
+    }
+
+    fn needed(&self) -> u64 {
+        self.count.saturating_sub(1)
+    }
+}
+
+/// M6.1166: what the card codes of a `source` with the `film` in it (its pictures of `shape`: [`FilmOnCard::new`]), for
+/// `frames` pictures of the stream from `range_start`, each `frame` (100 ns) after the one before (with `pairs`, the two
+/// fields of each).
+fn film_on_card<'a>(
+    (source, film, shape): (
+        &'a Source,
+        FilmPictures<Decoded>,
+        ((u32, u32), Option<crate::deinterlace::Woven>),
+    ),
+    (range_start, frames, frame): (Tick, u64, i64),
+    (options, pairs): (&'a HdOptions, bool),
+) -> Option<FilmOnCard<'a>> {
+    let rate = (options.fps_num, options.fps_den);
+    // (As the processor's path asks for them: `frame_pair_planes`, `each_planes`.)
+    let times = move |number: u64| {
+        let (index, field) = if pairs {
+            (number / 2, number % 2)
+        } else {
+            (number, 0)
+        };
+        if index >= frames {
+            return None;
+        }
+        let time = Tick(
+            frame_tick(index, options)
+                .ok()?
+                .0
+                .saturating_add(range_start.0),
+        );
+        let time = if pairs {
+            let [top, bottom] = crate::stream_fields::picture_times(source, time, rate);
+            if field == 0 { top } else { bottom }
+        } else {
+            time
+        };
+        Some((i64::try_from(index).ok()?.saturating_mul(frame), time))
+    };
+    FilmOnCard::new(film, shape, (Box::new(times), source.looks_later()))
 }
 
 /// M12.55: `frames` pictures of `source` from `range_start` made on the graphics card ([`set_gpu_transcoder`]) into
@@ -2178,7 +2353,7 @@ fn gpu_pass(
     ) else {
         return Ok(None);
     };
-    let moments = match (order, half_frame(rate)) {
+    let mut moments = match (order, half_frame(rate)) {
         (Some(top_first), Some(half)) => Some(GpuMoments {
             top_first,
             half,
@@ -2188,6 +2363,8 @@ fn gpu_pass(
         (None, _) => None,
     };
     let shown = (first.width, first.height);
+    let frame =
+        (i64::from(options.fps_den) * 10_000_000 / i64::from(options.fps_num.max(1))).max(1);
     let Some(scale) = gpu_scale(
         shown,
         (area[2], area[3]),
@@ -2195,6 +2372,38 @@ fn gpu_pass(
     ) else {
         return Ok(None);
     };
+    // M6.1166: a film in more pictures than its own is found in those that the card decodes, when they are as the processor's
+    // path compares them: 8-bit ones, not turned, nor scaled by the decoder. (M6.1148: before, none went there.)
+    let film = film_in::<Decoded>(source, options, from);
+    let is_film = film.is_some();
+    let film = film
+        .filter(|_| {
+            matches!(samples.data, PixelData::Yuv8 { .. })
+                && coded_one.is_none()
+                && coded.turn == [1, 0, 0, 1]
+                && (scale.is_some() || shown == (area[2], area[3]))
+                && !(pairs && moments.is_some())
+        })
+        .and_then(|film| {
+            let fields = moments.as_ref().and(crate::deinterlace::Woven::of(source));
+            film_on_card(
+                (source, film, (shown, fields)),
+                (range_start, frames, frame),
+                (options, pairs),
+            )
+        });
+    let lines = film.as_ref().and_then(FilmOnCard::lines);
+    if is_film && lines.is_none() {
+        return Ok(None);
+    }
+    // The first and the last time that the film is looked for at.
+    let asked = film.as_ref().and_then(|film| {
+        let fields = frames.saturating_mul(if pairs { 2 } else { 1 });
+        Some((film.needs(0)?.0, film.needs(fields.saturating_sub(1))?.1))
+    });
+    if let (Some(moments), Some((first, _))) = (&mut moments, asked) {
+        moments.from = first;
+    }
     let place = GpuSource {
         codec: match coded.codec {
             crate::coded_video::CodedCodec::H264 => GpuSourceCodec::H264,
@@ -2208,15 +2417,14 @@ fn gpu_pass(
         pairs,
         moments,
         scale,
+        film: lines.map(|(first, apart)| GpuFilm { first, apart }),
     };
     let Ok(mut gpu) = factory(&place, &gpu_config(options, mean, kept)) else {
         return Ok(None);
     };
-    let frame =
-        (i64::from(options.fps_den) * 10_000_000 / i64::from(options.fps_num.max(1))).max(1);
     let start = ticks_to_100ns(range_start);
     let shows = if pairs { 2 } else { 1 };
-    let mut planned = GpuFrames {
+    let planned = GpuFrames {
         start,
         frames: frames.saturating_mul(shows.into()),
         rate: (options.fps_num.saturating_mul(shows), options.fps_den),
@@ -2225,7 +2433,14 @@ fn gpu_pass(
         produced: 0,
     };
     let end = planned.time(planned.frames);
-    let mut times = |_: i64, next: Option<i64>| planned.times(next);
+    let end = asked.map_or(end, |(_, last)| last.max(end));
+    let mut shows: Box<dyn GpuShows + '_> = match film {
+        Some(film) => Box::new(film),
+        None => Box::new(ByTime {
+            frames: planned,
+            count: 0,
+        }),
+    };
     let file = File::create(es_out).map_err(|error| io_error(es_out, error))?;
     let mut writer = BufWriter::new(file);
     let mut packets = PacketWriter::new(&mut writer, es_out);
@@ -2262,12 +2477,12 @@ fn gpu_pass(
         }
         // M6.813: as the processor's path takes it.
         let time = source.own_time(time);
-        let made = gpu.push(&unit, time, &mut times).map_err(failed)?;
+        let made = gpu.push(&unit, time, &mut *shows).map_err(failed)?;
         write(made, &mut packets)?;
         report_progress(progress, written(&packets), frames);
         crate::check_stop()?;
     }
-    let made = gpu.finish(&mut times).map_err(failed)?;
+    let made = gpu.finish(&mut *shows).map_err(failed)?;
     write(made, &mut packets)?;
     if written(&packets) != frames {
         return Err(failed(format!(
@@ -2325,12 +2540,12 @@ fn second_gpu_pass(
             _ => Ok(()),
         };
     }
-    if fs::rename(&index_second, index_out).is_err() {
+    if disccraft_project::finish_file(&index_second, index_out).is_err() {
         let _ = fs::remove_file(&es_second);
         let _ = fs::remove_file(&index_second);
         return Ok(());
     }
-    fs::rename(&es_second, es_out).map_err(|error| io_error(es_out, error))
+    disccraft_project::finish_file(&es_second, es_out).map_err(|error| io_error(es_out, error))
 }
 
 /// M12.69: how an interlaced source's pictures go on the graphics card ([`gpu_pass`]), from whether its fields stay
@@ -2483,9 +2698,13 @@ fn each_planes(
             // the moments of its two fields.
             // M6.956: one of another rate, each field the moment of one of its.
             let moments = fields == Some(FieldsFrom::Moments);
+            // M6.1148: a film in a source of more pictures, its own pictures at their own times; M6.1154: or in the
+            // fields of an interlaced one.
+            let mut film = film_in(source, options, fields);
             let mut woven = (fields.is_none() || moments || options.rendering.max_quality)
                 .then(|| crate::deinterlace::Woven::of(source))
-                .flatten();
+                .flatten()
+                .map(|woven| woven.with_film(film.take()));
             let mut made = [None, None];
             let mut last: Option<(Arc<YuvPlanes>, Option<Arc<Vec<u8>>>)> = None;
             for frame_index in 0..frames {
@@ -2498,7 +2717,7 @@ fn each_planes(
                     let time = frame_tick(frame_index, options)?;
                     let time = Tick(time.0.saturating_add(range_start.0));
                     let planes = if fields == Some(FieldsFrom::Frames) {
-                        frame_pair_planes(source, time, options, &mut made)?
+                        frame_pair_planes((source, film.as_mut()), time, options, &mut made)?
                     } else if let Some(woven) = woven.as_mut().filter(|_| moments) {
                         Arc::new(moment_pair_planes(source, (woven, time), options)?)
                     } else if woven.is_some() || is_mixed(source, time, options) {
@@ -2511,7 +2730,8 @@ fn each_planes(
                         )?)
                     } else {
                         let place = (fields.is_some(), Shrink::Sharp);
-                        made_once(&mut made, source.video_frame(time)?, |frame| {
+                        let picture = picture_at(source, film.as_mut(), time)?;
+                        made_once(&mut made, picture, |frame| {
                             frame_planes(frame, options, place)
                         })?
                     };
@@ -2570,6 +2790,18 @@ fn made_once(
     Ok(planes)
 }
 
+/// M6.1148: the pictures of the film in `source`, when it has one in more pictures than the film's ([`FilmPictures`]), for a
+/// stream whose fields come from `fields`; none under Encore's frame blending, which mixes the source's.
+fn film_in<S: Shots>(
+    source: &Source,
+    options: &HdOptions,
+    fields: Option<FieldsFrom>,
+) -> Option<FilmPictures<S>> {
+    (!options.rendering.frame_blend)
+        .then(|| FilmPictures::of(source, (options.fps_num, options.fps_den), fields))
+        .flatten()
+}
+
 /// Whether the picture at `time` is two of `source`'s mixed (Encore's frame blending).
 fn is_mixed(source: &Source, time: Tick, options: &HdOptions) -> bool {
     options.rendering.frame_blend && source.between(time).is_some()
@@ -2580,7 +2812,7 @@ fn is_mixed(source: &Source, time: Tick, options: &HdOptions) -> bool {
 /// frame blending), the top field from the one shown at `time`, the bottom field from the one shown half a frame later.
 /// `made`: the last two, which the next fields show again (M6.955: film's pictures are in up to four).
 fn frame_pair_planes(
-    source: &Source,
+    (source, mut film): (&Source, Option<&mut FilmPictures>),
     time: Tick,
     options: &HdOptions,
     made: &mut [Option<MadePlanes>; 2],
@@ -2592,7 +2824,8 @@ fn frame_pair_planes(
             return picture_planes(source, time, options, (false, None, Shrink::Whole))
                 .map(Arc::new);
         }
-        made_once(made, source.video_frame(time)?, |frame| {
+        let picture = picture_at(source, film.as_deref_mut(), time)?;
+        made_once(made, picture, |frame| {
             whole_planes(frame, options, Shrink::Whole)
         })
     };
@@ -2835,13 +3068,33 @@ pub fn encode_h264_still(rgb: &[u8], options: &HdOptions) -> Result<Vec<u8>, Tra
             .encode_still(&frame, usize::MAX)
             .map_err(|error| TranscodeError::Encode(error.to_string()));
     }
+    let planes = rgb_to_yuv(rgb, options)?;
+    // M6.1159: a photograph full of detail can be more than a picture may be at the level: coarser then.
+    let most = player_buffer::largest_first(options.width, options.height);
+    let most = usize::try_from(most).unwrap_or(usize::MAX);
+    let mut quantiser = STILL_QP;
+    loop {
+        let data = still_at(&planes, options, quantiser)?;
+        // (Some bytes more are the messages it gets on the disc.)
+        if data.len().saturating_add(STILL_SPARE) <= most || quantiser >= COARSEST_QP {
+            return Ok(data);
+        }
+        quantiser = quantiser.saturating_add(1);
+    }
+}
+
+/// `planes` as one IDR picture at `quantiser`.
+fn still_at(
+    planes: &YuvPlanes,
+    options: &HdOptions,
+    quantiser: u8,
+) -> Result<Vec<u8>, TranscodeError> {
     let mut config = encoder_config(options);
-    config.rate = RateControl::Qp(STILL_QP);
+    config.rate = RateControl::Qp(quantiser);
     config.intra_only = true;
     config.bframes = 0;
     let mut encoder =
         Encoder::new(config).map_err(|error| TranscodeError::Encode(error.to_string()))?;
-    let planes = rgb_to_yuv(rgb, options)?;
     let mut data = Vec::new();
     for packet in encoder
         .encode(&planes.frame(), 0)
@@ -3034,11 +3287,13 @@ impl H264Frames {
         let (options, top_first, starts) =
             (self.options.clone(), self.top_first, self.starts.clone());
         let (mut data, mut units) = self.finish()?;
-        if fits_the_buffer(&units, &options) {
+        if data_fits_the_buffer(&data, &units, &options) {
             return Ok((data, units));
         }
+        let firsts = firsts_of(&data, &units, &options);
         let _ = player_buffer::keep(
             &mut units,
+            firsts,
             buffer_of(&options),
             &mut |pictures, quantiser| {
                 let frame = |picture: usize| i64::try_from(picture).unwrap_or(i64::MAX);
@@ -3053,7 +3308,7 @@ impl H264Frames {
                 part.restarts = inside.rev().copied().collect();
                 again(first.unsigned_abs()..end.unsigned_abs(), &mut part)?;
                 let (data, units) = part.finish()?;
-                Ok(Some(player_buffer::Made { data, units }))
+                Ok(Some(player_buffer::Made::of(data, units)))
             },
             &mut |place, made| {
                 let start = usize::try_from(place.start).ok();
@@ -3096,8 +3351,13 @@ impl H264Frames {
 }
 
 /// Quantiser of an HD still: low, as a menu has text and is looked at for long. M6.816: 14, at which a photograph's luma
-/// comes back 3 dB closer than at the 18 of before, in a picture of at most some 0.5 MB.
+/// comes back 3 dB closer than at the 18 of before, in a picture of some 0.5 MB (1 MB, full of detail); coarser when it is
+/// more than a picture may be (M6.1159).
 const STILL_QP: u8 = 14;
+/// The coarsest quantiser of H.264.
+const COARSEST_QP: u8 = 51;
+/// The bytes left for the messages of an HD still ([`crate::h264_hrd`]).
+const STILL_SPARE: usize = 256;
 
 /// Read an index written by `transcode_h264`.
 pub fn read_h264_index(path: &Path) -> Result<Vec<AccessUnit>, TranscodeError> {
@@ -5951,6 +6211,26 @@ mod tests {
         // One picture.
         let pictures = data.windows(4).filter(|w| *w == [0, 0, 1, 0]).count();
         assert_eq!(pictures, 1);
+    }
+
+    /// M6.1159: noise takes more than twice as much at the quantiser of a menu's text as a picture may be at level 4.1.
+    #[test]
+    fn a_still_is_no_larger_than_its_level_allows() {
+        let options = test_options(1280, 720);
+        let mut seed = 1_u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        };
+        let rgb: Vec<u8> = (0..1280 * 720 * 3).map(|_| noise()).collect();
+        let finest = super::still_at(
+            &super::rgb_to_yuv(&rgb, &options).unwrap(),
+            &options,
+            super::STILL_QP,
+        );
+        assert!(finest.unwrap().len() > 691_200);
+        let still = super::encode_h264_still(&rgb, &options).unwrap();
+        assert!((600_000..691_200).contains(&still.len()), "{}", still.len());
     }
 
     /// M10.39: MPEG-2 for the progressive formats too, as progressive sequences at their rates; only a Blu-ray's

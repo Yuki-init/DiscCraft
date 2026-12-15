@@ -236,7 +236,11 @@ fn a_long_name_leaves_the_rest_in_sight() {
     });
     assert!(short.is_none(), "{short:?}");
     let status = window.cut.iter().find(|cut| cut.seen.top() > 970.0);
-    assert!(status.is_some_and(|cut| cut.dots), "{status:?}");
+    assert!(
+        status.is_some_and(|cut| cut.dots),
+        "{status:?} {}",
+        window.app.status
+    );
 
     // M6.1060: the names in the Layers panel are shortened (they ran out of it).
     let menus = &window.app.session.project.menus;

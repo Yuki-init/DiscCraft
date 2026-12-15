@@ -350,6 +350,7 @@ impl DiscCraftApp {
                 .desired_rows(1)
                 .hint_text(tl!("Type the subtitle")),
         );
+        crate::accessible::name_field(&response, tl!("Subtitle"));
         if edit.focus {
             response.request_focus();
             edit.focus = false;
@@ -411,6 +412,7 @@ fn subtitle_button(ui: &mut Ui, rect: Rect, button: SubtitleButton, enabled: boo
                 egui::Sense::hover()
             },
         )
+        .named(button.tooltip(), (enabled, false))
         .tip(button.tooltip());
     // Encore's bar (M6.476): a raised box and a gold icon under the pointer.
     let hovered = enabled && response.hovered();

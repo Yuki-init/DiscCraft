@@ -61,8 +61,9 @@ for an HD Blu-ray.
   that fills gaps between clips are not covered
 - **Reject audio truncation**: stops the build when sound that starts at or after the end of a title's video would be
   left off (when it is off, a title is as long as its video, and that sound does not go on). Its tip: **Stop if the
-  build would drop audio units at or beyond the end of the video.** It does not add sound formats, prevent
-  re-encoding, or check that all of the source's sound survived editing
+  build would drop audio units at or beyond the end of the video.** Project Check names the audio tracks that go on
+  past the end before the build ([12.1](12-check.md#121-problems-and-what-to-do)). It does not add sound formats,
+  prevent re-encoding, or check that all of the source's sound survived editing
 
 A project switched to SD with either on shows **Turn off the active HD-only options to build in SD.** Turn it off with
 its check box before building (in SD neither can be turned on).

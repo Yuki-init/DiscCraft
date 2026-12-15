@@ -57,7 +57,6 @@ const WORDS: [(u16, u16, u16); 19] = [
 /// A TrueHD stream's Dolby Digital frames, as [`crate::bd_audio`] takes them out.
 const AC3: Frames = Frames {
     name: "Dolby Digital (AC-3)",
-    extension: "ac3",
     of_unit: unit_frames,
     form: stream_form,
     // Three hours at 640 kbit/s, the most of Table 4.13, are about 0.9 GB.

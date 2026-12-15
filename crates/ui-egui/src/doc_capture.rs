@@ -196,6 +196,7 @@ pub(crate) fn selection(kind: &str, id: u64) -> Option<Selection> {
         "slideshow" => Selection::Slideshow(id),
         "playlist" => Selection::Playlist(id),
         "chapterPlaylist" => Selection::ChapterPlaylist(id),
+        "folder" => Selection::Folder(id),
         _ => return None,
     })
 }
@@ -236,6 +237,7 @@ fn selection_value(selection: Selection) -> Value {
         Selection::Slideshow(id) => ("slideshow", id),
         Selection::Playlist(id) => ("playlist", id),
         Selection::ChapterPlaylist(id) => ("chapterPlaylist", id),
+        Selection::Folder(id) => ("folder", id),
     };
     serde_json::json!({ kind: id })
 }

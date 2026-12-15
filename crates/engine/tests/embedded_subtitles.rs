@@ -1179,3 +1179,76 @@ fn subtitle_tracks_left_out_are_named() {
     assert_eq!(left_out(&again), expected, "{again}");
     assert_eq!(tracks(&session), 32);
 }
+
+/// M6.1126: the captions of a Japanese recording become a track that can be edited, and the answer says how many of their
+/// characters were sent as drawings.
+#[test]
+fn a_recordings_captions_become_the_timelines() {
+    use disccraft_test_support::broadcast::{Stream, arib, with_streams};
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("recording-captions").unwrap();
+    let plain = dir.join("plain.ts");
+    let picture = "testsrc2=size=720x480:rate=30000/1001:duration=4";
+    let args = ["-f", "lavfi", "-i", picture, "-c:v", "mpeg2video"].map(std::ffi::OsStr::new);
+    assert!(run(&ffmpeg, &[&args[..], &[plain.as_os_str()]].concat()));
+    // Two letters of hiragana (the upper codes), and a drawing between them.
+    let words = [
+        &[0x0C, 0x1B, 0x29, 0x20, 0x41, 0xA2][..],
+        &[0x0E, 0x21, 0x0F, 0xA4],
+    ]
+    .concat();
+    let captions = Stream {
+        pid: 0x130,
+        descriptors: arib::DESCRIPTORS.to_vec(),
+        packets: vec![
+            (0, arib::management(&[(b"jpn", 0x80)], &[])),
+            (90_000, arib::statement(0, &words)),
+            (270_000, arib::statement(0, b"\x0C")),
+        ],
+    };
+    let video = dir.join("recording.ts");
+    let recording = with_streams(&std::fs::read(&plain).unwrap(), &[captions]);
+    std::fs::write(&video, recording).unwrap();
+    let mut session = Session::new();
+    session.path = Some(dir.join("project.dcproj"));
+    let asset = session
+        .execute("asset.import", &json!({"path": video.to_string_lossy()}))
+        .unwrap()["asset"]
+        .clone();
+    let answer = session
+        .execute("timeline.create", &json!({"asset": asset}))
+        .unwrap();
+    assert_eq!(answer["unreadCharacters"], 1, "{answer}");
+    assert_eq!(answer["subtitlesLeftOut"], Value::Null, "{answer}");
+    let timeline = answer["timeline"].as_u64().unwrap();
+    let of_timeline = disccraft_project::TimelineId(timeline);
+    let tracks = session
+        .project
+        .timeline(of_timeline)
+        .unwrap()
+        .subtitles
+        .clone();
+    let [track] = tracks.as_slice() else {
+        panic!("{tracks:?}");
+    };
+    assert_eq!(track.language, "ja");
+    assert_eq!(
+        cues(&mut session, track.asset.0),
+        [(1000, 3000, "あ〓い".to_owned())]
+    );
+    // Asked for once more, they are there already.
+    let again = session
+        .execute(
+            "timeline.importSourceSubtitles",
+            &json!({"timeline": timeline}),
+        )
+        .unwrap();
+    assert_eq!(
+        (&again["added"], &again["there"]),
+        (&json!(0), &json!(1)),
+        "{again}"
+    );
+}

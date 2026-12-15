@@ -82,7 +82,9 @@ fn menu_bytes(project: &Project, probe: &dyn Fn(&Path) -> Result<f64, DvdError>)
         .filter(|(index, _)| !shared(*index))
     {
         if menu.is_motion() {
+            // M6.1179, M6.1180: a short loop is there several times.
             let seconds = play_seconds(project, menu, probe);
+            let seconds = crate::menus::seconds_on_disc(project, menu, seconds);
             let sound = if menu.audio.is_some() {
                 MENU_SOUND_BITRATE
             } else {
@@ -110,12 +112,11 @@ fn play_seconds(
     menu: &Menu,
     probe: &dyn Fn(&Path) -> Result<f64, DvdError>,
 ) -> f64 {
+    if let MenuBackground::Video { asset, seconds, .. } = menu.background {
+        return crate::menus::background_seconds(project, menu, asset, seconds);
+    }
     if let Some(seconds) = menu.motion_seconds() {
-        let most = match menu.background {
-            MenuBackground::Video { .. } => u32::MAX,
-            _ => disccraft_project::MAX_MENU_SECONDS,
-        };
-        return f64::from(seconds.min(most));
+        return f64::from(seconds.min(disccraft_project::MAX_MENU_SECONDS));
     }
     menu.audio
         .and_then(|id| asset_path(project, id).ok())
@@ -282,6 +283,32 @@ mod tests {
         project.menu_mut(menu).ok_or("menu")?.duration_seconds = Some(20);
         let part = Extras::of(&project, &probe).menu_bytes;
         assert!(part.abs_diff(per_second * 20) < 1000, "{part}");
+        // M6.1179: a short loop is there until it makes ten seconds; played three times, so often and no more.
+        let found = project.menu_mut(menu).ok_or("menu")?;
+        found.duration_seconds = Some(8);
+        let short = Extras::of(&project, &probe).menu_bytes;
+        assert!(short.abs_diff(per_second * 16) < 1000, "{short}");
+        let found = project.menu_mut(menu).ok_or("menu")?;
+        found.loops = Some(disccraft_project::MenuLoops::Times(3));
+        found.end_action = Link::Stop;
+        let three = Extras::of(&project, &probe).menu_bytes;
+        assert!(three.abs_diff(per_second * 24) < 1000, "{three}");
+        Ok(())
+    }
+
+    /// M6.1180: a Blu-ray's loop shorter than 20 seconds is there about 30 seconds long.
+    #[test]
+    fn a_blu_rays_short_loop_takes_the_room_of_its_plays() -> Result<(), Box<dyn Error>> {
+        let mut project = film(DiscKind::BluRay)?;
+        let music = project.add_asset(Path::new("music.wav"))?;
+        let menu = project.add_menu(None)?;
+        project.menu_mut(menu).ok_or("menu")?.audio = Some(music);
+        let mut bytes = |seconds: u32| {
+            project.menu_mut(menu).ok_or("menu")?.duration_seconds = Some(seconds);
+            Ok::<_, Box<dyn Error>>(Extras::of(&project, &probe).menu_bytes)
+        };
+        let (long, short) = (bytes(20)?, bytes(8)?);
+        assert!((short * 20).abs_diff(long * 32) < 20_000, "{long} {short}");
         Ok(())
     }
 

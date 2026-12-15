@@ -53,9 +53,43 @@ const ROW_KEYS: [(Key, Step); 4] = [
 ];
 
 impl DiscCraftApp {
-    /// Whether the window's keys are the panels': nothing is typed, no list, menu or dialog is open.
+    /// Whether the window's keys are the panels': nothing is typed, no list, menu or dialog is open. (A canvas that
+    /// has the keyboard keeps them its panel's: [`panel_canvas`]. M6.1187: so does a row or a tile drawn by hand, but
+    /// for its list's own keys: [`row_has_keys`].)
     pub(crate) fn keys_are_the_panels(&self, ctx: &Context) -> bool {
-        !self.modal_open && !ctx.egui_wants_keyboard_input() && !egui::Popup::is_any_open(ctx)
+        !self.modal_open && !typing_has_keys(ctx) && !egui::Popup::is_any_open(ctx)
+    }
+
+    /// Ctrl+F6 and Shift+Ctrl+F6 (M6.1181): the keyboard goes to the next and the previous panel of the window, in the
+    /// order they are drawn, from the one it is in (else the one being worked in). Tab moves only inside the panel it is
+    /// in, and F6 is Encore's Window ▸ Layers: nothing else took the keyboard into the panels. The panel takes it as it
+    /// is drawn ([`Self::keyboard_to`]).
+    pub(crate) fn panel_step_keys(&mut self, ctx: &Context) {
+        let back = Modifiers::COMMAND | Modifiers::SHIFT;
+        let back = ctx.input_mut(|input| input.consume_key(back, Key::F6));
+        if !back && !ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::F6)) {
+            return;
+        }
+        let drawn = self.panel_bodies.iter();
+        let mut panels: Vec<(Panel, Rect)> = drawn
+            .filter(|(panel, _)| !self.floating(*panel))
+            .copied()
+            .collect();
+        if back {
+            panels.reverse();
+        }
+        let focused = ctx.memory(|memory| memory.focused());
+        let at = focused
+            .and_then(|id| ctx.read_response(id))
+            .map(|widget| widget.interact_rect);
+        let here = at.and_then(|at| panels.iter().position(|(_, rect)| rect.contains_rect(at)));
+        let here = here.or_else(|| {
+            let active = self.active_panel?;
+            panels.iter().position(|(panel, _)| *panel == active)
+        });
+        let next = here.map_or(0, |here| here.saturating_add(1));
+        let next = panels.get(next).or(panels.first());
+        self.keyboard_to = next.map(|(panel, _)| *panel);
     }
 
     /// Alt+Shift+1 to 9: the workspaces in the order of Window ▸ Workspace.
@@ -91,29 +125,37 @@ impl DiscCraftApp {
     }
 
     /// The slide the keys go to in the Slideshow Viewer, whose `tiles` are where the slides are drawn and `focused`
-    /// the one chosen.
+    /// the one chosen, or the one with the keyboard (`on_tile`, M6.1186: the keys are the tile's then).
     pub(crate) fn slide_by_key(
         &self,
         ctx: &Context,
         tiles: &[Rect],
         focused: Option<usize>,
+        on_tile: bool,
     ) -> Option<usize> {
-        if self.active_panel != Some(Panel::SlideshowViewer) || !self.keys_are_the_panels(ctx) {
+        let panel = self.active_panel == Some(Panel::SlideshowViewer)
+            && self.keys_are_the_panels(ctx)
+            && !row_has_keys(ctx);
+        if !on_tile && !panel {
             return None;
         }
         let step = pressed_step(ctx, &SLIDE_KEYS)?;
         stepped(tiles, focused, step)
     }
 
-    /// The row the keys go to in the Project panel: `rows` are its items as it lists them (a folder's row holds no
-    /// item and is passed over), `chosen` the one it shows as chosen.
+    /// The row the keys go to in the Project panel: `rows` are its rows as it lists them (M6.1197: a folder's row too;
+    /// it was passed over), `chosen` the one it shows as chosen.
     pub(crate) fn project_row_by_key(
         &self,
         ctx: &Context,
         rows: &[Selection],
         chosen: Selection,
     ) -> Option<Selection> {
-        if self.active_panel != Some(Panel::Project) || !self.keys_are_the_panels(ctx) {
+        // (A row with the keyboard goes by its list's keys: crate::list_keys.)
+        if self.active_panel != Some(Panel::Project)
+            || !self.keys_are_the_panels(ctx)
+            || row_has_keys(ctx)
+        {
             return None;
         }
         let step = pressed_step(ctx, &ROW_KEYS)?;
@@ -133,6 +175,174 @@ impl DiscCraftApp {
         };
         items.get(to).copied()
     }
+
+    /// M6.1194: Enter in the Project panel (the one pressed last, or the one the keyboard went into) opens the item it
+    /// shows as chosen, `chosen` (Encore's "Open selected asset": Enter or Return). Not while a row has the keyboard:
+    /// its own Enter opens it (crate::project_panel).
+    pub(crate) fn project_opens_by_key(&self, ctx: &Context, chosen: Selection) -> bool {
+        if self.active_panel != Some(Panel::Project)
+            || chosen == Selection::None
+            || !self.keys_are_the_panels(ctx)
+            || row_has_keys(ctx)
+        {
+            return false;
+        }
+        ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter))
+    }
+
+    /// M6.1197: ← and → in the Project panel close and open the folder it shows as chosen, `chosen` (Encore's "Close
+    /// selected folder: Left Arrow", "Open selected folder: Right Arrow"): `Some(false)` to close, `Some(true)` to open.
+    /// Not while a row has the keyboard: the row's own arrows do it ([`crate::accessible::folds`]).
+    pub(crate) fn project_folds_by_key(&self, ctx: &Context, chosen: Selection) -> Option<bool> {
+        if self.active_panel != Some(Panel::Project)
+            || !matches!(chosen, Selection::Folder(_))
+            || !self.keys_are_the_panels(ctx)
+            || row_has_keys(ctx)
+        {
+            return None;
+        }
+        ctx.input_mut(|input| {
+            if input.consume_key(Modifiers::NONE, Key::ArrowLeft) {
+                Some(false)
+            } else if input.consume_key(Modifiers::NONE, Key::ArrowRight) {
+                Some(true)
+            } else {
+                None
+            }
+        })
+    }
+}
+
+/// The canvas `response` of a panel, the one place the keyboard stops in it (M6.1186: the Timeline Viewer's, where
+/// Ctrl+F6 found nothing to give the keyboard to; M6.1187: the Menu Viewer's and the Flowchart's). Ctrl+F6 into the
+/// panel gives it the keyboard ([`land_on_canvas`]), and its keys are as after a press on it ([`canvas_keys`]).
+pub(crate) fn panel_canvas(response: &egui::Response) {
+    let ctx = &response.ctx;
+    let pass = ctx.cumulative_pass_nr();
+    let key = landing_key(ctx);
+    ctx.data_mut(|data| {
+        let drawn = data.get_temp_mut_or_default::<Vec<(egui::Id, u64, egui::Rect)>>(key);
+        drawn.retain(|(id, at, _)| *at == pass && *id != response.id);
+        drawn.push((response.id, pass, response.interact_rect));
+    });
+    canvas_keys(response);
+}
+
+/// While the canvas `response` (or the empty part of a list, which takes the clicks for it) has the keyboard, the
+/// panel's keys are as after a press on the panel: the arrows, Home, End, Page Up, Page Down, Space, Delete (egui
+/// would have taken the arrows to the widgets around it, and kept the keys from the panel). Tab and Escape leave it.
+pub(crate) fn canvas_keys(response: &egui::Response) {
+    if !response.has_focus() {
+        return;
+    }
+    hold_arrows(response);
+    let pass = response.ctx.cumulative_pass_nr();
+    let ctx = &response.ctx;
+    ctx.data_mut(|data| data.insert_temp(canvas_key(), (response.id, pass)));
+}
+
+fn canvas_key() -> egui::Id {
+    egui::Id::unique("disccraft panel canvas")
+}
+
+/// The panel canvases drawn in the window's pass, the pass and where.
+fn landing_key(ctx: &Context) -> egui::Id {
+    egui::Id::unique("disccraft panel canvas drawn").with(ctx.viewport_id())
+}
+
+/// Ctrl+F6 into a panel drawn in `area` in this pass (M6.1186): when it has a canvas ([`panel_canvas`]), the keyboard
+/// goes to the canvas, not to the panel's first control (the Timeline Viewer's scroll bar). Returns whether it did.
+pub(crate) fn land_on_canvas(ctx: &Context, area: egui::Rect) -> bool {
+    let key = landing_key(ctx);
+    let pass = ctx.cumulative_pass_nr();
+    let drawn = ctx.data(|data| data.get_temp::<Vec<(egui::Id, u64, egui::Rect)>>(key));
+    let found = drawn
+        .unwrap_or_default()
+        .into_iter()
+        .find(|(_, at, rect)| *at == pass && area.intersect(*rect).is_positive());
+    let Some((id, ..)) = found else {
+        return false;
+    };
+    give_arrows(ctx, id);
+    ctx.data_mut(|data| data.insert_temp(canvas_key(), (id, pass)));
+    true
+}
+
+/// The arrows stay with `response`, which has the keyboard (egui would take them to the widgets around it): a tile
+/// of the Slideshow Viewer, whose keys choose the slides (M6.1186).
+pub(crate) fn hold_arrows(response: &egui::Response) {
+    let held = egui::EventFilter {
+        horizontal_arrows: true,
+        vertical_arrows: true,
+        ..Default::default()
+    };
+    response
+        .ctx
+        .memory_mut(|memory| memory.set_focus_lock_filter(response.id, held));
+}
+
+/// The keyboard goes to `id` (a tile the keys chose), and keeps the arrows there from the start.
+pub(crate) fn give_arrows(ctx: &Context, id: egui::Id) {
+    let held = egui::EventFilter {
+        horizontal_arrows: true,
+        vertical_arrows: true,
+        ..Default::default()
+    };
+    ctx.memory_mut(|memory| {
+        memory.request_focus_with_filter(id, held);
+        memory.move_focus(egui::FocusDirection::None);
+    });
+}
+
+/// What has the keyboard, for the window's and the panels' keys (M6.1187).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Keyboard {
+    /// Nothing.
+    Free,
+    /// A panel's canvas ([`panel_canvas`]), or another canvas drawn by hand: the keys are as after a press on it.
+    Canvas,
+    /// A row or a tile drawn by hand: its list's keys are its own (the arrows, Home, End, Enter, Space, Ctrl+Space),
+    /// the others are as after a click on it.
+    Row,
+    /// A field typed in, or a control: only the window's keys that hold Ctrl or Alt, or a function key.
+    Taken,
+}
+
+/// What has the keyboard ([`Keyboard`]), as it was drawn in this pass or the one before: the window's keys are read
+/// before the panels are drawn.
+pub(crate) fn keyboard(ctx: &Context) -> Keyboard {
+    let Some(focused) = ctx.memory(|memory| memory.focused()) else {
+        return Keyboard::Free;
+    };
+    let canvas = ctx.data(|data| data.get_temp::<(egui::Id, u64)>(canvas_key()));
+    if canvas.is_some_and(|(id, pass)| {
+        id == focused && pass.saturating_add(1) >= ctx.cumulative_pass_nr()
+    }) {
+        return Keyboard::Canvas;
+    }
+    match crate::accessible::hand_drawn(ctx, focused) {
+        Some(crate::accessible::Hand::Row) => Keyboard::Row,
+        Some(crate::accessible::Hand::Canvas) => Keyboard::Canvas,
+        Some(crate::accessible::Hand::Other) | None => Keyboard::Taken,
+    }
+}
+
+/// Whether something has the keyboard for itself: a field typed in, a control, a row; not a panel's canvas
+/// ([`panel_canvas`]). The arrows, Home and End are not the panel's then.
+pub(crate) fn keys_taken(ctx: &Context) -> bool {
+    matches!(keyboard(ctx), Keyboard::Row | Keyboard::Taken)
+}
+
+/// Whether a field typed in or a control has the keyboard (M6.1187): the window's keys without Ctrl or Alt are not
+/// the window's then. A row, a tile or a canvas drawn by hand leaves them to the window.
+pub(crate) fn typing_has_keys(ctx: &Context) -> bool {
+    keyboard(ctx) == Keyboard::Taken
+}
+
+/// Whether a row or a tile drawn by hand has the keyboard (M6.1187): the arrows, Home, End, Enter and Space are its
+/// list's then.
+pub(crate) fn row_has_keys(ctx: &Context) -> bool {
+    keyboard(ctx) == Keyboard::Row
 }
 
 /// Whether Shift+Ctrl+N was pressed (and takes it): a new folder in the Project panel.

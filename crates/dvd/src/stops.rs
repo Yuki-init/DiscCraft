@@ -3,9 +3,13 @@
 //! many titles, is [`Project::check`]'s.)
 
 mod files;
+mod left_off;
 mod rate;
 mod room;
 pub use files::sound_left_out;
+pub use left_off::{
+    Fault, LeftOff, certain_stops, left_off, of_the_disc, undecodable_message, without,
+};
 pub use rate::barely_sent;
 pub(crate) use rate::sized_pictures;
 
@@ -27,7 +31,7 @@ pub struct BuildStop {
 }
 
 /// What a [`BuildStop`] is about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StopItem {
     /// The whole disc.
     Disc,
@@ -56,18 +60,38 @@ impl BuildStop {
 
     /// The problem as a build that refuses it says it: the item by its name.
     fn named(&self, project: &Project) -> String {
-        let name = match self.item {
-            StopItem::Disc => return self.text.clone(),
-            StopItem::Timeline(id) => project.timelines.get(&id).map(|found| &found.name),
-            StopItem::Slideshow(id) => project.slideshows.get(&id).map(|found| &found.name),
-            StopItem::Menu(id) => project.menus.get(&id).map(|found| &found.name),
-            StopItem::Asset(id) => project.assets.get(&id).map(|found| &found.name),
-        };
-        format!(
-            "\"{}\" {}",
-            name.map_or("", |name| name.as_str()),
-            self.text
-        )
+        match self.item {
+            StopItem::Disc => self.text.clone(),
+            item => format!(
+                "\"{}\" {}",
+                item.name(project).unwrap_or_default(),
+                self.text
+            ),
+        }
+    }
+}
+
+impl StopItem {
+    /// The item's name in `project` (the disc has none).
+    #[must_use]
+    pub fn name(self, project: &Project) -> Option<&str> {
+        match self {
+            Self::Disc => None,
+            Self::Timeline(id) => project.timelines.get(&id).map(|found| found.name.as_str()),
+            Self::Slideshow(id) => project.slideshows.get(&id).map(|found| found.name.as_str()),
+            Self::Menu(id) => project.menus.get(&id).map(|found| found.name.as_str()),
+            Self::Asset(id) => project.assets.get(&id).map(|found| found.name.as_str()),
+        }
+    }
+}
+
+/// A message of the project's check with its item's name in place of the number: `"Extras" has overlapping buttons` for
+/// `menu 5 has overlapping buttons` (M6.1146).
+pub(crate) fn with_its_name(project: &Project, message: &str) -> String {
+    let (item, rest) = left_off::subject(project, message);
+    match item.name(project) {
+        Some(name) => format!("\"{name}\" {rest}"),
+        None => message.to_owned(),
     }
 }
 
@@ -103,6 +127,7 @@ pub fn build_stops(project: &Project) -> Vec<BuildStop> {
         let length = timeline_frames(project, timeline).filter(|frames| *frames > 0);
         if let Some(length) = length {
             past_the_end(project, timeline, length, &mut stops);
+            sound_past_the_end(project, timeline, length, &mut stops);
         }
         files::parts_of_dts(project, timeline, &mut stops);
         files::flac_not_lpcm(project, timeline, &mut stops);
@@ -193,6 +218,31 @@ fn past_the_end(project: &Project, timeline: &Timeline, length: i64, stops: &mut
             ),
         });
     }
+}
+
+/// M6.1161: with Reject Blu-ray Audio Truncation, the audio tracks of `timeline` that go on after its `length` frames: an
+/// HD title is as long as its video. (It was found when the clip was written, after every conversion.)
+fn sound_past_the_end(
+    project: &Project,
+    timeline: &Timeline,
+    length: i64,
+    stops: &mut Vec<BuildStop>,
+) {
+    let settings = &project.settings;
+    let hd = settings.kind == DiscKind::BluRay && settings.bd_video.hd().is_some();
+    if !(hd && settings.bd_reject_audio_tail) {
+        return;
+    }
+    let end = settings.frame_rate().tick_of(length);
+    let tracks = prepare::tracks_past(project, timeline, end.seconds());
+    stops.extend(tracks.into_iter().map(|track| BuildStop {
+        code: "soundPastEnd",
+        item: StopItem::Timeline(timeline.id),
+        text: format!(
+            "audio track {track} goes on past the end of the video ({}), and Reject Blu-ray Audio Truncation is on: trim its end or turn the option off",
+            format_time(end, settings)
+        ),
+    }));
 }
 
 /// The code of chapters in one GOP where the video has no GOP for every chapter ([`shared_gops`]).

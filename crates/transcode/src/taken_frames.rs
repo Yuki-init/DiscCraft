@@ -12,8 +12,10 @@ use craft_media::ReadSeekSource;
 use craft_media::isobmff;
 use craft_media::matroska::{self, OpenOptions};
 use craft_media::mpegts;
+use filmcraft_media::reader::{FileReader, SharedReader};
 
 use crate::TranscodeError;
+use crate::avi;
 use crate::coded_words::{Unpacked, Words};
 use crate::near_units::NearUnits;
 use crate::placed_sound::{FrameLength, close_runs};
@@ -274,6 +276,41 @@ pub(crate) fn in_matroska(path: &Path, is_it: fn(&str) -> bool) -> Option<Vec<Op
     Some(streams.collect())
 }
 
+/// [`in_mp4`] of an AVI, of whose sound `is_it` takes the format tag (`wFormatTag`); `None` when it is no AVI. Its bytes go
+/// on from chunk to chunk, and nothing says when each is heard: they follow each other from the file's start.
+pub(crate) fn in_avi(path: &Path, is_it: fn(u16) -> bool) -> Option<Vec<Option<Stream>>> {
+    let reader: SharedReader = Arc::new(FileReader::open(path).ok()?);
+    let avi = avi::read_avi(&reader)?;
+    let sounds = avi.streams.iter().enumerate();
+    let sounds = sounds.filter(|(_, stream)| &stream.kind == b"auds");
+    let streams = sounds.map(|(number, stream)| {
+        let format = avi::read(&reader, stream.format.0, stream.format.1.min(26) as usize)?;
+        let word = |at: usize| {
+            let word = format.get(at..)?.first_chunk()?;
+            Some(u16::from_le_bytes(*word))
+        };
+        // (WAVE_FORMAT_EXTENSIBLE: the tag is the start of its sub-format.)
+        let tag = word(0).map(|tag| if tag == 0xFFFE { word(24) } else { Some(tag) })??;
+        // (One that starts later is left to the media reader.)
+        if !is_it(tag) || stream.start != 0 {
+            return None;
+        }
+        let places = avi.chunks(&reader, number);
+        Some(Stream {
+            count: places.len(),
+            times: Vec::new(),
+            starts: 0,
+            heard: 0,
+            pieces: Pieces::Samples {
+                file: File::open(path).ok()?,
+                places,
+                prefix: Vec::new(),
+            },
+        })
+    });
+    Some(streams.collect())
+}
+
 /// The stream `stream` of the index `file` of the transport or program stream at `path`.
 pub(crate) fn in_stream(path: &Path, file: &Arc<mpegts::File>, stream: usize) -> Option<Stream> {
     let units = &file.streams.get(stream)?.units;
@@ -445,8 +482,8 @@ struct Aside(PathBuf);
 impl Aside {
     fn new(out: &Path) -> Self {
         let mut name = out.file_name().unwrap_or_default().to_os_string();
-        name.push(".frames.part");
-        Self(out.with_file_name(name))
+        name.push(".frames");
+        Self(disccraft_project::part_of(&out.with_file_name(name)))
     }
 }
 

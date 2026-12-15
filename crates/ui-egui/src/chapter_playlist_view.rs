@@ -4,8 +4,10 @@
 //! <名前>」の表（エントリ番号 / チャプター番号 / チャプター名 / イン）。左の行をダブルクリックするか → で右に
 //! 加え、削除 で外す。下端にデュレーションと 再生の種類（連続 / ランダム / シャッフル）。
 
+use crate::accessible::Accessible as _;
 use crate::app::DiscCraftApp;
 use crate::i18n::{tl, tlf};
+use crate::project_panel::chapter_entry;
 use crate::widgets::CraftTips as _;
 use crate::widgets::CraftWidgets as _;
 
@@ -101,6 +103,7 @@ impl DiscCraftApp {
         let picks = self.picked_chapters(id);
         let mut clicked = None;
         let mut added = None;
+        let mut keys = crate::list_keys::Rows::new(("master_chapter_grid", id));
         let room = name_room(ui, 3);
         let scroll = egui::ScrollArea::both()
             .id_salt(("master_chapters", id))
@@ -124,7 +127,9 @@ impl DiscCraftApp {
                                 egui::Id::unique("master_chapter_row").with((id, index)),
                                 first,
                                 last,
-                            );
+                            )
+                            .item(|| chapter_entry(index, &name, picks.contains(&index)));
+                            keys.row(ui, &row, picks.contains(&index));
                             if row.double_clicked() {
                                 added = Some(index);
                             } else if row.clicked() {
@@ -134,6 +139,28 @@ impl DiscCraftApp {
                         }
                     });
             });
+        // M6.1186: the keys of the row with the keyboard choose chapters as clicks do (Shift from the one chosen last,
+        // Ctrl+Space one more or one less).
+        match keys.pressed(ui.ctx(), true) {
+            Some(crate::list_keys::Pressed::Only(index)) => {
+                self.chapter_playlist_picks = vec![index];
+                self.chapter_playlist_pick = Some((id, index));
+            }
+            Some(pressed @ crate::list_keys::Pressed::Span { .. }) => {
+                self.chapter_playlist_picks = pressed.rows().collect();
+            }
+            Some(crate::list_keys::Pressed::Flip(index)) => {
+                let mut picks = picks.clone();
+                if let Some(at) = picks.iter().position(|pick| *pick == index) {
+                    let _ = picks.remove(at);
+                } else {
+                    picks.push(index);
+                }
+                self.chapter_playlist_picks = picks;
+                self.chapter_playlist_pick = Some((id, index));
+            }
+            None => {}
+        }
         let (shift, command) = ui.input(|input| (input.modifiers.shift, input.modifiers.command));
         if let Some(index) = clicked {
             let anchor = self
@@ -194,6 +221,7 @@ impl DiscCraftApp {
             .map(|(_, entry)| entry);
         let mut picked = None;
         let mut removed = None;
+        let mut keys = crate::list_keys::Rows::new(("playlist_entry_grid", id));
         let room = name_room(ui, 4);
         egui::ScrollArea::both()
             .id_salt(("playlist_entries", id))
@@ -231,7 +259,9 @@ impl DiscCraftApp {
                             egui::Id::unique("playlist_entry_row").with((id, entry)),
                             first,
                             last,
-                        );
+                        )
+                        .item(|| chapter_entry(index, &name, selected == Some(entry)));
+                        keys.row(ui, &row, selected == Some(entry));
                         if row.double_clicked() {
                             removed = Some(entry);
                         } else if row.clicked() {
@@ -241,6 +271,9 @@ impl DiscCraftApp {
                     }
                 });
             });
+        if let Some(pressed) = keys.pressed(ui.ctx(), false) {
+            picked = Some(pressed.row());
+        }
         if let Some(entry) = picked {
             self.chapter_entry_pick = Some((id, entry));
         }

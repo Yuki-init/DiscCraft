@@ -84,7 +84,7 @@ fn sidecar_bytes(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// Where a sidecar of `path` would be: `movie.xmp` and `movie.mp4.xmp`.
-fn sidecars(path: &Path) -> Vec<PathBuf> {
+pub(crate) fn sidecars(path: &Path) -> Vec<PathBuf> {
     let mut out = vec![path.with_extension("xmp")];
     if let Some(name) = path.file_name() {
         let mut with = name.to_os_string();

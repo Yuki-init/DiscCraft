@@ -408,16 +408,29 @@ const LEGACY_FILE: &str = "workspace.json";
 /// captures and the GUI checks point at a folder of their own). `None`: nothing is read or written.
 ///
 /// The unit tests create the app, which saves its layout and choices: they keep their settings in a temporary folder
-/// of their own, so a test run never writes the user's (before M9.62 it wrote `workspace.json`).
+/// of their own, so a test run never writes the user's (before M9.62 it wrote `workspace.json`). M6.1147: each thread,
+/// and so each test, has its own in there. With one for all, the windows of tests side by side wrote one file at the
+/// same time, and one that could not said so in its status bar, in place of what its test had put there.
 pub(crate) fn settings_dir() -> Option<PathBuf> {
     #[cfg(test)]
     {
-        Some(std::env::temp_dir().join(format!("disccraft-test-settings-{}", std::process::id())))
+        let process = format!("disccraft-test-settings-{}", std::process::id());
+        let thread = TEST_THREAD.with(|number| number.to_string());
+        Some(std::env::temp_dir().join(process).join(thread))
     }
     #[cfg(not(test))]
     {
         config_dir().map(|dir| dir.join("disccraft"))
     }
+}
+
+// The number of a test's thread ([`settings_dir`]).
+#[cfg(test)]
+thread_local! {
+    static TEST_THREAD: usize = {
+        static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        THREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    };
 }
 
 /// How the settings store is opened for the folder `dir`: `config.toml` there, with the settings file of the versions
@@ -463,6 +476,33 @@ fn open_settings_in(dir: Option<&Path>) {
     }
 }
 
+/// M6.1194: the preferences in the settings folder `dir` back to their defaults ([`without_preferences`]), when Ctrl and
+/// Shift were held as DiscCraft started (Encore's help: "Reset keys in registry file", Ctrl + Shift while Encore starts)
+/// and, since M6.1198, Reset was chosen in the question that follows ([`crate::ResetQuestion`]). The window says so
+/// ([`crate::DiscCraftApp::tell_preferences_reset`]). craft-settings keeps the file's content before as its backup.
+pub(crate) fn reset_preferences_in(dir: &Path) -> Result<(), String> {
+    let saved = load_settings_in(Some(dir));
+    save_in(dir, &without_preferences(&saved))
+}
+
+/// `saved` with the preferences at their defaults: what Edit ▸ Preferences sets, the language too. What Encore's help
+/// does not count among them stays: the workspaces and their arrangements, the columns' widths, the recent projects,
+/// the quality presets (File ▸ Edit Quality Presets…) and Window ▸ Tools. (A setting added later is reset unless it
+/// is named here.)
+fn without_preferences(saved: &Saved) -> Saved {
+    Saved {
+        workspace: saved.workspace,
+        current: saved.current.clone(),
+        user_workspaces: saved.user_workspaces.clone(),
+        arrangements: saved.arrangements.clone(),
+        column_widths: saved.column_widths.clone(),
+        recent: saved.recent.clone(),
+        quality_presets: saved.quality_presets.clone(),
+        hide_tools: saved.hide_tools,
+        ..Saved::default()
+    }
+}
+
 /// The user's config folder: `%APPDATA%` on Windows, [`xdg_config_dir`] elsewhere.
 pub(crate) fn config_dir() -> Option<PathBuf> {
     #[cfg(windows)]
@@ -497,15 +537,15 @@ pub(crate) fn load_settings() -> Saved {
     load_settings_in(settings_dir().as_deref())
 }
 
-fn load_settings_in(dir: Option<&Path>) -> Saved {
+pub(crate) fn load_settings_in(dir: Option<&Path>) -> Saved {
     craft_settings::SettingsStore::<Saved>::read(&store_options(dir)).0
 }
 
 /// 使っていたワークスペースとその並び、名前を付けて保存したワークスペースの名前を読む。並びが読めないとき
 /// （ないとき、壊れているとき、新しい版のもの）はそのワークスペースの初期の並び。
 pub(crate) fn load_workspace() -> (WorkspaceId, Dock, Vec<String>) {
-    // (The unit tests run side by side with one settings folder: the window of one began with the panels as another's
-    // had just been left, the Layers in front of the Library for example, M6.1060.)
+    // (The unit tests of one thread, all of them with `--test-threads=1`, have one settings folder: the window of one
+    // began with the panels as another's had been left, the Layers in front of the Library for example, M6.1060.)
     let settings = match cfg!(test) {
         true => Saved::default(),
         false => load_settings(),
@@ -579,7 +619,7 @@ fn save(settings: &Saved) -> Result<(), String> {
     save_in(&dir, settings)
 }
 
-fn save_in(dir: &Path, settings: &Saved) -> Result<(), String> {
+pub(crate) fn save_in(dir: &Path, settings: &Saved) -> Result<(), String> {
     let (mut store, _report) =
         craft_settings::SettingsStore::<Saved>::open_with(store_options(Some(dir)));
     store.set(settings.clone());
@@ -834,7 +874,7 @@ fn chosen_dir(dir: Option<PathBuf>) -> Option<PathBuf> {
     dir.filter(|dir| dir.is_absolute())
 }
 
-// The library's folder a test chose, for its own thread: the tests side by side share one settings folder.
+// The library's folder a test chose, for its own thread.
 #[cfg(test)]
 thread_local! {
     static TEST_LIBRARY_DIR: std::cell::RefCell<Option<PathBuf>> =
@@ -953,6 +993,18 @@ pub(crate) fn load_check_updates_at_start() -> bool {
 pub(crate) fn save_check_updates_at_start(on: bool) -> Result<(), String> {
     let mut settings = load_settings();
     settings.check_updates_at_start = on;
+    save(&settings)
+}
+
+/// Reads whether the system's sound is played when a build or a writing has ended (Preferences ▸ General, M6.1144).
+pub(crate) fn load_sound_at_end() -> bool {
+    !load_settings().silent_at_end
+}
+
+/// Saves whether the system's sound is played when a build or a writing has ended (the other settings stay).
+pub(crate) fn save_sound_at_end(on: bool) -> Result<(), String> {
+    let mut settings = load_settings();
+    settings.silent_at_end = !on;
     save(&settings)
 }
 
@@ -1361,6 +1413,9 @@ pub(crate) struct Saved {
     /// Help ▸ Check for Updates… is chosen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) check_updates_at_start: bool,
+    /// Preferences ▸ General: no sound when a build or a writing has ended (M6.1144; on unless it was turned off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) silent_at_end: bool,
     /// Preferences ▸ General ▸ Autosave (M9.71): minutes between the copies of a project with unsaved changes, 0 off.
     /// `None`: the default (10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1775,6 +1830,7 @@ mod tests {
                 ..crate::theme_choice::ThemeChoice::default()
             }),
             check_updates_at_start: true,
+            silent_at_end: true,
             autosave_minutes: Some(5),
         }
     }
@@ -1824,6 +1880,42 @@ mod tests {
         let text = std::fs::read_to_string(&config)?;
         assert!(!text.contains("Speakers (USB)"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// M6.1194: Ctrl+Shift held at start (Encore's help: "Reset keys in registry file", Ctrl + Shift while Encore
+    /// starts) puts the preferences in the settings folder back to their defaults, the language too. The workspaces and
+    /// their arrangements, the columns' widths, the recent projects, the quality presets and Window ▸ Tools stay:
+    /// Encore's help does not count them among the preferences.
+    #[test]
+    fn the_preferences_go_back_to_their_defaults() -> Result<(), Box<dyn std::error::Error>> {
+        let folder = disccraft_test_support::TempDir::new("preferences-reset")?;
+        let dir = folder.path().join("disccraft");
+        std::fs::create_dir_all(&dir)?;
+        let saved = every_setting();
+        super::save_in(&dir, &saved)?;
+        super::reset_preferences_in(&dir)?;
+        let back = super::load_settings_in(Some(&dir));
+        let kept = Saved {
+            workspace: saved.workspace,
+            current: saved.current.clone(),
+            user_workspaces: saved.user_workspaces.clone(),
+            arrangements: saved.arrangements.clone(),
+            column_widths: saved.column_widths.clone(),
+            recent: saved.recent.clone(),
+            quality_presets: saved.quality_presets.clone(),
+            hide_tools: saved.hide_tools,
+            ..Saved::default()
+        };
+        assert!(back == kept, "{back:#?}");
+        // What was set is gone: the preferences of every page, the language chosen.
+        assert!(
+            saved.language_chosen && saved.audio_device.is_some() && saved.timeline_prefs.is_some()
+        );
+        assert!(!back.language_chosen && back.language.is_none() && back.audio_device.is_none());
+        assert!(back.timeline_prefs.is_none() && back.autosave_minutes.is_none());
+        // And kept: the recent projects and the layouts.
+        assert!(!back.recent.is_empty() && !back.arrangements.is_empty());
         Ok(())
     }
 
@@ -1883,6 +1975,32 @@ mod tests {
         }
         assert_eq!(super::xdg_config_dir(None, None), None);
         assert_eq!(super::xdg_config_dir(None, Some("".into())), None);
+    }
+
+    /// M6.1147: the tests' windows run side by side in one process and each saves its layout and choices. All wrote one
+    /// file: now and then one could not, and its status bar said "Workspace: Default (save failed: ...)" in place of
+    /// what its test looked for (`a_long_name_leaves_the_rest_in_sight`, under load).
+    #[test]
+    fn tests_side_by_side_keep_their_settings_apart() {
+        let windows: Vec<_> = (0..8_u16)
+            .map(|window| {
+                std::thread::spawn(move || {
+                    for round in 0..20_u16 {
+                        let width = f32::from(window * 100 + round);
+                        let widths = [("project:0".to_owned(), width)].into_iter().collect();
+                        super::save_column_widths(&widths)?;
+                        let kept = super::load_settings().column_widths;
+                        if kept != widths {
+                            return Err(format!("{widths:?} is {kept:?}"));
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for window in windows {
+            assert_eq!(window.join().unwrap(), Ok(()));
+        }
     }
 
     /// M9.62: the settings stay in DiscCraft's folder of the user's config folder (on Windows `%APPDATA%`, which the

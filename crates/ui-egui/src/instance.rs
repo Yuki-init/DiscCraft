@@ -108,7 +108,7 @@ impl Instance {
         let (sender, requests) = channel();
         let config = ServerConfig {
             app: APP.to_owned(),
-            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            app_version: disccraft_project::version::text().to_owned(),
             instance: None,
             runtime: Some(dir),
             tcp_port: None,

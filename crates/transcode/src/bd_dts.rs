@@ -27,7 +27,6 @@ const MIN_FRAME: usize = 96;
 /// A DTS stream's core frames, as [`crate::bd_audio`] takes them out.
 const DTS: Frames = Frames {
     name: "DTS core",
-    extension: "dts",
     of_unit: unit_frames,
     form: stream_form,
     // A three-hour core at 1,509.75 kbit/s is about 2 GB.

@@ -3,7 +3,11 @@
 //! more bits at a quantiser scale (M6.646: with the trellis quantiser both qualities' P pictures fit the bit rate at
 //! the finest scale the I picture allows, so the scale alone no longer tells them apart); the best is the encoder as
 //! it always was. M6.740: at a constant bit rate (Test Model 5's rate control): one-pass VBR's quantiser follows each
-//! picture's complexity, and a picture's bits times its scale are not the same at every scale.
+//! picture's complexity, and a picture's bits times its scale are not the same at every scale. M6.1200: as a first pass
+//! measures, the P pictures no finer than their floor: a constant rate now lets them go finer while it has bits left,
+//! and the best quality's P pictures, far under their share at the floor, took 14 and 24 by turns (at 14 this noise
+//! costs about 15 times the bits it does at 24), which told the qualities apart by less than half as much (1.6 times
+//! the complexity, 4.0 as measured here).
 
 use disccraft_mpeg2venc::encoder::{BEST_QUALITY, Encoder, EncoderConfig, PictureStats};
 use disccraft_mpeg2venc::{Frame420, Standard};
@@ -62,6 +66,7 @@ fn encode(
     quality: Option<u8>,
 ) -> Result<(Vec<u8>, Vec<PictureStats>), String> {
     let mut encoder = Encoder::new(config()).map_err(|error| error.to_string())?;
+    encoder.set_first_pass();
     if let Some(quality) = quality {
         encoder.set_quality(quality);
     }

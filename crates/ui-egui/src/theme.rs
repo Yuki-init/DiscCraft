@@ -9,6 +9,7 @@
 //! 明るさのスライダーをいちばん明るくした画面で測った値（パネル 242、タブの帯 211、パネルの間の溝 102 など）で、文字は
 //! Encore（明るい地に 166 の灰色）より濃くして読みやすくした。
 
+use crate::accessible::{Accessible as _, Item};
 use crate::widgets::CraftTips as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -753,11 +754,13 @@ pub(crate) fn resizable_header(
         egui::pos2(edge_x - 4.0, cell.top()),
         egui::pos2(edge_x + 4.0, cell.bottom()),
     );
-    let edge = ui.interact(
-        handle,
-        ui.make_persistent_id(("column_edge", column)),
-        Sense::click_and_drag(),
-    );
+    let edge = ui
+        .interact(
+            handle,
+            ui.make_persistent_id(("column_edge", column)),
+            Sense::click_and_drag(),
+        )
+        .item(|| Item::edge(label));
     // Encore: a groove between columns (light, dark, light); it lights up under the pointer.
     let middle = if edge.hovered() || edge.dragged() {
         TEXT
@@ -1127,9 +1130,10 @@ pub(crate) fn group_box(
             size,
             ui.visuals().text_color(),
         ));
-        let title = ui.add(egui::Label::new(title).sense(Sense::click()));
+        let heading = ui.add(egui::Label::new(title).sense(Sense::click()));
         let mark = ui.interact(mark, id.with("mark"), Sense::click());
-        if title.clicked() || mark.clicked() {
+        let mark = mark.named(title, (true, open));
+        if heading.clicked() || mark.clicked() {
             open = !open;
             ui.data_mut(|data| data.insert_persisted(id, open));
         }

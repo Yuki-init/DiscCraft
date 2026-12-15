@@ -127,7 +127,15 @@ impl Hrd {
     /// said of its own is taken out. `None`: they go on the disc as they are.
     #[must_use]
     pub fn of(parts: &[Part], units: &[AccessUnit]) -> Option<Self> {
-        Self::said(parts, units).or_else(|| Self::unsaid(parts, units))
+        Self::beside(parts, &[], units)
+    }
+
+    /// M6.1165: [`Hrd::of`] a title with `recorded` parts that go on the disc as they are, which say how many frames a decoder
+    /// keeps ([`kept_by`]): the others say no fewer, for the same reason that those of one title say the same.
+    #[must_use]
+    pub fn beside(parts: &[Part], recorded: &[Keeps], units: &[AccessUnit]) -> Option<Self> {
+        let recorded = recorded.iter().copied().reduce(Keeps::and);
+        Self::said(parts, units).or_else(|| Self::unsaid(parts, recorded, units))
     }
 
     fn said(parts: &[Part], units: &[AccessUnit]) -> Option<Self> {
@@ -198,19 +206,21 @@ impl Hrd {
     }
 
     /// M6.933: `parts` without what an encoder said of the buffer. M6.934: those coded as fields say what [`keeps`] does, in
-    /// front of any other. `None` when there is neither.
-    fn unsaid(parts: &[Part], units: &[AccessUnit]) -> Option<Self> {
+    /// front of any other. M6.1165: and beside `recorded` ones what is enough for those too. `None` when there is neither.
+    fn unsaid(parts: &[Part], recorded: Option<Keeps>, units: &[AccessUnit]) -> Option<Self> {
         let mut sets: Vec<Set> = Vec::new();
         let parts = parts
             .iter()
             .enumerate()
             .map(|(part, (from, set))| {
                 let made = set.as_ref().and_then(|set| {
-                    let own = match kept(set)? {
-                        Some(_) => None,
-                        None => {
-                            keeps(set, units_of(parts, part, units)?).filter(|keeps| keeps.late > 0)
-                        }
+                    let units = units_of(parts, part, units)?;
+                    let own = match (kept(set)?, recorded) {
+                        (said, Some(recorded)) => keeps(set, units)
+                            .map(|own| own.waiting(set, units).and(recorded))
+                            .filter(|keeps| Some(*keeps) != said),
+                        (Some(_), None) => None,
+                        (None, None) => keeps(set, units).filter(|keeps| keeps.late > 0),
                     };
                     let says = own.is_some() || buffer_said(set).is_some();
                     says.then(|| Set::new(set, None, own))?
@@ -358,21 +368,21 @@ pub fn parameter_set(unit: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The types of NAL units that are told apart here (table 7-1): those of slices are lower, and all others come before them.
-const SEI: u8 = 6;
-const SPS: u8 = 7;
+pub(crate) const SEI: u8 = 6;
+pub(crate) const SPS: u8 = 7;
 const PPS: u8 = 8;
 
 /// A NAL unit: its bytes (its header byte first) are `start..end`, with the start code before it `from..end`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Nal {
-    from: usize,
-    start: usize,
-    end: usize,
-    kind: u8,
+pub(crate) struct Nal {
+    pub(crate) from: usize,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) kind: u8,
 }
 
 /// The NAL units of Annex B `unit` (B.1). `one`: it is one picture, and all from its first slice on is taken as one.
-fn nals(unit: &[u8], one: bool) -> Vec<Nal> {
+pub(crate) fn nals(unit: &[u8], one: bool) -> Vec<Nal> {
     let mut found: Vec<Nal> = Vec::new();
     let mut next = start_code(unit, 0);
     while let Some(code) = next {
@@ -579,7 +589,7 @@ fn with_hrd(set: &[u8], even: Option<bool>, keeps: Option<Keeps>) -> Option<(Vec
 
 /// What a parameter set says of the frames a decoder keeps (E.2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Keeps {
+pub struct Keeps {
     /// The frames decoded before one that are shown after it, at the most (`max_num_reorder_frames`).
     late: u32,
     /// The frames it keeps (`max_dec_frame_buffering`).
@@ -594,6 +604,43 @@ impl Keeps {
             frames: self.frames.max(other.frames),
         }
     }
+
+    /// M6.1165: what is enough when the pictures of `units`, whose parameter set is `set` (a NAL unit), are all decoded sooner
+    /// than they have to be, for a recording behind them whose pictures wait for more others: each stays that much longer. No
+    /// more than the level allows.
+    fn waiting(self, set: &[u8], units: &[AccessUnit]) -> Self {
+        let frames = || {
+            let sps = h264_sps::parse(set.get(1..)?)?;
+            let clock = Clock::of(&sps)?;
+            let waits = units.iter().map(|unit| {
+                let ticks = clock.ticks(unit.pts)?.checked_sub(clock.ticks(unit.dts)?)?;
+                u32::try_from(ticks / 2).ok()
+            });
+            let waits = waits.collect::<Option<Vec<_>>>()?.into_iter().min()?;
+            Some(self.frames.saturating_add(waits).min(allowed(&sps)?))
+        };
+        Self {
+            frames: frames().unwrap_or(0).max(self.frames),
+            ..self
+        }
+    }
+}
+
+/// M6.1165: what a recording that goes on a disc as it is, whose first access unit is `unit` (Annex B), says of the frames a
+/// decoder keeps, or what that takes it for: as many as the level allows, all of them late (E.2.1).
+#[must_use]
+pub fn kept_by(unit: &[u8]) -> Option<Keeps> {
+    let nals = nals(unit, true);
+    let nal = nals.iter().find(|nal| nal.kind == SPS)?;
+    let set = unit.get(nal.start..nal.end)?;
+    if let Some(said) = kept(set)? {
+        return Some(said);
+    }
+    let frames = allowed(&h264_sps::parse(set.get(1..)?)?)?;
+    Some(Keeps {
+        late: frames,
+        frames,
+    })
 }
 
 /// Reads `bitstream_restriction_flag`, its value, and if it is set the fields after it but the last two, [`Keeps`].
@@ -850,7 +897,7 @@ fn initial_delays(units: &[Decoded], clock: &Clock, fields: bool) -> Option<Vec<
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::h264_sps::tests::{SPS_1080I, bits};
 
@@ -1173,6 +1220,11 @@ mod tests {
             .collect()
     }
 
+    /// The processor's first access unit of 1080p 23.976.
+    pub(crate) fn first_unit() -> Vec<u8> {
+        unit(&[&DELIMITER, &FRAMES, &PICTURE_SET, &SIGNED, &IDR, &SECOND])
+    }
+
     /// The NAL units of `data`.
     fn of(data: &[u8]) -> Vec<&[u8]> {
         nals(data, false)
@@ -1182,7 +1234,7 @@ mod tests {
     }
 
     /// A 23.976 stream I P B B P B B, in groups of `group`, each unit of `sizes` bytes.
-    fn index(sizes: &[u32], group: usize) -> Vec<AccessUnit> {
+    pub(crate) fn index(sizes: &[u32], group: usize) -> Vec<AccessUnit> {
         let mut offset = 0;
         sizes
             .iter()
@@ -1570,6 +1622,53 @@ mod tests {
             };
             assert_eq!(allowed(&sps), Some(frames), "{level}: {height}");
         }
+    }
+
+    /// M6.1165: what is encoded beside a recording that goes on the disc as it is says that a decoder keeps as many frames, and
+    /// one more when its pictures are decoded one sooner than they have to be; nothing is said of the buffer.
+    #[test]
+    fn what_is_beside_a_recording_keeps_as_many_frames() {
+        // I P B B twice, each `sooner` than the first one has to be.
+        let shown = [0, 3, 1, 2];
+        let index = |sooner: i64| -> Vec<AccessUnit> {
+            (0..8)
+                .map(|at| AccessUnit {
+                    offset: at as u64 * 60_000,
+                    len: 60_000,
+                    pts: film(at as i64 / 4 * 4 + shown[at % 4]),
+                    dts: film(at as i64 - 1 - sooner),
+                    keyframe: at % 4 == 0,
+                })
+                .collect()
+        };
+        let first = unit(&[&DELIMITER, &FRAMES, &PICTURE_SET, &IDR]);
+        let parts = [(0, parameter_set(&first)), (4, None)];
+        let said = kept(&FRAMES).unwrap().unwrap();
+        assert_eq!((said.late, said.frames), (1, 3));
+        let written = |recorded: &[Keeps], sooner| {
+            let hrd = Hrd::beside(&parts, recorded, &index(sooner))?;
+            assert_eq!(hrd.write(4, &first), None);
+            let written = hrd.write(0, &first).unwrap();
+            assert!(written.len() <= first.len() + hrd.added(0));
+            let set = of(&written)[1].to_vec();
+            assert_eq!(buffer_said(&set), None);
+            kept(&set).unwrap()
+        };
+        let recording = |late, frames| [Keeps { late, frames }];
+        assert_eq!(written(&recording(2, 4), 0), Some(recording(2, 4)[0]));
+        assert_eq!(written(&recording(2, 2), 0), Some(recording(2, 3)[0]));
+        assert_eq!(written(&recording(1, 3), 1), Some(recording(1, 4)[0]));
+        // (A level of 1080 lines allows four.)
+        assert_eq!(written(&recording(1, 3), 3), Some(recording(1, 4)[0]));
+        // As it is when that is what it says, or there is nothing to keep to.
+        assert_eq!(written(&recording(1, 3), 0), None);
+        assert_eq!(written(&[], 1), None);
+        // What a recording says, or a decoder takes it for.
+        assert_eq!(kept_by(&first), Some(said));
+        let unsaid = unit(&[&DELIMITER, &CARD_FRAMES, &PICTURE_SET, &IDR]);
+        assert_eq!(kept_by(&unsaid), Some(recording(4, 4)[0]));
+        assert_eq!(kept_by(&[0, 0, 1, 7]), None);
+        assert_eq!(kept_by(&[]), None);
     }
 
     /// M6.1087: a parameter set that is told to keep more frames than its level allows says a level that does.

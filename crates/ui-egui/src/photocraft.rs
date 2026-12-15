@@ -128,7 +128,10 @@ fn find_program(app: CraftApp, program: &str) -> Option<PathBuf> {
     let exe = format!("{program}{}", std::env::consts::EXE_SUFFIX);
     let mut candidates = Vec::new();
     for var in ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"] {
-        if let Some(base) = std::env::var_os(var).map(PathBuf::from) {
+        if let Some(base) = std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|base| base.is_absolute())
+        {
             candidates.push(base.join("ArtCraft").join(app.name()).join(&exe));
             candidates.push(
                 base.join("Programs")
@@ -139,21 +142,25 @@ fn find_program(app: CraftApp, program: &str) -> Option<PathBuf> {
             candidates.push(base.join(app.name()).join(&exe));
         }
     }
-    candidates.push(
-        PathBuf::from("/Applications")
-            .join(format!("{}.app", app.name()))
-            .join("Contents")
-            .join("MacOS")
-            .join(&exe),
-    );
-    if let Some(found) = candidates.into_iter().find(|path| path.is_file()) {
-        return Some(found);
+    // (On Windows it would be a folder of whatever drive DiscCraft was started on.)
+    if cfg!(target_os = "macos") {
+        candidates.push(
+            PathBuf::from("/Applications")
+                .join(format!("{}.app", app.name()))
+                .join("Contents")
+                .join("MacOS")
+                .join(&exe),
+        );
     }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join(&exe))
-            .find(|path| path.is_file())
-    })
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .or_else(|| disccraft_project::program_on_path(&exe))
+}
+
+/// `path` in full, as another program is given it: one that begins with `-` would be an option there.
+pub(crate) fn full_path(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// A file name made from a menu name (characters a file name cannot hold become "_").
@@ -222,7 +229,7 @@ fn edit_args(app: CraftApp, path: &Path) -> Vec<std::ffi::OsString> {
     if app == CraftApp::Film {
         args.push(std::ffi::OsString::from("--empty"));
     }
-    args.push(path.as_os_str().to_owned());
+    args.push(full_path(path).into_os_string());
     args
 }
 
@@ -310,7 +317,7 @@ impl DiscCraftApp {
     fn open_menu_psd(&mut self, id: MenuId, path: PathBuf) {
         let launched = match find_app(CraftApp::Photo) {
             Some(exe) => std::process::Command::new(exe)
-                .arg(&path)
+                .arg(full_path(&path))
                 .spawn()
                 .map(|_| tl!("Opened in PhotoCraft. Save there to update the menu.")),
             None => open_with_default_app(&path)
@@ -642,7 +649,10 @@ impl DiscCraftApp {
             }
         };
         self.session.made_file(&project);
-        match std::process::Command::new(app).arg(&project).spawn() {
+        match std::process::Command::new(app)
+            .arg(full_path(&project))
+            .spawn()
+        {
             Ok(_) => {
                 self.watch(EditTarget::Motion(id), movie);
                 self.status = tl!(
@@ -942,14 +952,16 @@ mod tests {
 
     #[test]
     fn filmcraft_opens_the_file_in_an_empty_project() {
-        let path = std::path::Path::new("C:/media/movie.mp4");
-        let film: Vec<String> = super::edit_args(super::CraftApp::Film, path)
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(film, ["--empty", "C:/media/movie.mp4"]);
-        let sound = super::edit_args(super::CraftApp::Sound, path);
-        assert_eq!(sound, [path.as_os_str().to_owned()]);
+        // M6.1134: whatever the file is called, it reads as a file and as no option of the app.
+        for name in ["media/movie.mp4", "--run=x.mp4"] {
+            let full = std::path::absolute(name).unwrap().into_os_string();
+            assert!(std::path::Path::new(&full).is_absolute(), "{name}");
+            let path = std::path::Path::new(name);
+            let film = super::edit_args(super::CraftApp::Film, path);
+            assert_eq!(film, [std::ffi::OsString::from("--empty"), full.clone()]);
+            let sound = super::edit_args(super::CraftApp::Sound, path);
+            assert_eq!(sound, [full]);
+        }
     }
 
     /// Files written for another app never replace an existing one.

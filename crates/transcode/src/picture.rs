@@ -11,6 +11,7 @@ use filmcraft_time::{FrameRate, Tick};
 
 use crate::decoded_room::{DecodedRoom, Needs, Work, photo_of};
 use crate::dvd_planes::Wanted;
+use crate::film_pictures::{FilmPictures, picture_at};
 use crate::resample::Shrink;
 use crate::source::Source;
 use crate::stream_fields::FieldsFrom;
@@ -386,15 +387,12 @@ pub(crate) fn kept_scan(
 /// M6.756: keeps `scan` at `path` for the next transcode of the same frames ([`kept_scan`]), written beside it first
 /// and then put in its place. A scan that cannot be kept is made again the next time.
 pub(crate) fn keep_scan(path: &Path, scan: &disccraft_mpeg2venc::encoder::Scan) {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let Some(bytes) = scan.to_bytes() else {
         return;
     };
-    let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut part = path.as_os_str().to_os_string();
-    part.push(format!(".{}-{number}.part", std::process::id()));
-    let part = std::path::PathBuf::from(part);
-    if std::fs::write(&part, bytes).is_err() || std::fs::rename(&part, path).is_err() {
+    let part = disccraft_project::part_of(path);
+    if std::fs::write(&part, bytes).is_err() || disccraft_project::finish_file(&part, path).is_err()
+    {
         let _ = std::fs::remove_file(&part);
     }
 }
@@ -447,9 +445,20 @@ fn each_picture(
             // with the frames around it, for the moments of its two fields.
             // M6.956: one of another rate, each field the moment of one of its.
             let moments = fields == Some(FieldsFrom::Moments);
+            // M6.1148: a film in a source of more pictures, its own pictures at their own times; M6.1154: or in the
+            // fields of an interlaced one.
+            let disc = if film {
+                (24_000, 1001)
+            } else {
+                disc_rate(standard)
+            };
+            let mut own = (!rendering.frame_blend)
+                .then(|| FilmPictures::of(source, disc, fields))
+                .flatten();
             let mut woven = (fields.is_none() || moments || rendering.max_quality)
                 .then(|| crate::deinterlace::Woven::of(source))
-                .flatten();
+                .flatten()
+                .map(|woven| woven.with_film(own.take()));
             for index in range {
                 let stage = (|| -> Result<Stage, TranscodeError> {
                     let time = rate.tick_of(frame_index_to_i64(index)?);
@@ -465,8 +474,12 @@ fn each_picture(
                         // M6.785: each field the picture of a progressive source of another rate shown at its time.
                         let rate = disc_rate(standard);
                         let times = crate::stream_fields::picture_times(source, time, rate);
-                        let pair = || frame_pair(source, times, (size, target), rendering);
-                        return picture_pool().map_or_else(pair, |pool| pool.install(pair));
+                        let mut pair =
+                            || frame_pair((source, own.as_mut()), times, (size, target), rendering);
+                        return match picture_pool() {
+                            Some(pool) => pool.install(pair),
+                            None => pair(),
+                        };
                     }
                     if let Some(woven) = woven.as_mut().filter(|_| moments) {
                         let times = crate::stream_fields::moments(
@@ -516,7 +529,7 @@ fn each_picture(
                             Ok(Stage::Fields(now, around, top_first))
                         }
                         (Some(woven), None) => woven.picture(source, time).map(Stage::Frame),
-                        (None, _) => source.video_frame(time).map(Stage::Frame),
+                        (None, _) => picture_at(source, own.as_mut(), time).map(Stage::Frame),
                     };
                     match picture_pool() {
                         Some(pool) => pool.install(decode),
@@ -663,7 +676,7 @@ enum Stage {
 /// M6.785: the frames of a progressive `source` the two fields of a DVD's frame are taken from, the ones shown at
 /// `times`; the one picture made of them already where either is two frames mixed (Encore's frame blending).
 fn frame_pair(
-    source: &Source,
+    (source, mut film): (&Source, Option<&mut FilmPictures>),
     times: [Tick; 2],
     (size, target): ((u16, u16), Target),
     rendering: crate::Rendering,
@@ -675,7 +688,7 @@ fn frame_pair(
         });
         return Ok(Stage::Ready(weave_pictures(&top?, &bottom?)));
     }
-    let [top, bottom] = times.map(|time| source.video_frame(time));
+    let [top, bottom] = times.map(|time| picture_at(source, film.as_deref_mut(), time));
     Ok(Stage::Pair(top?, bottom?))
 }
 

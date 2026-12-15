@@ -17,7 +17,8 @@ const MOST_STREAM_LIST: u32 = 1 << 20;
 /// a video stream's BITMAPINFOHEADER and the codec's own data after it) is in the file, and its length. M6.794: what its
 /// OpenDML video properties header (`vprp`) says of its frames: how many fields one has (`nbFieldPerFrame`; 0 without the
 /// header), and the line the first two start at (`VideoYValidStartLine`). M6.859: how many chunks long the stream says it
-/// is (`dwLength`), and how many the OpenDML index of its indexes (`indx`) lists (0 without one).
+/// is (`dwLength`), and how many the OpenDML index of its indexes (`indx`) lists (0 without one). M6.1153: when it starts
+/// (`dwStart`), in its time base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Stream {
     pub(crate) kind: [u8; 4],
@@ -27,6 +28,7 @@ pub(crate) struct Stream {
     pub(crate) rate: u32,
     pub(crate) format: (u64, u32),
     pub(crate) fields: [u32; 3],
+    pub(crate) start: u32,
     length: u32,
     indexed: u64,
 }
@@ -170,7 +172,7 @@ fn stream(reader: &SharedReader, start: u64, end: u64) -> Stream {
                 // fccType, fccHandler, dwFlags, wPriority, wLanguage, dwInitialFrames, then dwScale and dwRate.
                 found.scale = le32(&list, body + 20);
                 found.rate = le32(&list, body + 24);
-                // dwStart, then dwLength.
+                found.start = le32(&list, body + 28);
                 found.length = le32(&list, body + 32);
             }
             b"indx" => {

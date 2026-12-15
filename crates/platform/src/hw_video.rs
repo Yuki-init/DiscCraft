@@ -221,6 +221,7 @@ pub fn gpu_transcode_factory(
                     points: colours.points,
                     table: colours.table.clone(),
                 }),
+            film: source.film,
         },
     )?;
     Ok(Box::new(GpuForTranscodes(transcoder)))
@@ -247,16 +248,16 @@ impl disccraft_transcode::hd::GpuVideo for GpuForTranscodes {
         &mut self,
         unit: &[u8],
         pts: i64,
-        times: &mut disccraft_transcode::hd::GpuTimes<'_>,
+        shows: &mut dyn disccraft_transcode::hd::GpuShows,
     ) -> Result<Vec<disccraft_transcode::hd::HardwarePacket>, String> {
-        self.0.push(unit, Some(pts), times).map(for_transcodes)
+        self.0.push(unit, Some(pts), shows).map(for_transcodes)
     }
 
     fn finish(
         &mut self,
-        times: &mut disccraft_transcode::hd::GpuTimes<'_>,
+        shows: &mut dyn disccraft_transcode::hd::GpuShows,
     ) -> Result<Vec<disccraft_transcode::hd::HardwarePacket>, String> {
-        let packets = self.0.finish(times)?;
+        let packets = self.0.finish(shows)?;
         GPU_TRANSCODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(for_transcodes(packets))
     }

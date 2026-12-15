@@ -490,6 +490,28 @@ pub fn new_start(
     Maker::new(&coded, &sets, first, own)?.opened_by_the_i_picture(shown, leading.len(), held, read)
 }
 
+/// M6.1165: the IDR picture `unit` (Annex B) with the number `id` (`idr_pic_id`): two IDR pictures in a row tell themselves
+/// apart by that (7.4.3), and those of two encoders do not. `None` when it is none, or cannot be read whole.
+#[must_use]
+pub fn numbered(unit: &[u8], id: u16) -> Option<Vec<u8>> {
+    let mut sets = Sets::new(unit)?;
+    let coded = Coded::parse(unit, &mut sets, false)?;
+    if !coded.is_idr() {
+        return None;
+    }
+    let mut changed = Vec::new();
+    for (nal, slice) in coded.pictures.iter().flatten() {
+        if slice.header.idr {
+            let header = Header {
+                idr_id: id.into(),
+                ..slice.header.clone()
+            };
+            changed.push((*nal, coded.slice_with(*nal, slice, &header, &sets)?));
+        }
+    }
+    Some(coded.with(&changed))
+}
+
 /// The units after the I picture `first` that are shown before it, of a stream whose units are shown at `shown`.
 pub(crate) fn leading(first: usize, shown: &[i64]) -> Vec<usize> {
     let own = shown.get(first);
@@ -1267,6 +1289,41 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// M6.1165: only the number of an IDR picture changes, in each of its slices.
+    #[test]
+    fn an_idr_picture_gets_another_number() {
+        for coding in Coding::each() {
+            let (units, _) = stream(Coding {
+                idr: (9, 2),
+                ..coding
+            });
+            let mut found = 0;
+            for unit in &units {
+                let changed = super::numbered(unit, 0x8000);
+                let Some(changed) = changed else {
+                    assert!(!super::is_idr(unit), "{coding:?}");
+                    continue;
+                };
+                found += 1;
+                let number = |unit: &[u8]| {
+                    let mut sets = Sets::new(unit).unwrap();
+                    let coded = Coded::parse(unit, &mut sets, false).unwrap();
+                    coded.header(0).unwrap().idr_id
+                };
+                assert_eq!(number(&changed), 0x8000, "{coding:?}");
+                let own = u16::try_from(number(unit)).unwrap();
+                assert_eq!(
+                    super::numbered(&changed, own).as_ref(),
+                    Some(unit),
+                    "{coding:?}"
+                );
+            }
+            assert!(found > 0, "{coding:?}");
+        }
+        assert_eq!(super::numbered(&[0, 0, 1, 0x65, 0x88], 1), None);
+        assert_eq!(super::numbered(&[], 1), None);
     }
 
     #[test]

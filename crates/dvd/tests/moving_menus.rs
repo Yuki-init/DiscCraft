@@ -4,7 +4,7 @@
 use disccraft_dvd::{MotionMenu, build_video_ts, encode_hd_motion_menu, encode_motion_menu};
 use disccraft_mpeg2venc::Frame420;
 use disccraft_project::{
-    Link, MenuBackground, MenuId, Project, Rect, ThumbnailArea, Tick, VideoStandard,
+    Link, MenuBackground, MenuId, MenuLoops, Project, Rect, ThumbnailArea, Tick, VideoStandard,
 };
 use disccraft_psmux::es::{PictureType, VideoStream, parse_video};
 use disccraft_test_support::TempDir;
@@ -195,6 +195,231 @@ fn subpicture_start(sector: &[u8]) -> Option<(u8, u64)> {
         | u64::from(d) << 7
         | u64::from(e >> 1);
     (0x20..0x40).contains(&sub).then_some((sub, pts))
+}
+
+/// The one menu of a built disc: each picture's corner luma, its 16-bit sound, its cells (the first picture, and the one
+/// after the last) and what its player does.
+struct MenuVob {
+    lumas: Vec<u8>,
+    sound: Vec<u16>,
+    cells: Vec<(u64, u64)>,
+    disc: disccraft_vm::DiscModel,
+}
+
+fn menu_vob(project: &Project, dir: &Path) -> MenuVob {
+    build_video_ts(project, dir).unwrap();
+    let video_ts = dir.join("VIDEO_TS");
+    let vob = std::fs::read(video_ts.join("VIDEO_TS.VOB")).unwrap();
+    let mut video = Vec::new();
+    disccraft_psmux::demux::demux(&mut vob.as_slice(), Some(&mut video), None, None).unwrap();
+    let (mut sound, mut times) = (Vec::new(), Vec::new());
+    for (number, sector) in vob.as_chunks::<2048>().0.iter().enumerate() {
+        match sector[14..18] {
+            // A navigation pack: its VOBU's first and last moment.
+            [0, 0, 1, 0xBB] => {
+                let at = |from: usize| {
+                    let bytes: [u8; 4] = sector[from..from + 4].try_into().unwrap();
+                    u64::from(u32::from_be_bytes(bytes))
+                };
+                times.push((number, at(57), at(61)));
+            }
+            // Private stream 1 with LPCM: 7 bytes of its own header, the last packet's padding after the samples.
+            [0, 0, 1, 0xBD] => {
+                let data = 23 + usize::from(sector[22]);
+                let end = 20 + usize::from(u16::from_be_bytes([sector[18], sector[19]]));
+                if sector[data] == 0xA0 {
+                    let (samples, _) = sector[data + 7..end].as_chunks::<2>();
+                    sound.extend(samples.iter().map(|two| u16::from_be_bytes(*two)));
+                }
+            }
+            _ => {}
+        }
+    }
+    // The clock runs on over all of it.
+    assert!(times.windows(2).all(|two| two[0].2 == two[1].1));
+    let ifo = std::fs::read(video_ts.join("VIDEO_TS.IFO")).unwrap();
+    let menus = disccraft_ifo::read_vmgi(&ifo).unwrap().menus.unwrap();
+    let frame = match project.settings.standard {
+        VideoStandard::Ntsc => 3003,
+        VideoStandard::Pal => 3600,
+    };
+    let picture = |time: u64| (time - times[0].1) / frame;
+    let cells = menus.pgcs[0].pgc.cells.iter().map(|cell| {
+        let sectors = cell.first_sector as usize..=cell.last_sector as usize;
+        let mut inside = times.iter().filter(|time| sectors.contains(&time.0));
+        let first = inside.next().unwrap();
+        (
+            picture(first.1),
+            picture(inside.next_back().unwrap_or(first).2),
+        )
+    });
+    MenuVob {
+        lumas: lumas(&video),
+        sound,
+        cells: cells.collect(),
+        disc: disccraft_vm::load_video_ts(&video_ts).unwrap(),
+    }
+}
+
+/// M6.1179: a loop of less than ten seconds is on the disc several times in a row, with its sound, so that a player jumps
+/// back less often (VLC left out the pictures of every second play of eight seconds). A menu that plays a number of times
+/// shows that many, and then goes on.
+#[test]
+fn a_short_loop_is_on_the_disc_several_times() {
+    const STANDARD: VideoStandard = VideoStandard::Pal;
+    // A play of three seconds: 75 pictures, the first 31 dark. With a loop point there, the later plays are the 44 bright.
+    for (loop_point, loops, cells, runs) in [
+        (false, MenuLoops::Forever, vec![(0, 300)], None),
+        (false, MenuLoops::Times(1), vec![(0, 75)], Some(1)),
+        (false, MenuLoops::Times(3), vec![(0, 225)], Some(1)),
+        (false, MenuLoops::Times(7), vec![(0, 525)], Some(1)),
+        (
+            false,
+            MenuLoops::Times(10),
+            vec![(0, 150), (150, 450)],
+            Some(2),
+        ),
+        (
+            true,
+            MenuLoops::Forever,
+            vec![(0, 31), (31, 31 + 6 * 44)],
+            None,
+        ),
+    ] {
+        let dir = TempDir::new("moving-menus-short").unwrap();
+        let (mut project, menu, frames) = project(&dir, STANDARD, 3, 31);
+        assert_eq!(frames, 75);
+        // Three seconds of sound: each sample says where in the play it is.
+        let place = |at: usize| (at / 4) as u16 + 1;
+        let wav = dir.join("sound.wav");
+        let samples: Vec<[i16; 2]> = (0..3 * 48_000).map(|at| [place(at) as i16; 2]).collect();
+        std::fs::write(&wav, stereo_wav(&samples)).unwrap();
+        let asset = project.add_asset(&wav).unwrap();
+        let title = *project.timelines.keys().next().unwrap();
+        let found = project.menu_mut(menu).unwrap();
+        found.audio = Some(asset);
+        found.loops = Some(loops);
+        if !loop_point {
+            found.loop_point = None;
+        }
+        if runs.is_some() {
+            found.end_action = Link::Timeline {
+                id: title,
+                chapter: 0,
+            };
+        }
+        let menu = menu_vob(&project, &dir.join("disc"));
+        assert_eq!(menu.cells, cells, "{loops:?}");
+        let last = cells.last().unwrap().1 as usize;
+        assert_eq!(menu.lumas.len(), last);
+        let from = if loop_point { 31 } else { 0 };
+        // The frame of the play that is on the screen.
+        let shown = |at: usize| {
+            if at < 75 {
+                at
+            } else {
+                from + (at - 75) % (75 - from)
+            }
+        };
+        for (at, luma) in menu.lumas.iter().enumerate() {
+            let level = LEVELS[usize::from(shown(at) >= 31)];
+            assert!(luma.abs_diff(level) <= 3, "{loops:?} at {at}: {luma}");
+        }
+        // Both channels, with each picture its own sound (1920 samples).
+        assert!(menu.sound.len() >= last * 1920 * 2, "{loops:?}");
+        for at in 0..last * 1920 {
+            let heard = place(shown(at / 1920) * 1920 + at % 1920);
+            assert_eq!(menu.sound[at * 2..][..2], [heard; 2], "{loops:?} at {at}");
+        }
+        // The player sees the menu again `runs` times less one, and goes on.
+        let mut vm = disccraft_vm::Vm::start(&menu.disc).unwrap();
+        for run in 1..=runs.unwrap_or(4) {
+            assert!(
+                matches!(vm.location(), disccraft_vm::Location::Menu { .. }),
+                "{loops:?}, run {run}"
+            );
+            vm.time_out_menu().unwrap();
+        }
+        let on = matches!(vm.location(), disccraft_vm::Location::Title { .. });
+        assert_eq!(on, runs.is_some(), "{loops:?}");
+    }
+}
+
+/// A loop that ends in pictures full of detail can leave a player's buffer too empty for its own first ones: the plays in
+/// a row are then coded as one. (One after the other, the build ended with a mux error.)
+#[test]
+fn a_short_loop_of_much_detail_is_coded_with_all_its_plays() {
+    let dir = TempDir::new("moving-menus-detail").unwrap();
+    let (mut project, menu, frames) = project(&dir, VideoStandard::Ntsc, 3, 38);
+    let mut dots = 1_u32;
+    let mut noise = |count: usize| -> Vec<u8> {
+        let next = || {
+            dots ^= dots << 13;
+            dots ^= dots >> 17;
+            dots ^= dots << 5;
+            (dots >> 24) as u8
+        };
+        std::iter::repeat_with(next).take(count).collect()
+    };
+    let pictures: Vec<Frame420> = (0..frames)
+        .map(|at| Frame420 {
+            width: 720,
+            height: 480,
+            y: if (12..frames - 6).contains(&at) {
+                vec![60; 720 * 480]
+            } else {
+                noise(720 * 480)
+            },
+            cb: vec![128; 360 * 240],
+            cr: vec![128; 360 * 240],
+        })
+        .collect();
+    let video = encode_frames(
+        frames,
+        &mut |take| {
+            (0..)
+                .zip(&pictures)
+                .try_for_each(|(at, picture)| take(at, picture))
+        },
+        None,
+        &TranscodeOptions::default(),
+    )
+    .unwrap();
+    let path = dir.join("noise.m2v");
+    std::fs::write(&path, video).unwrap();
+    let asset = project.add_asset(&path).unwrap();
+    let found = project.menu_mut(menu).unwrap();
+    found.loop_point = None;
+    found.background = MenuBackground::Video {
+        asset,
+        seconds: 3,
+        layers: None,
+    };
+    let built = menu_vob(&project, &dir.join("disc"));
+    assert_eq!(built.cells, [(0, 360)]);
+    assert_eq!(built.lumas.len(), 360);
+}
+
+/// 16-bit stereo at 48 kHz.
+fn stereo_wav(samples: &[[i16; 2]]) -> Vec<u8> {
+    let size = samples.len() as u32 * 4;
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + size).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&2_u16.to_le_bytes());
+    wav.extend_from_slice(&48_000_u32.to_le_bytes());
+    wav.extend_from_slice(&192_000_u32.to_le_bytes());
+    wav.extend_from_slice(&4_u16.to_le_bytes());
+    wav.extend_from_slice(&16_u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&size.to_le_bytes());
+    for sample in samples.iter().flatten() {
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
 }
 
 /// The same menu drawn again gives the same bytes, however its pictures are shared out over the threads.

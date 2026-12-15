@@ -11,6 +11,7 @@
 //! What differs: FilmCraft's Timeline reaches ten minutes past its sequence (an edit grows); a disc title is its
 //! clip, so here it reaches a little past the clip. The app state FilmCraft's functions read is passed in.
 
+use crate::accessible::{Accessible as _, Item};
 use egui::{Color32, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 
 /// The size of a clip's name.
@@ -521,6 +522,55 @@ pub(crate) struct WheelInput {
     pub(crate) shift: bool,
 }
 
+/// Points of a wheel's line (a notch of most wheels), of a page, and of a point: what [`wheel_input`] counts.
+fn wheel_points(unit: egui::MouseWheelUnit) -> f32 {
+    match unit {
+        egui::MouseWheelUnit::Point => 1.0,
+        egui::MouseWheelUnit::Line => LINE_POINTS,
+        egui::MouseWheelUnit::Page => 400.0,
+    }
+}
+
+/// The points of a wheel's line: a notch of most wheels.
+const LINE_POINTS: f32 = 40.0;
+
+/// The most notches one wheel event counts for.
+const MAX_NOTCHES: f32 = 1_000.0;
+
+/// M6.1205: the Cmd / Ctrl + wheel over `content` this frame (without Alt or Shift, which keep their meaning in
+/// [`wheel_scroll`]), taken out of the input so that neither [`wheel_scroll`] nor anything under the pointer sees it:
+/// how far it turned, in notches, positive toward the user (rolled down). A smooth wheel's or a trackpad's points count
+/// as [`wheel_input`] counts them, a line a notch; the system's momentum after the fingers leave a trackpad is taken
+/// and counts for nothing. `None`: the pointer is elsewhere, or no such wheel turned.
+pub(crate) fn take_command_wheel(ui: &Ui, content: Rect) -> Option<f32> {
+    let ctx = ui.ctx();
+    ctx.pointer_hover_pos().filter(|p| content.contains(*p))?;
+    ctx.input_mut(|input| {
+        let mut taken = false;
+        let mut notches = 0.0_f32;
+        input.events.retain(|event| match event {
+            egui::Event::MouseWheel {
+                unit,
+                delta,
+                source,
+                modifiers,
+                ..
+            } if modifiers.command && !modifiers.alt && !modifiers.shift => {
+                taken = true;
+                if *source != egui::MouseWheelSource::Momentum && delta.y.is_finite() {
+                    // Positive y moves the content down: the wheel rolled up, away from the user. (Bounded, so
+                    // that no sum of them is infinite.)
+                    let turned = delta.y * wheel_points(*unit) / LINE_POINTS;
+                    notches -= turned.clamp(-MAX_NOTCHES, MAX_NOTCHES);
+                }
+                false
+            }
+            _ => true,
+        });
+        taken.then_some(notches)
+    })
+}
+
 /// The wheel events of this frame, read from the events themselves: egui turns Cmd + wheel into a
 /// zoom and Shift + wheel into a sideways scroll before anyone asks, and the Timeline has its own
 /// meaning for both. The modifiers are those of the events.
@@ -541,11 +591,7 @@ pub(crate) fn wheel_input(ctx: &egui::Context) -> WheelInput {
                     modifiers,
                     ..
                 } => {
-                    let points = match unit {
-                        egui::MouseWheelUnit::Point => 1.0,
-                        egui::MouseWheelUnit::Line => 40.0,
-                        egui::MouseWheelUnit::Page => 400.0,
-                    };
+                    let points = wheel_points(*unit);
                     if delta.x.is_finite() && delta.y.is_finite() {
                         w.delta += *delta * points;
                     }
@@ -563,7 +609,8 @@ pub(crate) fn wheel_input(ctx: &egui::Context) -> WheelInput {
 
 /// Wheel input over the Timeline (FilmCraft's, as in Premiere Pro): Option / Alt + wheel or a pinch zooms about
 /// the pointer, Cmd / Ctrl + wheel, Shift + wheel and a sideways gesture scroll the Timeline sideways; the plain
-/// wheel is left to the tracks (up and down). Returns whether the wheel was the Timeline's.
+/// wheel is left to the tracks (up and down). Returns whether the wheel was the Timeline's. (DiscCraft's Timeline
+/// Viewer takes Cmd / Ctrl + wheel before it, for its playhead: [`take_command_wheel`], M6.1205.)
 pub(crate) fn wheel_scroll(
     ui: &Ui,
     content: Rect,
@@ -706,7 +753,9 @@ pub(crate) fn zoom_scrollbar(
             Stroke::new(crate::theme::MID_LINE, style::ICON_ACTIVE),
         );
     }
-    let resp = ui.interact(bar, id, Sense::click_and_drag());
+    let resp = ui
+        .interact(bar, id, Sense::click_and_drag())
+        .item(Item::scroll_bar);
     let drag_key = id.with("drag");
     let mut drag = ui
         .data(|d| d.get_temp::<Option<BarDrag>>(drag_key))

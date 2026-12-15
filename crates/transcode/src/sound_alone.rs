@@ -66,7 +66,7 @@ fn transport(path: &Path) -> Option<Tracks> {
     let head = crate::ts_streams::head_of(path)?;
     let (_, streams) = crate::ts_streams::programme_map(&head)?;
     let mut tracks = Tracks::of(streams.iter().map(|(kind, _, descriptors)| {
-        if is_sound(*kind) || (*kind == PRIVATE && says_sound(descriptors)) {
+        if is_sound_stream(*kind, descriptors) {
             Some(true)
         } else {
             is_video(*kind).then_some(false)
@@ -77,6 +77,11 @@ fn transport(path: &Path) -> Option<Tracks> {
         tracks.sound = crate::undecoded::has_private_sound(path);
     }
     Some(tracks)
+}
+
+/// Whether a stream of type `kind` is sound, as far as its programme's table says (its `descriptors` are there too).
+pub(crate) fn is_sound_stream(kind: u8, descriptors: &[u8]) -> bool {
+    is_sound(kind) || (kind == PRIVATE && says_sound(descriptors))
 }
 
 /// The stream type of private data in PES packets: DVB's Dolby Digital, teletext, subtitles, ….
@@ -158,7 +163,7 @@ fn is_sound(kind: u8) -> bool {
 }
 
 /// Whether a transport stream's stream type is a video's (the same table).
-fn is_video(kind: u8) -> bool {
+pub(crate) fn is_video(kind: u8) -> bool {
     matches!(
         kind,
         0x01 | 0x02 | 0x10 | 0x1B | 0x1E..=0x21 | 0x24 | 0x25 | 0x33 | 0x42 | 0xD1 | 0xEA

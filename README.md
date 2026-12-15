@@ -73,12 +73,15 @@ What works today:
   (24 fps on a 23.976 disc is converted). An mkv / mp4 / mov is written to the disc
   straight from the source file, so no working space the size of the video is needed. The Disc panel of an HD Blu-ray can
   stop the build instead of converting a clip that cannot go on as it is, or instead of leaving off sound that runs past the
-  end of the video). Audio goes on as it is as LPCM (up to 7.1 and 192 kHz, 24-bit), AC-3 or DTS
+  end of the video). Audio goes on as it is as LPCM (up to 7.1 and 192 kHz, 24-bit; a FLAC soundtrack used whole goes on as
+  LPCM too), AC-3 or DTS
 - Menus: still menus, buttons and highlights, motion menus, timeouts (duration and end action), auto-activate, PSD import with
   button detection from layer names, layered PSD export with editable text, chapter index
-- Sources: video (MP4 / MOV / MKV / m2v / DV and more), audio (WAV / AC-3 / MP3 / FLAC and more), images (PNG / JPEG / PSD / TIFF),
+- Sources: video (MP4 / MOV / MKV / m2v / DV and more), audio (WAV / AC-3 / MP3 / FLAC and more), images (PNG / JPEG / PSD / TIFF / HEIC / AVIF / WebP and more, in the colors their profiles give),
   vector graphics (SVG, drawn at the displayed size so they never blur), subtitles (SRT / WebVTT / ASS / SSA / SCC /
-  MCC / EBU STL / TTML / SAMI / timecode text, in UTF-8 / UTF-16 / Shift_JIS; the picture subtitles of VobSub and Blu-ray `.sup` files)
+  MCC / EBU STL / TTML / SAMI / timecode text, in UTF-8 / UTF-16 / Shift_JIS; the picture subtitles of VobSub and Blu-ray `.sup`
+  files, and the DVB subtitles, teletext and ARIB captions
+  inside TV recordings)
 - Navigation: first play, title button, remote menu, links, flowchart, playlists, slideshows
 - Blu-ray to DVD: File ▸ Import ▸ Blu-ray… makes a timeline of an unencrypted Blu-ray's playlist (its clips, chapters,
   LPCM / AC-3 / DTS sound, the Dolby Digital inside Dolby TrueHD, and subtitles) and its menu a motion menu with the same buttons linked to the same chapters, ready to build as
@@ -265,3 +268,6 @@ is not affiliated with Adobe.
 
 Dual-licensed under MIT OR Apache-2.0. See LICENSE-MIT and LICENSE-APACHE for details. Unless stated otherwise, contributions to
 this repository are offered under the same dual license.
+
+What others made that is in DiscCraft is credited in [NOTICE](NOTICE). Every download also has THIRD-PARTY-LICENSES.txt, the licenses of
+all the Rust crates in its programs (`cargo xtask licenses` makes it).

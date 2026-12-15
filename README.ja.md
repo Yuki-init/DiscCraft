@@ -68,12 +68,13 @@ DiscCraft は映像・音声・静止画から DVD-Video / Blu-ray（BDMV）を�
   インターレースの 1080i も含めて、フレームレートがディスクとちょうど同じなら変換せずにそのまま収録する（23.976 のディスクの
   24 fps は変換する）。mkv / mp4 / mov は元のファイルから直接ディスクへ書くので、映像の分の作業用の空きは要らない。HD の
   Blu-ray のディスクパネルで、そのまま入れられないクリップを変換する代わりに、また映像の終わりより後の音声を入れずに済ませる
-  代わりに、ビルドを止めるようにもできる）。音声は LPCM（7.1・192 kHz・24 ビットまで）、AC-3、DTS をそのまま収録する
+  代わりに、ビルドを止めるようにもできる）。音声は LPCM（7.1・192 kHz・24 ビットまで。丸ごと使う FLAC のサウンドトラックも
+  LPCM で）、AC-3、DTS をそのまま収録する
 - メニュー: 静止メニュー、ボタンとハイライト、モーションメニュー、タイムアウト（デュレーションとエンドアクション）、
   自動アクティベート、PSD 読み込みとレイヤー名によるボタン認識、編集できる文字のレイヤー付きの PSD の書き出し、
   チャプターインデックス
-- 素材: 映像（MP4 / MOV / MKV / m2v / DV など）、音声（WAV / AC-3 / MP3 / FLAC など）、画像（PNG / JPEG / PSD / TIFF）、
-  ベクター画像（SVG。表示する大きさで描くのでぼけない）、字幕（SRT / WebVTT / ASS / SSA / SCC / MCC / EBU STL / TTML / SAMI / タイムコード付きテキスト。UTF-8 / UTF-16 / Shift_JIS。VobSub と Blu-ray の `.sup` の絵の字幕も）
+- 素材: 映像（MP4 / MOV / MKV / m2v / DV など）、音声（WAV / AC-3 / MP3 / FLAC など）、画像（PNG / JPEG / PSD / TIFF / HEIC / AVIF / WebP など。プロファイルの色のとおりに）、
+  ベクター画像（SVG。表示する大きさで描くのでぼけない）、字幕（SRT / WebVTT / ASS / SSA / SCC / MCC / EBU STL / TTML / SAMI / タイムコード付きテキスト。UTF-8 / UTF-16 / Shift_JIS。VobSub と Blu-ray の `.sup` の絵の字幕、テレビの録画の中の DVB 字幕、文字放送、ARIB 字幕も）
 - ナビゲーション: ファーストプレイ、タイトルボタン、リモートメニュー、リンク、フローチャート、プレイリスト、スライドショー
 - Blu-ray から DVD へ: ファイル ▸ 読み込み ▸ Blu-ray… で、暗号化されていない Blu-ray のプレイリストをタイムラインに（クリップ、チャプター、LPCM / AC-3 / DTS の音声と Dolby TrueHD の中の Dolby Digital、字幕）、メニューは同じボタンが同じチャプターにリンクしたモーションメニューに。そのまま DVD にビルドできる。コマンドラインの `bd-chapters` で Blu-ray のチャプターを出せる
 - ディスクへの書き込み（Windows）: ビルドパネルの出力「DVD ディスク / Blu-ray ディスク」で、レコーダー・書き込み速度・コピー数を選んで書き込む（書き換え可能ディスクの消去も）。コマンドラインの `recorders` と `burn` も
@@ -237,3 +238,5 @@ FilmCraft の crate は craft-libs（https://github.com/storytold/craft-libs、M
 ## ライセンス
 
 MIT OR Apache-2.0 のデュアルライセンス。詳細は LICENSE-MIT と LICENSE-APACHE を読む。明示的な合意がない限り、このリポジトリへの貢献も同じデュアルライセンスで提供される。
+
+DiscCraft に入っている、ほかの人が作ったものは [NOTICE](NOTICE) に書いてある。配布するファイルには、プログラムに入っている Rust の crate すべてのライセンスをまとめた THIRD-PARTY-LICENSES.txt も入っている（`cargo xtask licenses` が作る）。

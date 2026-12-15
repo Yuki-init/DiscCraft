@@ -292,6 +292,11 @@ fn initialize_offers_its_newest_version_for_an_unknown_one() -> Result<(), Box<d
             .and_then(Value::as_str),
         Some("disccraft")
     );
+    // M6.1170: the release, as the window says it.
+    assert_eq!(
+        result["serverInfo"]["version"],
+        disccraft_project::version::text()
+    );
     assert!(
         result
             .get("instructions")

@@ -85,20 +85,26 @@ pub(crate) struct Moved {
 
 impl Moved {
     /// M6.814: those of a Matroska file of film with 3:2 pulldown (a film DVD's MPEG-2, copied), on a disc of film's rate:
-    /// when the film has them ([`film_times`]).
+    /// when the film has them ([`film_times`]). M6.1195: and of an MP4 or QuickTime file of film whose pictures are shown
+    /// for two and three fields of 59.94 in turn, whatever its times are counted in.
     fn film(path: &Path, rate: (u32, u32)) -> Option<Self> {
-        const FACT: &str = "pulled down";
         if !is_film_rate(rate) {
             return None;
         }
-        let known = crate::media_cache::fact(FACT, path);
+        // (Before M6.1195 none of an MP4 file was found: what was remembered of one then is not asked.)
+        let fact = if is_matroska(path) == Some(false) {
+            "pulled down, MP4"
+        } else {
+            "pulled down"
+        };
+        let known = crate::media_cache::fact(fact, path);
         if known.as_deref() == Some("0") {
             return None;
         }
         let film = read_film(path);
         if known.is_none() {
             let value = if film.is_some() { "1" } else { "0" };
-            crate::media_cache::remember(FACT, path, value);
+            crate::media_cache::remember(fact, path, value);
         }
         film
     }
@@ -209,14 +215,19 @@ fn stored_of_mp4(path: &Path) -> Option<Vec<Tick>> {
 }
 
 /// The [`Moved`] pictures of the film in the Matroska file at `path`: of MPEG-2, or with pulldown among its first pictures
-/// (the whole file's index is read then).
+/// (the whole file's index is read then). M6.1195: or in the MP4 or QuickTime file there, when the media reader goes by the
+/// times of its pictures.
 fn read_film(path: &Path) -> Option<Moved> {
-    let head = head(path)?;
-    if !head.mpeg2 {
-        let times: Vec<Tick> = head.times.into_iter().map(Tick).collect();
-        let _ = film_times(&times)?;
-    }
-    let stored = stored_of_matroska(path)?;
+    let stored = if is_matroska(path)? {
+        let head = head(path)?;
+        if !head.mpeg2 {
+            let times: Vec<Tick> = head.times.into_iter().map(Tick).collect();
+            let _ = film_times(&times)?;
+        }
+        stored_of_matroska(path)?
+    } else {
+        stored_by_their_times(path)?
+    };
     let mut shown = film_times(&stored)?;
     // The others' times are rounded too.
     for (shown, stored) in shown.iter_mut().zip(&stored) {
@@ -225,6 +236,18 @@ fn read_film(path: &Path) -> Option<Moved> {
         }
     }
     Some(Moved { stored, shown })
+}
+
+/// M6.1195: [`stored_of_mp4`] of the MP4 or QuickTime file at `path`, when the media reader shows its pictures at those times
+/// (not one that counts them, [`is_counted`]); none of a file cut just before a picture (what is left of that one has places
+/// of its own: [`crate::file_start::CutStart`]).
+fn stored_by_their_times(path: &Path) -> Option<Vec<Tick>> {
+    if crate::file_start::CutStart::of(path).is_some() {
+        return None;
+    }
+    let stored = stored_of_mp4(path)?;
+    let source = crate::source::Source::open(path).ok()?;
+    (!is_counted(&stored, source.info().video.as_ref()?.frame_rate)).then_some(stored)
 }
 
 /// When all the pictures of the Matroska file at `path` are shown by its own times, in order. The whole file is gone
@@ -539,7 +562,9 @@ pub fn film_is_pulled_down(input: &Path, rate: (u32, u32)) -> bool {
         return false;
     }
     let known = crate::media_cache::fact(FACT, input).unwrap_or_else(|| {
-        let (film, between) = if Moved::film(input, (24_000, 1001)).is_some() {
+        // (M6.1195: an MP4's film is told of by itself, [`mp4_film_is_in_fields`]; this says as before what a film is.)
+        let mp4 = is_matroska(input) == Some(false);
+        let (film, between) = if !mp4 && Moved::film(input, (24_000, 1001)).is_some() {
             (true, false)
         } else {
             crate::source::Source::open(input).map_or((false, false), |source| source.pulldown())
@@ -555,6 +580,36 @@ pub fn film_is_pulled_down(input: &Path, rate: (u32, u32)) -> bool {
         value.to_string()
     });
     known == "between" || (on_film && known == "1")
+}
+
+/// Whether the video at `input` is film with 3:2 pulldown whose stream says times of pictures that are not theirs, one
+/// field after the picture before (ffmpeg's copy of a program stream): it was shown from there before M6.1184, a field
+/// early (the conversions' caches make it again). The answer is remembered.
+#[must_use]
+pub fn film_says_times_too_soon(input: &Path) -> bool {
+    const FACT: &str = "film times too soon";
+    // (Only film whose stream does not say all of its pictures' times is timed otherwise than by them.)
+    if !film_is_pulled_down(input, (30_000, 1001)) {
+        return false;
+    }
+    let known = crate::media_cache::fact(FACT, input).unwrap_or_else(|| {
+        let value =
+            crate::source::Source::open(input).is_ok_and(|source| source.says_times_too_soon());
+        let value = if value { "1" } else { "0" };
+        crate::media_cache::remember(FACT, input, value);
+        value.to_string()
+    });
+    known == "1"
+}
+
+/// M6.1195: whether the video at `input` is an MP4 or QuickTime file of film whose pictures are shown for two and three fields
+/// of 59.94 in turn, on a disc of film's `rate` (numerator, denominator), whose pictures were chosen by those times before:
+/// after a clip's in point every second one was shown twice and the next one left out, all along, where the times of the
+/// disc's pictures fell between the film's and the file's (the conversions' caches make those again). The answer is
+/// remembered.
+#[must_use]
+pub fn mp4_film_is_in_fields(input: &Path, rate: (u32, u32)) -> bool {
+    is_film_rate(rate) && is_matroska(input) == Some(false) && Moved::film(input, rate).is_some()
 }
 
 #[cfg(test)]

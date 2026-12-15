@@ -211,7 +211,7 @@ fn check_background(project: &Project, menu: &Menu, problems: &mut Vec<Problem>)
             .assets
             .get(asset)
             .is_some_and(|a| a.kind == AssetKind::Video);
-        if !valid || !(1..=30).contains(seconds) {
+        if !valid || !(1..=crate::MAX_LOOP_SECONDS).contains(seconds) {
             problems.push(error(
                 "missingAsset",
                 format!(
@@ -261,7 +261,7 @@ fn check_button_rects(project: &Project, menu: &Menu, problems: &mut Vec<Problem
         }
     }
 
-    check_overlaps(menu, problems);
+    check_overlaps(project, menu, problems);
 }
 
 fn rect_in_frame(rect: &Rect, frame_w: u16, frame_h: u16) -> bool {
@@ -277,10 +277,15 @@ fn rect_in_frame(rect: &Rect, frame_w: u16, frame_h: u16) -> bool {
 }
 
 /// Overlapping buttons: editing may make them (as in Encore), the check reports them and a DVD build refuses them
-/// (a disc's button areas must not overlap).
-fn check_overlaps(menu: &Menu, problems: &mut Vec<Problem>) {
+/// (a disc's button areas must not overlap). A Blu-ray's menus may have them (M6.1146: an error there too, though it was
+/// built).
+fn check_overlaps(project: &Project, menu: &Menu, problems: &mut Vec<Problem>) {
     if has_overlapping_buttons(menu) {
-        problems.push(error(
+        let told = match project.settings.kind {
+            crate::model::DiscKind::Dvd => error,
+            crate::model::DiscKind::BluRay => warning,
+        };
+        problems.push(told(
             "buttonsOverlap",
             format!("menu {} has overlapping buttons", menu.id.0),
         ));
@@ -796,6 +801,16 @@ mod tests {
 
         let problems = problems_for(&project);
         assert!(has_error_code(&problems, "buttonsOverlap"));
+        // M6.1146: a Blu-ray's menu may have them.
+        project.settings.kind = crate::DiscKind::BluRay;
+        let problems = problems_for(&project);
+        assert!(!has_error_code(&problems, "buttonsOverlap"));
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.code == "buttonsOverlap")
+        );
+        project.settings.kind = crate::DiscKind::Dvd;
 
         // Each overlapping button is told apart (the Menu Viewer outlines them in red); one clear of the others
         // is not.

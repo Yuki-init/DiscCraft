@@ -35,6 +35,20 @@ fn error_exit() -> Result<(), Box<dyn Error>> {
     result
 }
 
+/// M6.1170: the version tells one release from another, and a build from the source from them. It was 0.1.0 of all.
+#[test]
+fn the_version_is_the_release() -> Result<(), Box<dyn Error>> {
+    let said = Command::new(env!("CARGO_BIN_EXE_disccraft-cli"))
+        .arg("--version")
+        .output()?;
+    let version = disccraft_project::version::text();
+    assert_eq!(
+        String::from_utf8(said.stdout)?.trim_end(),
+        format!("disccraft-cli {version}")
+    );
+    Ok(())
+}
+
 /// The reader going away (`disccraft-cli commands | head`) ends the output, not the program: `println!` panicked
 /// there (exit 101), and a script stopped at its first line without saving.
 #[test]
@@ -422,4 +436,62 @@ fn find_asset(value: &Value, id: u64) -> bool {
     }
 
     false
+}
+
+/// M6.1143: a slideshow without slides that nothing leads to does not stop the build (it did): it is left off the disc, and
+/// a warning names it.
+#[test]
+fn what_is_left_off_the_disc_is_named_in_a_warning() -> Result<(), Box<dyn Error>> {
+    let dir = disccraft_test_support::TempDir::new("cli-left-off")?;
+    let picture = dir.join("slide.bmp");
+    fs::write(&picture, small_bmp())?;
+    for kind in ["dvd", "bluRay"] {
+        let project = path_arg(&dir.join(format!("{kind}.dcproj")));
+        let mut id = 0;
+        for (command, params) in [
+            ("file.new", json!({ "kind": kind, "standard": "ntsc" })),
+            ("asset.import", json!({ "path": picture })),
+            ("slideshow.create", json!({ "name": "Film" })),
+            ("slideshow.addSlide", json!({ "slideshow": 2, "asset": 1 })),
+            ("slideshow.create", json!({ "name": "Blank" })),
+            ("nav.setFirstPlay", json!({ "target": { "slideshow": 2 } })),
+        ] {
+            id += 1;
+            let result = run_cli(&["exec", &project, command, &params.to_string()])?;
+            assert_success(&result, &format!("{kind} {id} {command}"))?;
+        }
+        let disc = dir.join(kind);
+        let result = run_cli(&["build", &project, "--out", &path_arg(&disc)])?;
+        assert_success(&result, kind)?;
+        let warning = "warning: the slideshow \"Blank\" is left off the disc";
+        assert_contains(&result.stderr, warning, kind)?;
+        assert_contains(&result.stdout, "1 titles", kind)?;
+        assert!(disc.is_dir());
+    }
+    Ok(())
+}
+
+/// A 16 x 16 picture of one colour, 24 bits a pixel.
+fn small_bmp() -> Vec<u8> {
+    let size = 16 * 16 * 3_u32;
+    let mut bytes = b"BM".to_vec();
+    for number in [
+        54 + size,
+        0,
+        54,
+        40,
+        16,
+        16,
+        1 | 24 << 16,
+        0,
+        size,
+        2835,
+        2835,
+        0,
+        0,
+    ] {
+        bytes.extend(number.to_le_bytes());
+    }
+    bytes.resize(bytes.len() + size as usize, 90);
+    bytes
 }

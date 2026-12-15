@@ -5,6 +5,7 @@
 //! issue #13): the later pages' groups above the first page's layers, the last page on top, each opening to its
 //! own layers; a click on one shows that page.
 
+use crate::accessible::{Accessible as _, Item, folds, joined, listens, painted};
 use crate::app::{DiscCraftApp, Selection};
 use crate::i18n::{tl, tlf};
 use crate::icons::Icon;
@@ -42,7 +43,7 @@ const COLUMN: f32 = 20.0;
 const INDENT: f32 = 16.0;
 
 /// A row of the Layers panel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum LayerRow {
     /// A button set.
     Button(usize),
@@ -187,28 +188,58 @@ impl DiscCraftApp {
             |menu, index| !collapsed.contains(&(menu, index)),
         );
         let mut clicked = None;
+        // M6.1186: the rows as drawn, for the keys (a page's group row has no layer).
+        let mut keys = crate::list_keys::Rows::new("layers_rows");
+        let mut keyed: Vec<(MenuId, Option<LayerRow>)> = Vec::new();
         for row in rows {
             let click = match row {
-                PanelRow::Page { page, number } => self
-                    .page_row(
+                PanelRow::Page { page, number } => {
+                    keyed.push((page, None));
+                    self.page_row(
                         ui,
+                        &mut keys,
                         (page, number),
                         (page == id) != toggled.contains(&page),
                         page == id,
                     )
-                    .map(|click| (page, click)),
+                    .map(|click| (page, click))
+                }
                 PanelRow::Layer { menu, row, nested } => {
                     let Some(found) = self.session.project.menu(menu).cloned() else {
                         continue;
                     };
+                    keyed.push((menu, Some(row)));
                     let nest = if nested { INDENT } else { 0.0 };
-                    self.layer_row(ui, &found, row, nest)
+                    self.layer_row(ui, &mut keys, &found, row, nest)
                         .map(|click| (menu, click))
                 }
             };
             if click.is_some() {
                 clicked = click;
             }
+        }
+        if let Some(pressed) = keys.pressed(ui.ctx(), true)
+            && let Some((menu, row)) = keyed.get(pressed.row()).copied()
+        {
+            use crate::list_keys::Pressed;
+            let between = keyed.get(pressed.rows()).unwrap_or_default();
+            let buttons = between.iter().map(|(other, row)| match row {
+                Some(LayerRow::Button(index)) => Some((*other, *index)),
+                _ => None,
+            });
+            if matches!(pressed, Pressed::Span { .. })
+                && let Some((menu, others, index)) = span_buttons(buttons, pressed)
+            {
+                self.choose_buttons(menu, others, index);
+                return;
+            }
+            clicked = Some(match (pressed, row) {
+                (_, None) => (menu, LayerClick::ShowPage),
+                (Pressed::Flip(_), Some(row @ LayerRow::Button(_))) => {
+                    (menu, LayerClick::Select(row, true))
+                }
+                (_, Some(row)) => (menu, LayerClick::Select(row, false)),
+            });
         }
         let Some((menu, click)) = clicked else {
             return;
@@ -243,12 +274,12 @@ impl DiscCraftApp {
     fn page_row(
         &self,
         ui: &mut Ui,
-        (_page, number): (MenuId, usize),
+        keys: &mut crate::list_keys::Rows,
+        (page, number): (MenuId, usize),
         open: bool,
         shown: bool,
     ) -> Option<LayerClick> {
-        let width = ui.available_width().max(COLUMN * 6.0);
-        let (rect, response) = ui.allocate_exact_size(vec2(width, ROW), Sense::click());
+        let (rect, response) = row_space(ui, ("page", page));
         let visuals = ui.visuals().clone();
         let painter = ui.painter();
         if shown {
@@ -293,21 +324,25 @@ impl DiscCraftApp {
             color,
         );
         let name = format!("(#) {}", tlf!("Page {n}", n = number));
-        let response = paint_name(ui, response, icon_rect.max.x, &name, color);
-        if !response.clicked() {
-            return None;
-        }
-        let at = response.interact_pointer_pos()?;
-        if opener.expand2(OPENER_SLACK).contains(at) {
+        let response = paint_name(ui, response, icon_rect.max.x, &name, color)
+            .item(|| Item::branch(&name, "", shown, (0, Some(open))));
+        keys.row(ui, &response, shown);
+        if folds(&response, open) || pressed_on(&response, opener.expand2(OPENER_SLACK)) {
             return Some(LayerClick::TogglePage);
         }
-        Some(LayerClick::ShowPage)
+        response.clicked().then_some(LayerClick::ShowPage)
     }
 
     /// Draws one row (indented by `nest` inside a page's group) and reports a click on it.
-    fn layer_row(&self, ui: &mut Ui, menu: &Menu, row: LayerRow, nest: f32) -> Option<LayerClick> {
-        let width = ui.available_width().max(COLUMN * 6.0);
-        let (rect, response) = ui.allocate_exact_size(vec2(width, ROW), Sense::click());
+    fn layer_row(
+        &self,
+        ui: &mut Ui,
+        keys: &mut crate::list_keys::Rows,
+        menu: &Menu,
+        row: LayerRow,
+        nest: f32,
+    ) -> Option<LayerClick> {
+        let (rect, response) = row_space(ui, ("layer", menu.id, row));
         let visuals = ui.visuals().clone();
         let painter = ui.painter();
         let selected = self.layer_selected(menu, row);
@@ -369,8 +404,14 @@ impl DiscCraftApp {
             pos2(rect.min.x + COLUMN * 3.0 + 2.0 + indent, rect.min.y),
             vec2(OPENER_WIDTH, ROW),
         );
-        if let LayerRow::Button(index) = row {
-            let open = !self.collapsed_layers.contains(&(menu.id, index));
+        // A button set, and whether it is open.
+        let button = match row {
+            LayerRow::Button(index) => {
+                Some((index, !self.collapsed_layers.contains(&(menu.id, index))))
+            }
+            _ => None,
+        };
+        if let Some((_, open)) = button {
             painter.text(
                 opener.center(),
                 egui::Align2::CENTER_CENTER,
@@ -383,22 +424,37 @@ impl DiscCraftApp {
             Rect::from_min_size(pos2(opener.max.x + 2.0, rect.min.y), vec2(ICON_COLUMN, ROW));
         glyph(icon_rect, layer_icon(menu, row), color);
         let name = self.layer_name(menu, row);
-        let response = paint_name(ui, response, icon_rect.max.x, &name, color);
-
-        if !response.clicked() {
-            return None;
-        }
-        let at = response.interact_pointer_pos()?;
-        if eye.contains(at) {
-            return own.then_some(LayerClick::ToggleHidden(row));
-        }
-        if lock.contains(at) {
-            return own.then_some(LayerClick::ToggleLocked(row));
-        }
-        if let LayerRow::Button(index) = row
-            && opener.expand2(OPENER_SLACK).contains(at)
+        let response = paint_name(ui, response, icon_rect.max.x, &name, color).item(|| {
+            let level = usize::from(nest > 0.0) + usize::from(indent > nest);
+            let marks = joined(
+                if hidden { tl!("hidden") } else { "" },
+                if locked { tl!("locked") } else { "" },
+            );
+            Item::branch(
+                &name,
+                &marks,
+                selected,
+                (level, button.map(|(_, open)| open)),
+            )
+        });
+        keys.row(ui, &response, selected);
+        if let Some((index, open)) = button
+            && (folds(&response, open) || pressed_on(&response, opener.expand2(OPENER_SLACK)))
         {
             return Some(LayerClick::ToggleOpen(index));
+        }
+        let flip = |key: &str, part: Rect, name: &str, on: bool| {
+            let told = own && painted(ui, &response, key, part, || Item::mark(name, on));
+            told || pressed_on(&response, part)
+        };
+        if flip("eye", eye, tl!("hidden"), hidden) {
+            return own.then_some(LayerClick::ToggleHidden(row));
+        }
+        if flip("lock", lock, tl!("locked"), locked) {
+            return own.then_some(LayerClick::ToggleLocked(row));
+        }
+        if !response.clicked() {
+            return None;
         }
         let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
         Some(LayerClick::Select(row, add))
@@ -477,6 +533,66 @@ impl DiscCraftApp {
             LayerRow::Background => self.select(Selection::Menu(menu)),
         }
         self.show_panel(Panel::MenuViewer);
+    }
+
+    /// Shift with the keys of the rows (M6.1186): the buttons `others` and `index` of `menu` chosen, `index` the one
+    /// whose sheet shows, as a click on a button set's row shows the menu in the viewer.
+    fn choose_buttons(&mut self, menu: MenuId, mut others: Vec<usize>, index: usize) {
+        others.retain(|other| *other != index);
+        others.sort_unstable();
+        others.dedup();
+        others.push(index);
+        self.set_button_selection(menu, others);
+        self.show_panel(Panel::MenuViewer);
+    }
+
+    /// M6.1181: the texts, images, shapes and buttons of the menu in the viewer for assistive technology, the back ones
+    /// first (`to_screen`: where a place of the menu is). A press on one selects it, as a click in the viewer does; one
+    /// that is hidden is not there, and one that is locked is not selected.
+    pub(crate) fn tell_menu_objects(
+        &mut self,
+        ui: &Ui,
+        menu: &Menu,
+        canvas: &egui::Response,
+        to_screen: impl Fn(disccraft_project::Rect) -> Rect,
+    ) {
+        if !listens(ui.ctx()) {
+            return;
+        }
+        let graphics = self.graphic_rects(menu).into_iter().enumerate();
+        let texts = self.text_rects(menu).into_iter().enumerate();
+        let buttons = menu.buttons.iter().map(|button| button.rect).enumerate();
+        let objects = graphics
+            .map(|(index, rect)| (LayerRow::Graphic(index), rect))
+            .chain(texts.map(|(index, rect)| (LayerRow::Text(index), rect)))
+            .chain(buttons.map(|(index, rect)| (LayerRow::Button(index), rect)));
+        let mut pressed = None;
+        for (number, (row, rect)) in objects.enumerate() {
+            let (hidden, locked, _) = layer_state(menu, row);
+            if hidden {
+                continue;
+            }
+            let what = || {
+                let (name, kind) = match row {
+                    LayerRow::Button(index) => (
+                        menu.buttons.get(index).map_or_else(String::new, |button| {
+                            crate::flowchart::button_text(index, button)
+                        }),
+                        tl!("Button"),
+                    ),
+                    LayerRow::Text(_) => (self.layer_name(menu, row), tl!("Text")),
+                    _ => (self.layer_name(menu, row), ""),
+                };
+                let kind = joined(kind, if locked { tl!("locked") } else { "" });
+                Item::entry(&name, &kind, self.layer_selected(menu, row))
+            };
+            if painted(ui, canvas, number, to_screen(rect), what) && !locked {
+                pressed = Some(row);
+            }
+        }
+        if let Some(row) = pressed {
+            self.select_layer(menu.id, row, false);
+        }
     }
 
     /// Flips a layer's eye (`hidden`) or lock.
@@ -646,8 +762,12 @@ impl DiscCraftApp {
         own.extend((0..menu.texts.len()).rev().map(LayerRow::Text));
         own.extend((0..menu.graphics.len()).rev().map(LayerRow::Graphic));
         let mut own_click = None;
+        // M6.1186: the rows as drawn, for the keys.
+        let mut keys = crate::list_keys::Rows::new("psd_layers_rows");
+        let mut keyed: Vec<PsdKeyRow> = Vec::new();
         for row in own {
-            if let Some(click) = self.layer_row(ui, &menu, row, 0.0) {
+            keyed.push(PsdKeyRow::Own(row));
+            if let Some(click) = self.layer_row(ui, &mut keys, &menu, row, 0.0) {
                 own_click = Some(click);
             }
         }
@@ -675,14 +795,55 @@ impl DiscCraftApp {
                 Some((hidden, selected))
             });
             let shown = node.page == Some(viewed_page);
-            if let Some(click) =
-                self.psd_row(ui, (node, &row), open(&row.path, node), (state, shown))
-            {
+            // What a click on the row's name does.
+            let choice = match (node.button, node.page) {
+                (Some(button), _) => PsdClick::Button(button, false),
+                (None, Some(page)) => PsdClick::ShowPage(page),
+                (None, None) => psd_owning_button(tree, &row.path)
+                    .map_or(PsdClick::Menu, |button| PsdClick::Button(button, false)),
+            };
+            keyed.push(PsdKeyRow::Tree(choice, node.button));
+            if let Some(click) = self.psd_row(
+                ui,
+                &mut keys,
+                (node, &row),
+                open(&row.path, node),
+                (state, shown),
+            ) {
                 clicked = Some(match click {
                     PsdClick::Menu => psd_owning_button(tree, &row.path)
                         .map_or(PsdClick::Menu, |button| PsdClick::Button(button, false)),
                     other => other,
                 });
+            }
+        }
+        if let Some(pressed) = keys.pressed(ui.ctx(), true)
+            && let Some(row) = keyed.get(pressed.row())
+        {
+            use crate::list_keys::Pressed;
+            // A button set's button: the menu of its page and its number there.
+            let button_of = |row: &PsdKeyRow| match row {
+                PsdKeyRow::Own(LayerRow::Button(index)) => Some((viewed, *index)),
+                PsdKeyRow::Tree(_, Some((page, index))) => pages.get(page).map(|id| (*id, *index)),
+                _ => None,
+            };
+            let between = keyed.get(pressed.rows()).unwrap_or_default();
+            if matches!(pressed, Pressed::Span { .. })
+                && let Some((menu, others, index)) =
+                    span_buttons(between.iter().map(button_of), pressed)
+            {
+                self.choose_buttons(menu, others, index);
+                return;
+            }
+            match (pressed, row) {
+                (Pressed::Flip(_), PsdKeyRow::Own(row @ LayerRow::Button(_))) => {
+                    own_click = Some(LayerClick::Select(*row, true));
+                }
+                (Pressed::Flip(_), PsdKeyRow::Tree(_, Some(button))) => {
+                    clicked = Some(PsdClick::Button(*button, true));
+                }
+                (_, PsdKeyRow::Own(row)) => own_click = Some(LayerClick::Select(*row, false)),
+                (_, PsdKeyRow::Tree(choice, _)) => clicked = Some(choice.clone()),
             }
         }
         if let Some(click) = own_click {
@@ -737,12 +898,12 @@ impl DiscCraftApp {
     fn psd_row(
         &self,
         ui: &mut Ui,
+        keys: &mut crate::list_keys::Rows,
         (node, row): (&PsdTreeNode, &PsdRow),
         open: bool,
         (state, shown): (Option<(bool, bool)>, bool),
     ) -> Option<PsdClick> {
-        let width = ui.available_width().max(COLUMN * 6.0);
-        let (rect, response) = ui.allocate_exact_size(vec2(width, ROW), Sense::click());
+        let (rect, response) = row_space(ui, ("psd", &row.path));
         let visuals = ui.visuals().clone();
         let painter = ui.painter();
         let selected = state.is_some_and(|(_, selected)| selected);
@@ -818,16 +979,27 @@ impl DiscCraftApp {
             Rect::from_min_size(pos2(opener.max.x + 2.0, rect.min.y), vec2(ICON_COLUMN, ROW));
         glyph(icon_rect, icon, if node.visible { color } else { faint });
         let tint = if node.visible { color } else { faint };
-        let response = paint_name(ui, response, icon_rect.max.x, &node.name, tint);
+        let response = paint_name(ui, response, icon_rect.max.x, &node.name, tint).item(|| {
+            let marks = if hidden { tl!("hidden") } else { "" };
+            let chosen = selected || shown;
+            Item::branch(
+                &node.name,
+                marks,
+                chosen,
+                (row.depth, node.group.then_some(open)),
+            )
+        });
+        keys.row(ui, &response, selected || shown);
+        if node.group
+            && (folds(&response, open) || pressed_on(&response, opener.expand2(OPENER_SLACK)))
+        {
+            return Some(PsdClick::Toggle(row.path.clone()));
+        }
         if !response.clicked() {
             return None;
         }
-        let at = response.interact_pointer_pos()?;
-        if node.group && opener.expand2(OPENER_SLACK).contains(at) {
-            return Some(PsdClick::Toggle(row.path.clone()));
-        }
         if let Some(button) = node.button {
-            if eye.contains(at) {
+            if pressed_on(&response, eye) {
                 return Some(PsdClick::ButtonEye(button));
             }
             let add = ui.input(|i| i.modifiers.shift || i.modifiers.command);
@@ -838,6 +1010,52 @@ impl DiscCraftApp {
         }
         Some(PsdClick::Menu)
     }
+}
+
+/// A row of a PSD menu's Layers panel, for the keys (M6.1186): one of DiscCraft's own layers, or one of the PSD's
+/// with what a click on its name does and the button set it is.
+enum PsdKeyRow {
+    Own(LayerRow),
+    Tree(PsdClick, Option<(usize, usize)>),
+}
+
+/// Shift with the keys in the Layers panel (M6.1186): of the rows `between` that `pressed` spans (each its menu and
+/// button where it is a button's set), the button sets of the menu of the one nearest the row the keys went to, and
+/// that one. A layer that is not a button is not chosen with them; `None` when there is no button among them.
+fn span_buttons(
+    between: impl Iterator<Item = Option<(MenuId, usize)>>,
+    pressed: crate::list_keys::Pressed,
+) -> Option<(MenuId, Vec<usize>, usize)> {
+    let first = *pressed.rows().start();
+    let buttons: Vec<(usize, MenuId, usize)> = between
+        .enumerate()
+        .filter_map(|(at, button)| button.map(|(menu, index)| (first + at, menu, index)))
+        .collect();
+    let (_, menu, index) = buttons
+        .iter()
+        .min_by_key(|(at, ..)| at.abs_diff(pressed.row()))
+        .copied()?;
+    let others = buttons.iter().filter(|(_, other, _)| *other == menu);
+    Some((menu, others.map(|(.., index)| *index).collect(), index))
+}
+
+/// The room of a row of the Layers panel and what it takes, under an id of its own (`key`): the same whichever rows
+/// open or close above it, so that the keyboard stays on the row it chose when a page's group opens (M6.1186; a row
+/// took its id from its place before).
+fn row_space(ui: &mut Ui, key: impl std::hash::Hash + std::fmt::Debug) -> (Rect, egui::Response) {
+    let width = ui.available_width().max(COLUMN * 6.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, ROW), Sense::hover());
+    let id = egui::Id::unique("disccraft layers row").with(key);
+    (rect, ui.interact(rect, id, Sense::click()))
+}
+
+/// Whether a row was clicked on its part `part` (the eye, the lock, the opener). A row pressed with the keyboard or by
+/// assistive technology is pressed on its name: there is no pointer then (M6.1181: nothing came of such a press).
+fn pressed_on(response: &egui::Response, part: Rect) -> bool {
+    response.clicked()
+        && response
+            .interact_pointer_pos()
+            .is_some_and(|at| part.contains(at))
 }
 
 /// A layer's name in what its row (`response`) has left after `icon_end`: one too long for the panel is shortened as the
@@ -864,10 +1082,10 @@ fn paint_name(
     }
 }
 
-/// The layer tree of the PSD at `path`, kept for the last 16 files by their path, length and time (M6.620; before,
-/// each window kept its own, M10.47). Reading a PSD takes seconds on a busy machine (PhotoCraft starts some 30
-/// threads for each read, PhotoCraft#19880), and every new window, a project opened again or a test's, read it anew in
-/// its first pass. A file saved again (PhotoCraft's round trip) is read again.
+/// The layer tree of the PSD at `path`, kept for the last 16 files by their path, length and time (M6.620; before, each
+/// window kept its own, M10.47). Reading a large PSD takes seconds on a busy machine (a small one did too until M9.164,
+/// photocraft#19880), and every new window, a project opened again or a test's, read it anew in its first pass. A file
+/// saved again (PhotoCraft's round trip) is read again.
 pub(crate) fn kept_psd_tree(path: &str) -> Option<std::sync::Arc<Vec<PsdTreeNode>>> {
     type Kept = Vec<(
         (String, u64, Option<std::time::SystemTime>),

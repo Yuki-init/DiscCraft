@@ -640,7 +640,7 @@ impl DiscCraftApp {
                 .chapter_playlists
                 .get(&id)
                 .map(|item| item.name.clone()),
-            Selection::None | Selection::Asset(_) => None,
+            Selection::None | Selection::Asset(_) | Selection::Folder(_) => None,
         };
         if let Some(name) = name.filter(|name| !name.is_empty()) {
             ctx.copy_text(name);
@@ -666,7 +666,7 @@ impl DiscCraftApp {
                 .chapter_playlists
                 .contains_key(&id)
                 .then_some(("chapterPlaylist", id)),
-            Selection::None | Selection::Asset(_) => None,
+            Selection::None | Selection::Asset(_) | Selection::Folder(_) => None,
         }
     }
 
@@ -702,9 +702,9 @@ impl DiscCraftApp {
         asset: Option<disccraft_project::AssetId>,
         timeline: Option<TimelineId>,
     ) {
-        // Encore の並び: フォルダーが先頭。
+        // Encore の並び: フォルダーが先頭。From a folder's right-click into it, else where the chosen row is (M6.1197).
         if ui.menu_item(tl!("Folder")).clicked() {
-            self.create_folder(self.new_item_folder);
+            self.create_folder(self.new_item_folder.or(self.new_folder_place()));
         }
         if ui.menu_item(tl!("Menu")).clicked() {
             self.create_menu();
@@ -778,18 +778,7 @@ impl DiscCraftApp {
         if !crate::sandbox::allows("show a file in the file manager") {
             return;
         }
-        #[cfg(windows)]
-        let result = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
-            .spawn();
-        #[cfg(target_os = "macos")]
-        let result = std::process::Command::new("open")
-            .arg("-R")
-            .arg(path)
-            .spawn();
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let result = disccraft_platform::open_with_default_app(path.parent().unwrap_or(path));
-        if let Err(error) = result {
+        if let Err(error) = disccraft_platform::show_in_file_manager(path) {
             self.status = error.to_string();
         }
     }
@@ -876,7 +865,7 @@ pub(crate) fn selection_node(selection: Selection) -> Option<NodeId> {
         Selection::Slideshow(id) => Some(NodeId::Slideshow(id)),
         Selection::Playlist(id) => Some(NodeId::Playlist(id)),
         Selection::ChapterPlaylist(id) => Some(NodeId::ChapterPlaylist(id)),
-        Selection::Asset(_) | Selection::None => None,
+        Selection::Asset(_) | Selection::Folder(_) | Selection::None => None,
     }
 }
 

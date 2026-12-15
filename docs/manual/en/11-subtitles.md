@@ -38,17 +38,29 @@
   > - Image subtitles appear in the timeline by their file names, and the text cannot be edited.
   > - Moving and trimming work the same as for other subtitles.
 - Import a subtitle file as an asset, then drag it into the Timeline Viewer to create clips.
-- **Subtitles in the Video** (MKV subtitle tracks, MP4 / MOV text subtitles and VobSub): When you create a timeline
-  from such a video, the internal subtitles become subtitle tracks (up to 32). Those DiscCraft cannot read (the DVB
-  subtitles and teletext of a TV recording, the captions of a Japanese one, WebVTT and TTML in an MP4, closed captions in
-  a MOV) are left out, and the status bar names them.
+- **Subtitles in the Video** (MKV subtitle tracks, MP4 / MOV text subtitles and VobSub, the DVB subtitles and teletext of a
+  European TV recording, the captions of a Japanese one, the PGS of a clip copied out of a Blu-ray): When you create a
+  timeline from such a video, the internal subtitles become subtitle tracks (up to 32). Those DiscCraft cannot read
+  (WebVTT and TTML in an MP4, closed captions in a MOV, teletext in Arabic or Hebrew) are left out, and the status bar
+  names them.
 
   > **Details**
   >
   > - Text subtitles (SRT, ASS / SSA, MP4 / MOV text (tx3g)) are extracted as `.srt`, WebVTT as `.vtt`, Blu-ray PGS as `.sup`,
-  >   and DVD subtitles (VobSub) as `.idx` and `.sub`. They are placed in the `<Project Name>.subtitles` folder next to
+  >   and DVD subtitles (VobSub) as `.idx` and `.sub`. DVB subtitles are pictures too, and are extracted as `.sup`, with
+  >   the colors, the transparency, and the places they have on television. They are placed in the `<Project Name>.subtitles` folder next to
   >   the project (or a temporary folder if the project is not yet saved; saving moves them next to it), becoming regular
   >   subtitle assets that can be edited.
+  > - The captions of a Japanese TV recording (ARIB captions; South American broadcasts have the same) are text, extracted
+  >   as `.srt`. Those at the top or in the middle of the screen stay there; the colors and the readings (furigana) over
+  >   kanji are left out. Broadcasters send some characters, such as rare kanji and signs, as drawings, which do not say
+  >   what they are: 〓 stands for each, and the status bar says how many there are.
+  >   DVB subtitles and Japanese captions are read in an MKV that a recording was put into, too.
+  > - Teletext subtitles are text too, extracted as `.srt`: one track for each subtitle page, also those for the hard of
+  >   hearing. Their colors are left out. Some programs do not say which pages are subtitles: DiscCraft then looks for
+  >   pages that are sent as subtitles in parts of the recording.
+  > - A clip copied out of a Blu-ray (`.m2ts`) does not say which languages its subtitles are in: choose them on the
+  >   tracks. **File ▸ Import ▸ Blu-ray…** with the whole disc knows them.
   > - ASS decorations (color specifications, shapes) are removed, leaving the text and its nearest place.
   > - The language is taken from what is written in the file.
   > - A VobSub without a palette (such as an MKV made from a VOB alone) is extracted with a default palette that

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Packages the macOS build of DiscCraft (.github/workflows/release.yml runs it):
 #
-#   VERSION=0.1.0-alpha.6 BIN_DIR=dist packaging/macos/package.sh
+#   VERSION=0.1.0-alpha.6 BIN_DIR=dist LICENSES=target/licenses/THIRD-PARTY-LICENSES.txt packaging/macos/package.sh
 #
 # - BIN_DIR: where the universal (Apple silicon and Intel) disccraft and disccraft-cli are.
+# - LICENSES: the licenses of the crates in them (`cargo xtask licenses`), which goes beside NOTICE.
 # - OUT: where the packages go (default dist).
 #
 # Writes disccraft-$VERSION-macos-universal.dmg (DiscCraft.app, a link to Applications and the documents) and
@@ -11,7 +12,7 @@
 # developer certificate: the app is signed ad hoc, so macOS asks before it first opens it.
 set -euo pipefail
 
-: "${VERSION:?}" "${BIN_DIR:?}"
+: "${VERSION:?}" "${BIN_DIR:?}" "${LICENSES:?}"
 OUT="${OUT:-dist}"
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
@@ -19,7 +20,12 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
-docs=(README.md README.ja.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md)
+# documents <folder>: what both packages have beside the programs.
+documents() {
+  local doc
+  for doc in README.md README.ja.md LICENSE-MIT LICENSE-APACHE NOTICE ATTRIBUTION.md; do cp "$root/$doc" "$1/"; done
+  cp "$LICENSES" "$1/THIRD-PARTY-LICENSES.txt"
+}
 
 # The version macOS shows: the numbers in front of a pre-release ("0.1.0" of "0.1.0-alpha.6").
 short="${VERSION%%-*}"
@@ -37,7 +43,7 @@ codesign --verify --deep --strict "$app"
 
 # The disk image: the app, a link to Applications to drag it onto, the documents.
 ln -s /Applications "$work/dmg/Applications"
-for doc in "${docs[@]}"; do cp "$root/$doc" "$work/dmg/"; done
+documents "$work/dmg"
 hdiutil create -volname "DiscCraft $VERSION" -srcfolder "$work/dmg" -fs HFS+ -format UDZO -ov \
   "$OUT/disccraft-$VERSION-macos-universal.dmg"
 
@@ -46,6 +52,6 @@ cli="$work/disccraft-cli-$VERSION-macos-universal"
 mkdir -p "$cli"
 cp "$BIN_DIR/disccraft-cli" "$cli/"
 codesign --force --sign - "$cli/disccraft-cli"
-for doc in "${docs[@]}"; do cp "$root/$doc" "$cli/"; done
+documents "$cli"
 (cd "$work" && zip -r -y "$OUT/disccraft-cli-$VERSION-macos-universal.zip" "$(basename "$cli")")
 ls -l "$OUT"

@@ -6,7 +6,7 @@
 
 use disccraft_engine::Session;
 use disccraft_test_support::ffmpeg;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::process::Command;
 
 #[test]
@@ -302,6 +302,94 @@ fn a_files_stream_languages_become_its_tracks_languages() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// M6.1152: a video whose only sound does not decode (an old telephone's AMR) was an error of Project Check, and no disc
+/// could be made of it. Its title is silent: the timeline says what was left out, and so does Project Check, as a warning.
+/// Another video's sound behind it is heard at its place.
+#[test]
+fn a_video_whose_only_sound_does_not_decode_is_silent() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = disccraft_test_support::TempDir::new("sound-silent").unwrap();
+    let make = |name: &str, coding: &str| {
+        let path = dir.join(name);
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-nostdin", "-y", "-f", "lavfi"])
+            .args(["-i", "testsrc2=size=320x240:rate=30000/1001:duration=2"])
+            .args(["-f", "lavfi", "-i", "sine=440:sample_rate=48000:duration=2"])
+            .args(coding.split(' '))
+            .args(["-strict", "-2"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        made.success().then(|| path.to_string_lossy().into_owned())
+    };
+    let sounding = make("ac3.mkv", "-c:v mpeg2video -c:a ac3 -ac 2").unwrap();
+    for (name, coding, kind) in [
+        (
+            "amr.3gp",
+            "-c:v libx264 -c:a libopencore_amrnb -ar 8000 -ac 1",
+            "AMR",
+        ),
+        (
+            "thd.mkv",
+            "-c:v mpeg2video -c:a truehd -ac 2",
+            "Dolby TrueHD",
+        ),
+    ] {
+        let Some(video) = make(name, coding) else {
+            eprintln!("skipped {name}: an ffmpeg without its encoder");
+            continue;
+        };
+        let mut session = Session::new();
+        let mut run = |command: &str, parameters: Value| session.execute(command, &parameters);
+        let video = run("asset.import", json!({ "path": video })).unwrap()["asset"].clone();
+        let probe = run("asset.probe", json!({ "asset": video })).unwrap();
+        assert_eq!(probe["audio"], false, "{name}: {probe}");
+        let answer = run("timeline.create", json!({ "asset": video })).unwrap();
+        assert_eq!(answer["soundLeftOut"], json!([kind]), "{name}: {answer}");
+        let timeline = answer["timeline"].clone();
+
+        let check = run("project.check", json!({})).unwrap();
+        let problems = check["problems"].as_array().unwrap();
+        let errors = problems.iter().filter(|one| one["severity"] == "error");
+        assert_eq!(errors.count(), 0, "{name}: {check}");
+        let is_named = |one: &Value| {
+            one["code"] == "soundLeftOut" && one["message"].as_str().unwrap().contains(kind)
+        };
+        assert!(problems.iter().any(is_named), "{name}: {check}");
+
+        // What it is, is also said where that sound is asked for.
+        let track = json!({ "timeline": timeline, "asset": video });
+        let error = run("timeline.addAudioTrack", track).unwrap_err();
+        assert!(error.contains(kind), "{name}: {error}");
+
+        let other = run("asset.import", json!({ "path": sounding })).unwrap()["asset"].clone();
+        let of_title = |session: &Session, cache: &str| {
+            let cache = dir.join(format!("{name}-{cache}"));
+            let titles =
+                disccraft_dvd::load_title_streams(&session.project, &cache, &mut |_, _| {});
+            let title = titles.unwrap().remove(0);
+            (title.video.pictures.len(), title.audio.len())
+        };
+        assert_eq!(of_title(&session, "alone"), (60, 0), "{name}");
+        let answer = session
+            .execute(
+                "timeline.appendVideo",
+                &json!({ "timeline": timeline, "asset": other }),
+            )
+            .unwrap();
+        assert_eq!(answer["audioTrack"], 0, "{name}: {answer}");
+        let id = disccraft_project::TimelineId(timeline.as_u64().unwrap());
+        let tracks = &session.project.timeline(id).unwrap().audio;
+        assert_eq!(tracks.len(), 1, "{name}");
+        assert_eq!(Value::from(tracks[0].asset.0), other, "{name}");
+        assert!(tracks[0].start > 0, "{name}: beside its own picture");
+        assert_eq!(of_title(&session, "joined"), (120, 1), "{name}");
+    }
+}
+
 /// M6.962: sound DiscCraft has no decoder for stopped the build at the very end. It is refused where it is chosen, with
 /// what it is; a timeline made from a video takes the streams that decode and says what it left out, and so does Project
 /// Check. DTS is an audio track, as it was, and never beside other sound on one.
@@ -483,6 +571,7 @@ fn the_dts_of_a_video_gets_its_track() {
     let recorded = import("c.ts", &["ac3", "dca"]);
     let plain = import("d.mp4", &["ac3"]);
     let dts_only = import("e.mp4", &["dca"]);
+    let of_a_dvd = import("f.vob", &["dca", "ac3"]);
     let run = |session: &mut Session, command: &str, params: serde_json::Value| {
         let answer = session.execute(command, &params);
         answer.unwrap_or_else(|error| panic!("{command}: {error}"))
@@ -514,15 +603,14 @@ fn the_dts_of_a_video_gets_its_track() {
         .find(|problem| of_sound(problem["code"].as_str().unwrap()));
     assert!(of_sound.is_none(), "{check}");
 
-    // A transport stream's comes behind the sound that was listed before.
-    let answer = run(
-        &mut session,
-        "timeline.create",
-        json!({ "asset": recorded }),
-    );
-    let of_recorded = answer["timeline"].as_u64().unwrap();
-    assert_eq!(tracks(&session, of_recorded), [(0, 1), (1, 1)]);
-    assert_eq!(answer["soundAsItIs"], json!(["DTS"]), "{answer}");
+    // A transport stream's comes behind the sound that was listed before, and so does a DVD's (M6.1113: it was dropped).
+    let mut of_recorded = 0;
+    for asset in [of_a_dvd, recorded] {
+        let answer = run(&mut session, "timeline.create", json!({ "asset": asset }));
+        of_recorded = answer["timeline"].as_u64().unwrap();
+        assert_eq!(tracks(&session, of_recorded), [(0, 1), (1, 1)]);
+        assert_eq!(answer["soundAsItIs"], json!(["DTS"]), "{answer}");
+    }
 
     // A clip with other sound cannot go on: it is said, and the picture has joined.
     let answer = run(

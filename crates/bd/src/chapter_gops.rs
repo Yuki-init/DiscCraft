@@ -281,6 +281,7 @@ pub(crate) fn pictures_again(
     let pictures = disccraft_dvd::Encoded {
         from: Tick(encode.from.0.checked_add(from.0).ok_or_else(out_of_range)?),
         frames: u32::try_from(range.end.saturating_sub(range.start)).map_err(|_| out_of_range())?,
+        held: false,
     };
     let (es, index, scan) = cached_paths(
         title.cache_dir,

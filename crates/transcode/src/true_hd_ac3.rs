@@ -162,9 +162,11 @@ fn taken_out(path: &Path, pid: u16) -> Option<TakenOut> {
         if let Some(known) = told.and_then(|told| TakenOut::heard(&told, out.clone())) {
             return Some(known);
         }
-        let partial = out.with_extension("ac3.part");
+        let partial = disccraft_project::part_of(&out);
         let written = take_out(path, pid, &partial);
-        let Some(written) = written.filter(|_| fs::rename(&partial, &out).is_ok()) else {
+        let Some(written) =
+            written.filter(|_| disccraft_project::finish_file(&partial, &out).is_ok())
+        else {
             let _ = fs::remove_file(&partial);
             return None;
         };
@@ -243,8 +245,11 @@ fn take_out(path: &Path, pid: u16, out: &Path) -> Option<TakenOut> {
     })
 }
 
-/// The Dolby Digital on `pid` of the transport stream at `path`, each part of it where the stream has it.
-pub(crate) fn placed(path: &Path, pid: u16) -> Option<PlacedSound> {
+/// The Dolby Digital in the packets `id` of the transport stream at `path`, each part of it where the stream has it.
+pub(crate) fn placed(path: &Path, id: StreamId) -> Option<PlacedSound> {
+    let StreamId::Pid(pid) = id else {
+        return None;
+    };
     let taken = taken_out(path, pid)?;
     let media = crate::source::Source::open_audio(&taken.path).ok()?.media();
     PlacedSound::new(media, &taken.runs, taken.frames, taken.start())
@@ -281,7 +286,8 @@ pub fn ac3_inside(path: &Path, stream: usize) -> Option<Ac3Inside> {
         return None;
     }
     let before = crate::audio_stream_count(path).checked_sub(own.len())?;
-    let Some((pid, Carried::Ac3(sound))) = own.get(stream.checked_sub(before)?) else {
+    let Some((StreamId::Pid(pid), Carried::Ac3(sound))) = own.get(stream.checked_sub(before)?)
+    else {
         return None;
     };
     let taken = taken_out(path, *pid)?;

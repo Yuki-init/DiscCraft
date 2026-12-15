@@ -512,11 +512,15 @@ fn run_create(session: &mut Session, params: &Value) -> CommandResult {
     Ok(object(&[("menu", Value::from(id.0))]))
 }
 
+/// The loop of a background video whose length cannot be read.
+const UNKNOWN_LOOP_SECONDS: u32 = 10;
+
 fn run_set_background(session: &mut Session, params: &Value) -> CommandResult {
     let menu_id = MenuId(req_u64(params, "menu")?);
     let color = opt_str(params, "color")?;
     let asset = opt_u64(params, "asset")?;
-    // A video asset makes a motion menu: {"menu", "video": id, "seconds"?: 1..=30 (default 10)}. A menu made from a
+    // A video asset makes a motion menu: {"menu", "video": id, "seconds"?: 1..=30}; without seconds, as long as the video
+    // (M6.1145, as in Encore; 10 when its length cannot be read). A menu made from a
     // PSD keeps it over the video, which takes the place of its bottom layer (M6.402, as Encore does).
     let document = session
         .project
@@ -529,8 +533,12 @@ fn run_set_background(session: &mut Session, params: &Value) -> CommandResult {
         });
     let background = match opt_u64(params, "video")? {
         Some(video) if color.is_none() && asset.is_none() => {
-            let seconds = u32::try_from(opt_u64(params, "seconds")?.unwrap_or(10))
-                .map_err(|_| "parameter \"seconds\" is too large".to_string())?;
+            let seconds = match opt_u64(params, "seconds")? {
+                Some(seconds) => u32::try_from(seconds)
+                    .map_err(|_| "parameter \"seconds\" is too large".to_string())?,
+                None => disccraft_dvd::loop_seconds(&session.project, AssetId(video))
+                    .unwrap_or(UNKNOWN_LOOP_SECONDS),
+            };
             MenuBackground::Video {
                 asset: AssetId(video),
                 seconds,
@@ -2530,10 +2538,8 @@ fn run_apply_motion(session: &mut Session, params: &Value) -> CommandResult {
     if session.project.menu(menu_id).is_none() {
         return Err(format!("menu {} does not exist", menu_id.0));
     }
-    let probe = disccraft_transcode::probe_video(std::path::Path::new(&path))
+    let _ = disccraft_transcode::probe_video(std::path::Path::new(&path))
         .map_err(|error| error.to_string())?;
-    // Whole seconds, at least 1 and at most the longest loop; `as` saturates.
-    let seconds = (probe.seconds.round().max(1.0) as u32).clamp(1, 30);
     let asset = match session
         .project
         .assets
@@ -2546,6 +2552,8 @@ fn run_apply_motion(session: &mut Session, params: &Value) -> CommandResult {
             .add_asset(std::path::Path::new(&path))
             .map_err(|error| error.to_string())?,
     };
+    let seconds =
+        disccraft_dvd::loop_seconds(&session.project, asset).unwrap_or(UNKNOWN_LOOP_SECONDS);
     let Some(menu) = session.project.menu_mut(menu_id) else {
         return Err(format!("menu {} does not exist", menu_id.0));
     };

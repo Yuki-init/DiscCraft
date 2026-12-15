@@ -19,10 +19,12 @@ const PACKETS_SEEN: u64 = 4096;
 const SYNC: u8 = 0x47;
 /// The most bytes one table section holds (a 12-bit length).
 const MAX_SECTION: usize = 4096;
+/// The most programmes whose tables are looked for: no channel sends so many.
+const MAX_PROGRAMMES: usize = 64;
 
-/// The stream types of the first programme of the transport stream at `path` (0x01 / 0x02 MPEG video, 0x1B H.264,
-/// 0x80 LPCM, 0x81 AC-3, ...), in the order the table lists them; `None` for a file that is not a transport stream
-/// or whose tables are not in its first megabytes.
+/// The stream types of the programme that is taken of the transport stream at `path` ([`crate::programmes`]; 0x01 / 0x02
+/// MPEG video, 0x1B H.264, 0x80 LPCM, 0x81 AC-3, ...), in the order the table lists them; `None` for a file that is not a
+/// transport stream or whose tables are not in its first megabytes.
 #[must_use]
 pub fn ts_stream_types(path: &Path) -> Option<Vec<u8>> {
     static KNOWN: Answers<(), Option<Vec<u8>>> = Answers::new();
@@ -31,23 +33,17 @@ pub fn ts_stream_types(path: &Path) -> Option<Vec<u8>> {
         .flatten()
 }
 
-/// The bytes of the file `path` that are looked through for the tables; `None` when it cannot be read.
+/// The bytes of the file `path` that are looked through for the tables, with one programme's packets (M6.1151); `None` when it
+/// cannot be read.
 pub(crate) fn head_of(path: &Path) -> Option<Vec<u8>> {
-    let mut file = std::fs::File::open(path).ok()?;
     let mut head = Vec::new();
-    let _ = file
-        .by_ref()
-        .take(PACKETS_SEEN)
-        .read_to_end(&mut head)
-        .ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let _ = file.take(PACKETS_SEEN).read_to_end(&mut head).ok()?;
     // (Most files asked about are something else: the rest of the head is read of a transport stream only.)
-    if packet_layout(&head).is_some() {
-        let _ = file
-            .take(HEAD_BYTES - PACKETS_SEEN)
-            .read_to_end(&mut head)
-            .ok()?;
+    if packet_layout(&head).is_none() {
+        return Some(head);
     }
-    Some(head)
+    crate::programmes::head_of(path, HEAD_BYTES)
 }
 
 /// [`ts_stream_types`] of the bytes of a file's head.
@@ -147,25 +143,74 @@ pub(crate) fn programme(head: &[u8]) -> Option<((usize, usize), Vec<(u8, u16)>)>
 /// A stream as a programme map table lists it: its type, its PID and its descriptors.
 pub(crate) type MappedStream = (u8, u16, Vec<u8>);
 
-/// [`programme`] with what the table says of each stream.
-pub(crate) fn programme_map(head: &[u8]) -> Option<((usize, usize), Vec<MappedStream>)> {
+/// The table of programmes in a file's head: each one's number, and the PID of the table of its streams.
+pub(crate) fn programme_table(head: &[u8]) -> Option<((usize, usize), Vec<(u16, u16)>)> {
     let layout = packet_layout(head)?;
     let pat = section(packets(head, layout), 0)?;
     // The PAT's programmes: number (2), PID (2); number 0 is the network PID.
-    let entries = pat.get(8..pat.len().checked_sub(4)?)?;
-    let pmt_pid = entries
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .find_map(|&[a, b, c, d]| {
-            let number = u16::from_be_bytes([a, b]);
-            let pid = u16::from_be_bytes([c, d]) & 0x1FFF;
-            (number != 0).then_some(pid)
-        })?;
-    let pmt = section(packets(head, layout), pmt_pid)?;
-    if pmt.first() != Some(&0x02) {
-        return None;
-    }
+    let (entries, _) = pat.get(8..pat.len().checked_sub(4)?)?.as_chunks::<4>();
+    let listed = entries.iter().map(|&[a, b, c, d]| {
+        let number = u16::from_be_bytes([a, b]);
+        (number, u16::from_be_bytes([c, d]) & 0x1FFF)
+    });
+    let listed = listed.filter(|(number, _)| *number != 0);
+    Some((layout, listed.take(MAX_PROGRAMMES).collect()))
+}
+
+/// The programme map table on the PID `pid`; `None` when it is not in the head.
+fn map_on(head: &[u8], layout: (usize, usize), pid: u16) -> Option<Vec<u8>> {
+    section(packets(head, layout), pid).filter(|pmt| pmt.first() == Some(&0x02))
+}
+
+/// The packet layout of a file's head and the programme map table of its first programme: of those that are in it, for a
+/// recording of one programme may still have the list of all that its channel sends (M6.1127).
+fn map_table(head: &[u8]) -> Option<((usize, usize), Vec<u8>)> {
+    let (layout, listed) = programme_table(head)?;
+    let mut maps = listed.into_iter().map(|(_, pid)| pid);
+    let pmt = maps.find_map(|pid| map_on(head, layout, pid))?;
+    Some((layout, pmt))
+}
+
+/// The PID whose packets have the clock of a file's first programme (2.4.4.9), by the file's head (M6.1127).
+pub(crate) fn clock_pid(head: &[u8]) -> Option<u16> {
+    let (_, pmt) = map_table(head)?;
+    let &[high, low] = pmt.get(8..)?.first_chunk::<2>()?;
+    Some(u16::from_be_bytes([high, low]) & 0x1FFF)
+}
+
+/// The first time (90 kHz) of the clock that the packets of `pid` in `bytes`, laid out as `layout` says, have
+/// (2.4.3.4 and 2.4.3.5: the base of the programme clock reference), behind the number of its packet.
+pub(crate) fn first_clock(bytes: &[u8], layout: (usize, usize), pid: u16) -> Option<(usize, i64)> {
+    packets(bytes, layout)
+        .enumerate()
+        .find_map(|(number, packet)| {
+            let (&[SYNC, high, low, control, length, flags, a, b, c, d, e], _) =
+                packet.split_first_chunk::<11>()?
+            else {
+                return None;
+            };
+            let has_clock = control & 0x20 != 0 && length >= 7 && flags & 0x10 != 0;
+            let is_its = u16::from_be_bytes([high & 0x1F, low]) == pid;
+            let base = i64::from(u32::from_be_bytes([a, b, c, d])) << 1 | i64::from(e >> 7);
+            (has_clock && is_its).then_some((number, base))
+        })
+}
+
+/// [`programme`] with what the table says of each stream.
+pub(crate) fn programme_map(head: &[u8]) -> Option<((usize, usize), Vec<MappedStream>)> {
+    let (layout, pmt) = map_table(head)?;
+    Some((layout, mapped(&pmt)?))
+}
+
+/// M6.1151: the programmes whose streams a file's head tells, in the order of its table: each one's number and its streams.
+pub(crate) fn all_programmes(head: &[u8]) -> Option<Vec<(u16, Vec<MappedStream>)>> {
+    let (layout, listed) = programme_table(head)?;
+    let streams = |(number, pid)| Some((number, mapped(&map_on(head, layout, pid)?)?));
+    Some(listed.into_iter().filter_map(streams).collect())
+}
+
+/// The streams that a programme map table lists.
+fn mapped(pmt: &[u8]) -> Option<Vec<MappedStream>> {
     // After the fixed 12 bytes and the programme descriptors: stream type (1), PID (2), ES info length (2) and
     // its descriptors, up to the CRC.
     let info = usize::from(u16::from_be_bytes([*pmt.get(10)?, *pmt.get(11)?]) & 0x0FFF);
@@ -183,7 +228,7 @@ pub(crate) fn programme_map(head: &[u8]) -> Option<((usize, usize), Vec<MappedSt
         let descriptors = pmt.get(descriptors).unwrap_or_default().to_vec();
         streams.push((kind, pid, descriptors));
     }
-    Some((layout, streams))
+    Some(streams)
 }
 
 /// The first whole table section carried on `pid`: from the packet that starts it (after its pointer field), as long
@@ -281,6 +326,46 @@ mod tests {
             out.extend(raw);
         }
         out
+    }
+
+    /// M6.1127: the PID with the clock is in the table, and the first time on it is found, whatever others say.
+    #[test]
+    fn the_programmes_clock_is_read() {
+        let clock = |pid: u16, flags: u8, time: u64| {
+            let mut packet = packet(pid, &[]);
+            packet[3..6].copy_from_slice(&[0x30, 7, flags]);
+            // The base's 33 bits, six bits of nothing and nine of the rest.
+            packet[6..12].copy_from_slice(&((time << 15) | 0x7E05).to_be_bytes()[2..]);
+            packet
+        };
+        let late = (1 << 33) - 1;
+        let packets = [
+            clock(0x1012, 0x10, 5),
+            clock(0x1011, 0, 6),
+            clock(0x1011, 0x10, late),
+            clock(0x1011, 0x10, 8),
+        ]
+        .concat();
+        let found = super::first_clock(&packets, (0, 188), 0x1011);
+        assert_eq!(found, Some((2, (1 << 33) - 1)));
+        assert_eq!(super::first_clock(&packets[..400], (0, 188), 0x1011), None);
+        let head = stream(&[(0x02, 0x1011)], 0);
+        assert_eq!(super::clock_pid(&head), Some(0x1001));
+        assert_eq!(super::clock_pid(b"not a TS"), None);
+    }
+
+    /// M6.1127: a recording of one programme that still lists its channel's others has that one's streams.
+    #[test]
+    fn the_programme_that_is_there_is_read() {
+        let whole = stream(&[(0x1B, 0x1011)], 0);
+        // The network's table, a programme that is not there, the one that is.
+        let programmes = [0, 0, 0xE0, 0x10, 0, 7, 0xE2, 0x00, 0, 1, 0xE1, 0x00];
+        let pat = table(0x00, &[&[0, 1, 0xC1, 0, 0][..], &programmes].concat());
+        let recording = [&packet(0, &pat), &whole[188..]].concat();
+        assert_eq!(super::stream_types(&recording), Some(vec![0x1B]));
+        // (Without any of them, there is nothing to read.)
+        let other = [&packet(0, &pat)[..], &whole[188 * 2..], &whole[188 * 2..]].concat();
+        assert_eq!(super::stream_types(&other), None);
     }
 
     #[test]
