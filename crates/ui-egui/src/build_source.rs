@@ -179,7 +179,7 @@ mod tests {
         let image = dir.path().join("copy.iso");
         app.build_path = image.display().to_string();
         app.request_build();
-        assert!(!app.build_prompt, "the project is not checked");
+        assert!(app.build_prompt.is_none(), "the project is not checked");
         wait_for_build(&mut app);
         let report = app.last_build.clone().ok_or_else(|| app.status.clone())?;
         assert_eq!(report.output, image);

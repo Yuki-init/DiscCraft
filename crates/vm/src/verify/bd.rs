@@ -21,7 +21,7 @@ use crate::bd::{BdMenu, clip_menu};
 use crate::files::DiscFiles;
 
 /// The largest navigation file read (index, movie objects, a playlist, clip information).
-const NAV_LIMIT: u64 = 16 * 1024 * 1024;
+pub(super) const NAV_LIMIT: u64 = 16 * 1024 * 1024;
 /// A source packet of a stream file.
 const SOURCE_PACKET: u64 = 192;
 /// An aligned unit: 32 source packets.

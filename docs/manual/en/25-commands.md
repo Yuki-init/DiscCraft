@@ -25,9 +25,9 @@ prints, made from DiscCraft's commands.
 - `file.open` — Open Project (File); Ctrl+O (Mac: ⌘O); not undoable  
   `{"path": string, "discardChanges"?: bool (in the open window: lose its unsaved changes)}`
 - `file.save` — Save (File); Ctrl+S (Mac: ⌘S); not undoable  
-  `{"path"?: string} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}`
+  `{"path"?: string, "moveCache"?: bool (false: the transcodes beside the old project file stay there)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}`
 - `file.saveAs` — Save As (File); Ctrl+Shift+S (Mac: ⇧⌘S); not undoable  
-  `{"path": string} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}`
+  `{"path": string, "moveCache"?: bool (false: the transcodes beside the old project file stay there)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}`
 
 ## 25.2 The Project panel and checking (`project`)
 
@@ -62,7 +62,7 @@ prints, made from DiscCraft's commands.
 ## 25.4 Assets (`asset`)
 
 - `asset.import` — Import Asset (Assets)  
-  `{"path": string}`
+  `{"path": string} → {"asset": id, "programs"?: [{"name", "count"}] (a transport stream of several programs: the one with the largest picture is used)}`
 - `asset.setPath` — Replace Asset File (Assets)  
   `{"asset": id, "path": "file", "others": bool (also finds the project's other missing files, where they stood beside the old one)}`
 - `asset.list` — List Assets (Assets); not undoable  
@@ -102,14 +102,14 @@ prints, made from DiscCraft's commands.
 - `asset.frame` — Get Asset Frame (Assets); not undoable  
   `{"asset": id, "seconds": f64, "bright"?: bool, "poster"?: bool, "bars"?: bool, "width"?: n, "height"?: n (the frame to fit it in, with bands), "wait"?: bool (default true; false: when not open yet, opens it in the background and returns {"pending": true})}`
 - `asset.transcodeStatus` — Asset Transcode Status (Assets); not undoable  
-  `{"output"?: "folder" | "iso" | "ddp", "path"?: string}`
+  `{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)}`
 
 ## 25.5 Timelines (`timeline`)
 
 - `timeline.import` — Import as Timeline (File ▸ Import)  
-  `{"paths": [string]} → {"assets": [id], "timelines": [id], "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives)}`
+  `{"paths": [string]} → {"assets": [id], "timelines": [id], "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives), "programs"? (as asset.import gives)}`
 - `timeline.create` — Create Timeline (Timeline)  
-  `{"asset"?: id (left out: an empty timeline), "name"?: string} → {"timeline", "soundLeftOut"?: [string] (sound of the video that no disc takes and DiscCraft cannot decode, such as Dolby TrueHD: it has no track), "soundAsItIs"?: [string] (DTS: its track goes on the disc as it is and is not heard before), "subtitlesLeftOut"?: [{"format", "language", "why"}] (subtitle tracks of the video that the timeline did not get: "format" for one that is not read, such as DVB or ARIB, "nothing" for an empty or damaged one, "full" past 32)}`
+  `{"asset"?: id (left out: an empty timeline), "name"?: string} → {"timeline", "soundLeftOut"?: [string] (sound of the video that no disc takes and DiscCraft cannot decode, such as Dolby TrueHD: it has no track), "soundAsItIs"?: [string] (DTS: its track goes on the disc as it is and is not heard before), "subtitlesLeftOut"?: [{"format", "language", "why"}] (subtitle tracks of the video that the timeline did not get: "format" for one that is not read, such as WebVTT in an MP4, "nothing" for an empty or damaged one, "full" past 32), "unreadCharacters"?: number (characters of its subtitles that have no text, such as those a Japanese broadcaster sends as drawings: each is written as 〓)}`
 - `timeline.addChapter` — Add Chapter (Timeline); C  
   `{"timeline": id, "timecode"?: "HH:MM:SS;FF", "time"?: ticks, "name"?: string}`
 - `timeline.appendVideo` — Add Video Clip (Timeline)  
@@ -151,7 +151,7 @@ prints, made from DiscCraft's commands.
 - `timeline.importSourceChapters` — Source Chapters to Chapter Points (Timeline)  
   `{"timeline": id, "replace"?: bool (replaces the chapter points there are)} → {"added", "skipped"} (the chapters in an mkv or mp4)`
 - `timeline.importSourceSubtitles` — Subtitles in the Video to Subtitle Tracks (Timeline)  
-  `{"timeline": id} → {"added", "extended", "there", "skipped", "subtitlesLeftOut"? (as timeline.create gives)} (the subtitles in the files of all the clips: an mkv's, and an mp4 / mov's text and VobSub tracks, are taken out to .srt / .sup / .idx in '<project>.subtitles' and added as subtitle tracks, one for each language; a track that has some of them from before is extended, and one that has them all is left as it is (there); a DVD draws PGS in its four colours, a Blu-ray makes VobSub PGS)`
+  `{"timeline": id} → {"added", "extended", "there", "skipped", "subtitlesLeftOut"?, "unreadCharacters"? (as timeline.create gives)} (the subtitles in the files of all the clips: an mkv's, an mp4 / mov's text and VobSub tracks, a television recording's DVB subtitles, teletext and ARIB captions, and a Blu-ray clip's PGS, are taken out to .srt / .sup / .idx in '<project>.subtitles' and added as subtitle tracks, one for each language; a track that has some of them from before is extended, and one that has them all is left as it is (there); a DVD draws PGS in its four colours, a Blu-ray makes VobSub PGS)`
 - `timeline.importFilmCraftMarkers` — FilmCraft Markers to Chapters (Timeline)  
   `{"timeline": id, "path": string (.fcproj), "sequence"?: string, "all"?: bool}`
 - `timeline.setSubtitleColors` — Set Timeline Color Set (Timeline)  
@@ -586,7 +586,7 @@ prints, made from DiscCraft's commands.
 ## 25.20 The Project Preview (`preview`)
 
 - `preview.open` — Open Preview (Preview); not undoable  
-  `{"path"?: "a built disc: its VIDEO_TS folder, the folder holding BDMV, a disc image (.iso) or a DDP image's folder, read in place (without it, from the project without building)", "menu"?: the VMGM's PGCN, "button"?: n (with menu, the button selected; from 1), "title"?: n, "chapter"?: n, "parentalLevel"?: 1..8 (the player's parental level; a built Blu-ray reads it as an age in PSR13), "audioLanguage"?: "en" and so on (a built Blu-ray: the player's audio language), "subtitleLanguage"?: the same for subtitles, "country"?: "JP" and so on (the player's country, ISO 3166, which picks a DVD parental block's version; default US)}`
+  `{"path"?: "a built disc: its VIDEO_TS folder, the folder holding BDMV, a disc image (.iso) or a DDP image's folder, read in place (without it, from the project without building)", "menu"?: the VMGM's PGCN, "button"?: n (with menu, the button selected; from 1), "title"?: n, "chapter"?: n, "from"?: {"menu"|"timeline"|"slideshow"|"chapterPlaylist": id} (an item of the project, in place of menu and title, also one that is left off the disc), "parentalLevel"?: 1..8 (the player's parental level; a built Blu-ray reads it as an age in PSR13), "audioLanguage"?: "en" and so on (a built Blu-ray: the player's audio language), "subtitleLanguage"?: the same for subtitles, "country"?: "JP" and so on (the player's country, ISO 3166, which picks a DVD parental block's version; default US)}`
 - `preview.key` — Remote Control Key (Preview); not undoable  
   `{"key": "up"|"down"|"left"|"right"|"enter"|"finish"|"menu"|"title"|"next"|"previous"|"1" to "9" (the menu's button of that number, pressed)}`
 - `preview.chapter` — Go to Chapter (Preview); not undoable  
@@ -601,8 +601,8 @@ prints, made from DiscCraft's commands.
 ## 25.21 Building (`build`)
 
 - `build.start` — Build (File); not undoable  
-  `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "audioLanguage"?: "ja"}`
+  `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja"}`
 - `build.transcode` — Transcode Now (File ▸ Transcode); not undoable  
-  `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "asset"?: id (only the timelines that use that asset; without it, the whole project)}`
+  `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (as build.start's), "asset"?: id (only the timelines that use that asset; without it, the whole project)}`
 - `build.revert` — Revert to Original (File ▸ Transcode); not undoable  
-  `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "asset": id} → {"removed": the number of files removed}`
+  `{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (as build.start's), "asset": id} → {"removed": the number of files removed}`

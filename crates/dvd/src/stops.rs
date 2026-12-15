@@ -3,9 +3,13 @@
 //! many titles, is [`Project::check`]'s.)
 
 mod files;
+mod left_off;
 mod rate;
 mod room;
 pub use files::sound_left_out;
+pub use left_off::{
+    Fault, LeftOff, certain_stops, left_off, of_the_disc, undecodable_message, without,
+};
 pub use rate::barely_sent;
 pub(crate) use rate::sized_pictures;
 
@@ -27,7 +31,7 @@ pub struct BuildStop {
 }
 
 /// What a [`BuildStop`] is about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StopItem {
     /// The whole disc.
     Disc,
@@ -56,18 +60,38 @@ impl BuildStop {
 
     /// The problem as a build that refuses it says it: the item by its name.
     fn named(&self, project: &Project) -> String {
-        let name = match self.item {
-            StopItem::Disc => return self.text.clone(),
-            StopItem::Timeline(id) => project.timelines.get(&id).map(|found| &found.name),
-            StopItem::Slideshow(id) => project.slideshows.get(&id).map(|found| &found.name),
-            StopItem::Menu(id) => project.menus.get(&id).map(|found| &found.name),
-            StopItem::Asset(id) => project.assets.get(&id).map(|found| &found.name),
-        };
-        format!(
-            "\"{}\" {}",
-            name.map_or("", |name| name.as_str()),
-            self.text
-        )
+        match self.item {
+            StopItem::Disc => self.text.clone(),
+            item => format!(
+                "\"{}\" {}",
+                item.name(project).unwrap_or_default(),
+                self.text
+            ),
+        }
+    }
+}
+
+impl StopItem {
+    /// The item's name in `project` (the disc has none).
+    #[must_use]
+    pub fn name(self, project: &Project) -> Option<&str> {
+        match self {
+            Self::Disc => None,
+            Self::Timeline(id) => project.timelines.get(&id).map(|found| found.name.as_str()),
+            Self::Slideshow(id) => project.slideshows.get(&id).map(|found| found.name.as_str()),
+            Self::Menu(id) => project.menus.get(&id).map(|found| found.name.as_str()),
+            Self::Asset(id) => project.assets.get(&id).map(|found| found.name.as_str()),
+        }
+    }
+}
+
+/// A message of the project's check with its item's name in place of the number: `"Extras" has overlapping buttons` for
+/// `menu 5 has overlapping buttons` (M6.1146).
+pub(crate) fn with_its_name(project: &Project, message: &str) -> String {
+    let (item, rest) = left_off::subject(project, message);
+    match item.name(project) {
+        Some(name) => format!("\"{name}\" {rest}"),
+        None => message.to_owned(),
     }
 }
 
@@ -103,11 +127,13 @@ pub fn build_stops(project: &Project) -> Vec<BuildStop> {
         let length = timeline_frames(project, timeline).filter(|frames| *frames > 0);
         if let Some(length) = length {
             past_the_end(project, timeline, length, &mut stops);
+            sound_past_the_end(project, timeline, length, &mut stops);
         }
         files::parts_of_dts(project, timeline, &mut stops);
         files::flac_not_lpcm(project, timeline, &mut stops);
         if project.settings.kind == DiscKind::Dvd {
-            shared_gops(project, timeline, length, &mut stops);
+            let shared = shared_gops(project, timeline, length);
+            stops.extend(shared.into_iter().filter(|stop| stop.code == SHARED));
         }
         // (An HD Blu-ray converts a clip that starts elsewhere.)
         if !project.settings.bd_encodes_titles() {
@@ -194,43 +220,86 @@ fn past_the_end(project: &Project, timeline: &Timeline, length: i64, stops: &mut
     }
 }
 
-/// The chapters of a DVD's `timeline` that would start at the same picture as the one before: a chapter starts a cell
-/// at the GOP shown nearest its time, and video that goes on the disc as it is has the GOPs it has. (Video that is
-/// converted gets one at every chapter, and so does the black between clips.)
-fn shared_gops(
+/// M6.1161: with Reject Blu-ray Audio Truncation, the audio tracks of `timeline` that go on after its `length` frames: an
+/// HD title is as long as its video. (It was found when the clip was written, after every conversion.)
+fn sound_past_the_end(
     project: &Project,
     timeline: &Timeline,
-    length: Option<i64>,
+    length: i64,
     stops: &mut Vec<BuildStop>,
 ) {
+    let settings = &project.settings;
+    let hd = settings.kind == DiscKind::BluRay && settings.bd_video.hd().is_some();
+    if !(hd && settings.bd_reject_audio_tail) {
+        return;
+    }
+    let end = settings.frame_rate().tick_of(length);
+    let tracks = prepare::tracks_past(project, timeline, end.seconds());
+    stops.extend(tracks.into_iter().map(|track| BuildStop {
+        code: "soundPastEnd",
+        item: StopItem::Timeline(timeline.id),
+        text: format!(
+            "audio track {track} goes on past the end of the video ({}), and Reject Blu-ray Audio Truncation is on: trim its end or turn the option off",
+            format_time(end, settings)
+        ),
+    }));
+}
+
+/// The code of chapters in one GOP where the video has no GOP for every chapter ([`shared_gops`]).
+const SHARED: &str = "chaptersShareGop";
+
+/// The chapters of a DVD's `timeline` that would start at the same picture as the one before: a chapter starts a cell
+/// at the GOP shown nearest its time, and video that goes on the disc as it is has the GOPs it has. (Video that is
+/// converted gets one at every chapter, and so does the black between clips.) They stop the build when there are more
+/// chapters than GOPs ([`SHARED`]); else each gets one, the one beside it at times (`chapterMoved`, M6.1117).
+fn shared_gops(project: &Project, timeline: &Timeline, length: Option<i64>) -> Vec<BuildStop> {
     // (The files are read for their GOPs only when there are chapters to place.)
     if timeline.chapters.len() < 2 {
-        return;
+        return Vec::new();
     }
     let Some(gops) = timeline_gops(project, timeline) else {
-        return;
+        return Vec::new();
     };
     let rate = project.settings.frame_rate();
-    let inside = |time: Tick| length.is_none_or(|length| rate.frame_at(time) < length);
+    let inside = |time: &Tick| length.is_none_or(|length| rate.frame_at(*time) < length);
     let chapters = timeline.chapters.iter().map(|chapter| chapter.time);
-    for number in gops_taken_twice(chapters.filter(|time| inside(*time)), &gops) {
-        let time = |number: usize| {
-            let chapter = timeline.chapters.get(number.saturating_sub(1));
-            chapter.map_or_else(String::new, |found| {
-                format_time(found.time, &project.settings)
-            })
-        };
-        stops.push(BuildStop {
-            code: "chaptersShareGop",
-            item: StopItem::Timeline(timeline.id),
-            text: format!(
-                "chapters {} and {number} ({} and {}) fall in the same GOP of the video, which goes on the disc as it is",
-                number - 1,
-                time(number - 1),
-                time(number)
-            ),
-        });
+    let chapters: Vec<Tick> = chapters.filter(inside).collect();
+    let (code, then) = if chapters.len() > gops.len() {
+        (SHARED, "")
+    } else {
+        ("chapterMoved", ": one starts at the GOP beside it")
+    };
+    let time = |number: usize| {
+        let chapter = chapters.get(number.saturating_sub(1));
+        chapter.map_or_else(String::new, |time| format_time(*time, &project.settings))
+    };
+    let stop = |number: usize| BuildStop {
+        code,
+        item: StopItem::Timeline(timeline.id),
+        text: format!(
+            "chapters {} and {number} ({} and {}) fall in the same GOP of the video, which goes on the disc as it is{then}",
+            number - 1,
+            time(number - 1),
+            time(number)
+        ),
+    };
+    let twice = gops_taken_twice(chapters.iter().copied(), &gops);
+    twice.into_iter().map(stop).collect()
+}
+
+/// M6.1117: the chapters of a DVD's timelines that do not start where they are set, as another one takes that GOP of a
+/// video that goes on the disc as it is. (Encore puts a chapter at the next GOP then, and Check Project says so.)
+#[must_use]
+pub fn chapters_moved(project: &Project) -> Vec<BuildStop> {
+    if project.settings.kind != DiscKind::Dvd {
+        return Vec::new();
     }
+    let timelines = project.timelines.values();
+    let shared = timelines.flat_map(|timeline| {
+        let length = timeline_frames(project, timeline).filter(|frames| *frames > 0);
+        shared_gops(project, timeline, length)
+    });
+    shared.filter(|stop| stop.code != SHARED).collect()
 }
 
 /// The clips of `timeline` that go on the disc as they are and are trimmed to a frame no GOP of theirs starts on: the
@@ -253,12 +322,17 @@ fn trims_in_gops(project: &Project, timeline: &Timeline, stops: &mut Vec<BuildSt
             let (at, frame) = (0_usize..)
                 .zip(&gops.starts)
                 .min_by_key(|(_, frame)| (*frame - start).abs())?;
+            // (M6.1122: in those that are converted one starts wherever the clip is cut.)
+            let anew = prepare::frames_anew(project, &media);
+            let in_anew = anew.binary_search(&start).is_ok();
             let end = trim.end.map(i64::from);
-            let ends = end.is_none_or(|end| end >= gops.frames || gops.starts.contains(&end));
-            if !gops.film && (*frame != start || !ends) {
+            let ends = end.is_none_or(|end| {
+                end >= gops.frames || gops.starts.contains(&end) || anew.binary_search(&end).is_ok()
+            });
+            if !gops.film && ((*frame != start && !in_anew) || !ends) {
                 return Some("is trimmed to a frame that starts no GOP of its video");
             }
-            let first = index == 0 && trim.start > 0 && timeline.video_gap(index) == 0;
+            let first = index == 0 && trim.start > 0 && timeline.video_gap(index) == 0 && !in_anew;
             let offsets = gops.offsets.first().zip(gops.offsets.get(at));
             let (head, offset) = offsets.filter(|_| first)?;
             (prepare::starts_a_title(&media, *head, *offset) == Some(false))
@@ -302,6 +376,14 @@ fn gops_taken_twice(times: impl Iterator<Item = Tick>, gops: &[f64]) -> Vec<usiz
     found
 }
 
+/// Whether a clip of `timeline` goes on the disc as it is, with the GOPs it has ([`timeline_gops`]).
+pub(crate) fn has_gops_of_its_own(project: &Project, timeline: &Timeline) -> bool {
+    timeline.videos().iter().any(|video| {
+        let asset = project.assets.get(video);
+        asset.is_some_and(|asset| prepare::passes_through(project, &asset.media_file()))
+    })
+}
+
 /// When the GOPs of `timeline`'s video start on the disc (seconds, in order), when a clip of it goes there as it is;
 /// `None` when none does, or the files do not tell.
 fn timeline_gops(project: &Project, timeline: &Timeline) -> Option<Vec<f64>> {
@@ -338,9 +420,11 @@ fn timeline_gops(project: &Project, timeline: &Timeline) -> Option<Vec<f64>> {
         // Half a frame: the files' times and the timeline's are rounded each its own way.
         let half = seconds(1) / 2.0;
         let gops = file_gops(path, project.settings.standard)?;
+        let anew = prepare::frames_anew(project, path);
         starts.extend(
             gops.starts
                 .iter()
+                .chain(&anew)
                 .map(|gop| seconds(gop.saturating_sub(i64::from(trim.start))) + begin)
                 .filter(|gop| *gop > begin + half && *gop < end - half),
         );
@@ -358,7 +442,7 @@ fn timeline_gops(project: &Project, timeline: &Timeline) -> Option<Vec<f64>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{StopItem, build_stops, gops_taken_twice, refusal};
+    use super::{StopItem, build_stops, chapters_moved, gops_taken_twice, refusal};
     use disccraft_mpeg2venc::encoder::{Encoder, EncoderConfig, Format};
     use disccraft_project::{
         AssetId, AudioTrack, ClipTrim, DiscKind, Link, MenuBackground, Project, Tick, TimelineId,
@@ -534,17 +618,35 @@ mod tests {
         ];
         found.video_gaps = vec![0, 8];
         set_chapters(&mut project, timeline, &[0, 15, 30, 33, 38, 53, 80, 97])?;
-        assert_eq!(codes(&project), ["chaptersShareGop"; 1]);
+        let moved = |project: &Project| -> Vec<String> {
+            let moved = chapters_moved(project).into_iter();
+            moved.map(|stop| stop.text).collect()
+        };
+        // (M6.1117: the last of them at the GOP before; the build stopped.)
+        let [message] = &moved(&project)[..] else {
+            return Err("chapter 8 alone".into());
+        };
+        assert!(message.contains("chapters 7 and 8"), "{message}");
+        assert_eq!(refusal(&project), None);
         set_chapters(&mut project, timeline, &[0, 15, 30, 33, 38, 53, 70, 97])?;
+        assert!(moved(&project).is_empty());
         assert_eq!(refusal(&project), None);
         // Two in the black, which has a GOP at each; two in one GOP of the second clip.
         set_chapters(&mut project, timeline, &[0, 31, 32, 54, 57])?;
-        let message = refusal(&project).ok_or("nothing")?;
+        let [message] = &moved(&project)[..] else {
+            return Err("chapter 5 alone".into());
+        };
         assert!(message.contains("chapters 4 and 5"), "{message}");
+        // More than there are GOPs: no place for each.
+        set_chapters(&mut project, timeline, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])?;
+        let message = refusal(&project).ok_or("nothing")?;
+        assert!(message.contains("chapters 9 and 10"), "{message}");
+        assert!(moved(&project).is_empty());
         // Converted, each chapter has its own.
         let found = project.assets.get_mut(&asset).ok_or("no asset")?;
         found.transcode_kbps = Some(5000);
         assert_eq!(refusal(&project), None);
+        assert!(moved(&project).is_empty());
         Ok(())
     }
 

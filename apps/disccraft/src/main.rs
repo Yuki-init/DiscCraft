@@ -9,7 +9,8 @@
 )]
 
 use disccraft_ui_egui::{
-    DiscCraftApp, apply_theme, enable_media_cache, framework, install_crash_log, install_fonts,
+    DiscCraftApp, ResetQuestion, apply_theme, enable_media_cache, framework, install_crash_log,
+    install_fonts,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -21,7 +22,11 @@ use std::process::ExitCode;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 struct AppWrapper {
-    app: DiscCraftApp,
+    /// DiscCraft, once it has started.
+    app: Option<DiscCraftApp>,
+    /// M6.1198: Ctrl and Shift were held as DiscCraft started: the question whether to reset the preferences, with the
+    /// launch it holds back until it is answered (and then whether they were reset).
+    asking: Option<(ResetQuestion, Launch, Option<bool>)>,
 }
 
 impl AppWrapper {
@@ -30,45 +35,95 @@ impl AppWrapper {
         framework::install(&cc.egui_ctx);
         install_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx);
-
-        enable_media_cache();
-        let mut app = DiscCraftApp::new(&cc.egui_ctx);
-        // M9.72: a project double-clicked while this DiscCraft runs comes here instead of to a second window.
-        app.serve_later_launches(&cc.egui_ctx);
-        // On macOS the menus go to the system's menu bar (nothing happens elsewhere).
-        app.install_native_menu(&cc.egui_ctx);
-
-        if let Some(path) = launch.path {
-            app.open_or_tell(&path);
+        // M6.1194: Ctrl and Shift held while DiscCraft starts (until its window opens) reset the preferences, as
+        // Encore's do. M6.1198: after a question, before DiscCraft starts and reads them (on Windows Ctrl+Shift with a
+        // click on the icon in the taskbar or Start runs a program as administrator). A launch that handed its project
+        // to a running DiscCraft ended before.
+        if let Some(question) = ResetQuestion::if_held() {
+            return Self {
+                app: None,
+                asking: Some((question, launch, None)),
+            };
         }
-        // M6.968: what a DiscCraft that crashed left in the temporary folder.
-        app.clean_up_left_files();
-        // M9.74: the control channel, only when it was asked for (`--control <PORT>`, with DISCCRAFT_CONTROL_TOKEN).
-        if let Some(port) = launch.control
-            && let Err(error) = app.start_control(&cc.egui_ctx, port)
-        {
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "DiscCraft: no control channel: {error}");
+        Self {
+            app: Some(start(&cc.egui_ctx, launch, false)),
+            asking: None,
         }
-
-        Self { app }
     }
+}
+
+/// DiscCraft starts in the window of `ctx` with `launch`; `reset`: the preferences were just reset (M6.1198: the
+/// language and the theme are read again, and the status bar says so).
+fn start(ctx: &eframe::egui::Context, launch: Launch, reset: bool) -> DiscCraftApp {
+    if reset {
+        install_fonts(ctx);
+        apply_theme(ctx);
+    }
+    enable_media_cache();
+    let mut app = DiscCraftApp::new(ctx);
+    if reset {
+        app.tell_preferences_reset();
+    }
+    // M9.72: a project double-clicked while this DiscCraft runs comes here instead of to a second window.
+    app.serve_later_launches(ctx);
+    // On macOS the menus go to the system's menu bar (nothing happens elsewhere).
+    app.install_native_menu(ctx);
+
+    if let Some(path) = launch.path {
+        app.open_or_tell(&path);
+    }
+    // M6.968: what a DiscCraft that crashed left in the temporary folder.
+    app.clean_up_left_files();
+    // M9.74: the control channel, only when it was asked for (`--control <PORT>`, with DISCCRAFT_CONTROL_TOKEN).
+    if let Some(port) = launch.control
+        && let Err(error) = app.start_control(ctx, port)
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "DiscCraft: no control channel: {error}");
+    }
+    app
 }
 
 impl eframe::App for AppWrapper {
     fn logic(&mut self, ctx: &eframe::egui::Context, _frame: &mut eframe::Frame) {
+        // M6.1198: the question answered, DiscCraft starts.
+        if self
+            .asking
+            .as_ref()
+            .is_some_and(|(_, _, answer)| answer.is_some())
+            && let Some((_, launch, Some(reset))) = self.asking.take()
+        {
+            self.app = Some(start(ctx, launch, reset));
+            ctx.request_repaint();
+        }
+        let Some(app) = self.app.as_mut() else {
+            // While the question is asked, the window's close closes it: nothing has started, nothing is reset.
+            if let Some((question, _, _)) = &self.asking {
+                framework::close_path(ctx, || question.close_decision());
+            }
+            return;
+        };
         // The window's close goes through the UI runtime, which asks whether it may close (unsaved work, a disc being
         // written).
-        framework::close_path(ctx, || self.app.close_decision());
+        framework::close_path(ctx, || app.close_decision());
         // M6.1000: a minimized window has no `ui`: its job goes on here, and what asks for it brings it back.
-        self.app.while_hidden(ctx);
+        app.while_hidden(ctx);
     }
 
     fn ui(&mut self, ui: &mut eframe::egui::Ui, frame: &mut eframe::Frame) {
         framework::before_ui(ui.ctx(), frame);
-        self.app.ui(ui);
-        // M9.64: the file dialog asked for this frame shows now, over the window.
-        self.app.show_dialogs(frame);
+        if let Some(app) = self.app.as_mut() {
+            app.ui(ui);
+            // M9.64: the file dialog asked for this frame shows now, over the window.
+            app.show_dialogs(frame);
+        } else if let Some((question, _, answer)) = self.asking.as_mut()
+            && answer.is_none()
+        {
+            *answer = question.ui(ui);
+            if answer.is_some() {
+                ui.ctx().request_repaint();
+            }
+        }
     }
 
     fn raw_input_hook(
@@ -76,9 +131,13 @@ impl eframe::App for AppWrapper {
         ctx: &eframe::egui::Context,
         raw_input: &mut eframe::egui::RawInput,
     ) {
-        self.app.native_menu_input(ctx);
-        self.app.capture_input(raw_input);
-        self.app.framework_input(ctx);
+        if let Some(app) = self.app.as_mut() {
+            app.native_menu_input(ctx);
+            app.capture_input(raw_input);
+            app.framework_input(ctx);
+        } else if let Some((question, _, _)) = &self.asking {
+            question.input(ctx);
+        }
     }
 }
 
@@ -86,7 +145,9 @@ impl eframe::App for AppWrapper {
 /// makes it independent of when eframe drops the app).
 impl Drop for AppWrapper {
     fn drop(&mut self) {
-        self.app.exiting();
+        if let Some(app) = self.app.as_mut() {
+            app.exiting();
+        }
     }
 }
 

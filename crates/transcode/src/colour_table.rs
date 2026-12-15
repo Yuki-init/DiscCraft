@@ -1,22 +1,29 @@
-//! M12.58: the colours of a source that the planes do not take (HDR: HLG or PQ; BT.2020; [`crate::plane_colour`]) as
-//! a table the graphics card interpolates ([`crate::hd`]'s transcode on the card). The processor's path renders such
-//! a picture through RGB: the media reader's `to_rgba8`, then DiscCraft's BT.709 matrix at 16–235. Each pixel's
-//! colour there is its own (`to_rgba8` looks at nothing but the pixel), so the whole conversion is a function of one
-//! Y'CbCr sample; the table holds it at a grid of samples, made by converting a picture of the grid exactly as the
-//! processor's path converts a picture.
+//! M12.58: the colours of a source that the planes do not take (HDR: HLG or PQ; BT.2020, Display P3;
+//! [`crate::plane_colour`]) as a table the graphics card interpolates ([`crate::hd`]'s transcode on the card). Each
+//! pixel's colour on the disc is a function of its one Y'CbCr sample; the table holds it at a grid of samples.
 //!
 //! M12.71: the processor interpolates it too ([`standard_picture`]), instead of making an RGB picture of every one: a 4K
 //! HLG picture took it about a tenth of a second.
+//!
+//! M6.1096: that function is [`WideColours`], the conversion of wide and bright colours that stills go through as well,
+//! and a picture that is rendered through RGB takes it from the same grid ([`rgba`]): every picture of a film has the
+//! same colours, whichever way it is made. (It had been the media reader's `to_rgba8`, which takes the numbers of
+//! every set of primaries as BT.709's, so that BT.2020 came out pale, and shows all of PQ above 100 cd/m² as white.)
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use filmcraft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
+use disccraft_photo::WideColours;
+use filmcraft_color::{
+    ColorInfo, Matrix, Primaries, Range, Transfer, normalize_c, normalize_y, ycbcr_to_rgb,
+};
 use filmcraft_frame::{Chroma, PixelData, VideoFrame};
 use filmcraft_time::Tick;
 use rayon::prelude::*;
 
-/// Points along each axis of a table: 64 cells, 16 code values apart at 10 bits (4 at 8).
-pub(crate) const TABLE_POINTS: u32 = 65;
+/// Points along each axis of a table: 128 cells, 8 code values apart at 10 bits (2 at 8). (With 64 cells, M6.1096, one
+/// colour in a hundred of a PQ film was off by 4 and more, ΔE, where a cell holds the disc's white or the edge of its
+/// colours; with these by 2, and a picture takes no longer: it needs few of them.)
+pub(crate) const TABLE_POINTS: u32 = 129;
 
 /// The code value of grid point `index` of `points` at `bits`: spread evenly over the whole range of codes.
 fn code(index: u32, points: u32, bits: u32) -> u16 {
@@ -25,14 +32,14 @@ fn code(index: u32, points: u32, bits: u32) -> u16 {
     u16::try_from(value).unwrap_or(u16::MAX)
 }
 
-/// BT.709 Y'CbCr at 16–235 of an 8-bit RGB pixel, unrounded (the processor's `luma_u8` and `chroma_u8` before their
-/// rounding).
-fn bt709(pixel: [u8; 3]) -> [f32; 3] {
+/// BT.709 Y'CbCr at 16–235 of an RGB pixel of 0 to 255, unrounded (the processor's `luma_u8` and `chroma_u8` before
+/// their rounding).
+fn bt709(pixel: [f32; 3]) -> [f32; 3] {
     standard(pixel, (0.2126, 0.0722))
 }
 
-/// Y'CbCr at 16–235 of an 8-bit RGB pixel, unrounded, by the matrix whose red and blue weigh `kr` and `kb`.
-fn standard(pixel: [u8; 3], (kr, kb): (f64, f64)) -> [f32; 3] {
+/// Y'CbCr at 16–235 of an RGB pixel of 0 to 255, unrounded, by the matrix whose red and blue weigh `kr` and `kb`.
+fn standard(pixel: [f32; 3], (kr, kb): (f64, f64)) -> [f32; 3] {
     let [r, g, b] = pixel.map(f64::from);
     let luma = kr * r + (1.0 - kr - kb) * g + kb * b;
     let values = [
@@ -45,21 +52,39 @@ fn standard(pixel: [u8; 3], (kr, kb): (f64, f64)) -> [f32; 3] {
 }
 
 /// The table of `color` at `bits` (8 to 10): for each grid point (Y', Cb, Cr) of [`TABLE_POINTS`] code values each,
-/// Y' slowest and Cr fastest, its BT.709 Y'CbCr at 16–235 (three values, unrounded) as the processor's path makes it.
-/// `None` for another depth.
-pub(crate) fn colour_table(color: ColorInfo, bits: u32) -> Option<Vec<f32>> {
-    let points = rgb_points(color, bits)?;
+/// Y' slowest and Cr fastest, its BT.709 Y'CbCr at 16–235 (three values, unrounded).
+/// `None` for another depth. `nits`: the brightest light of a film that says so ([`crate::bright_film`]).
+pub(crate) fn colour_table(color: ColorInfo, bits: u32, nits: Option<f32>) -> Option<Vec<f32>> {
+    let points = rgb_points(color, bits, nits)?;
     Some(points.into_iter().flat_map(bt709).collect())
 }
 
-/// The 8-bit RGB pixel the media reader makes of each point of [`colour_table`]'s grid.
-fn rgb_points(color: ColorInfo, bits: u32) -> Option<Vec<[u8; 3]>> {
+/// The RGB pixel (0 to 255) a disc shows for each point of [`colour_table`]'s grid.
+fn rgb_points(color: ColorInfo, bits: u32, nits: Option<f32>) -> Option<Vec<[f32; 3]>> {
     if !(8..=10).contains(&bits) {
         return None;
     }
     let points = TABLE_POINTS;
     let across = points * points;
     let codes = |index: u32| code(index, points, bits);
+    if let Some(wide) = WideColours::up_to(color, nits) {
+        // (Where the grid's points are, also between two codes.)
+        let top = (1u32 << bits) - 1;
+        let share = |index: u32| index as f32 / (points - 1) as f32;
+        let along = |[first, last]: [f32; 2], index| first + (last - first) * share(index);
+        let luma = [0, top].map(|code| normalize_y(code, bits, color.range));
+        let chroma = [0, top].map(|code| normalize_c(code, bits, color.range));
+        let of = |index: u32| {
+            let [y, cb, cr] = [index / across, index / points % points, index % points];
+            let [cb, cr] = [cb, cr].map(|index| along(chroma, index));
+            let numbers = ycbcr_to_rgb(along(luma, y), cb, cr, color.matrix);
+            wide.shown(numbers.map(|value| value.clamp(0.0, 1.0)))
+                .map(|value| value * 255.0)
+        };
+        let all = (0..across * points).into_par_iter().with_min_len(1 << 12);
+        return Some(all.map(of).collect());
+    }
+    // Other colours the planes do not take (sRGB's curve, light itself, BT.2020's matrix alone), by the media reader.
     // A 4:4:4 picture of the grid: row `y` holds every (Cb, Cr) for Y' point `y`, Cr fastest.
     let (luma, (cb, cr)): (Vec<u16>, (Vec<u16>, Vec<u16>)) = (0..points)
         .flat_map(|y| (0..across).map(move |column| (y, column / points, column % points)))
@@ -100,17 +125,18 @@ fn rgb_points(color: ColorInfo, bits: u32) -> Option<Vec<[u8; 3]>> {
     if pixels.len() != usize::try_from(across * points).ok()? {
         return None;
     }
-    Some(pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect())
+    let pixel = |&[r, g, b, _]: &[u8; 4]| [r, g, b].map(f32::from);
+    Some(pixels.iter().map(pixel).collect())
 }
 
 /// [`TABLE_POINTS`], as an index.
-const POINTS: usize = 65;
+const POINTS: usize = 129;
 
 /// From a point of the grid to the last of the eight around a sample, and one more.
 const REACH: usize = POINTS * POINTS + POINTS + 2;
 
-/// M12.71: a picture's colours as the standard's at 16–235 (BT.709's, or a DVD's BT.601), for each grid point one value
-/// for the luma, the two chromas and nothing.
+/// M12.71: a picture's colours as the standard's at 16–235 (BT.709's, or a DVD's BT.601), or M6.1096 as RGB's at 0–255,
+/// for each grid point one value for the luma, the two chromas and nothing, or for red, green, blue and nothing.
 struct Table {
     values: Vec<[f32; 4]>,
     /// Grid cells a code value (of [`Self::bits`]).
@@ -120,19 +146,21 @@ struct Table {
 }
 
 impl Table {
-    fn new(color: ColorInfo, bits: u32, target: Matrix) -> Option<Self> {
+    /// (RGB's without a `target`.)
+    fn new(color: ColorInfo, bits: u32, target: Option<Matrix>, nits: Option<f32>) -> Option<Self> {
         let weights = match target {
-            Matrix::Bt601 => (0.299, 0.114),
-            Matrix::Bt709 => (0.2126, 0.0722),
-            Matrix::Bt2020Ncl => return None,
+            None => None,
+            Some(Matrix::Bt601) => Some((0.299, 0.114)),
+            Some(Matrix::Bt709) => Some((0.2126, 0.0722)),
+            Some(Matrix::Bt2020Ncl) => return None,
         };
         // (Samples of more than 10 bits fall between a 10-bit table's codes.)
         let bits = bits.min(10);
-        let values = rgb_points(color, bits)?
+        let values = rgb_points(color, bits, nits)?
             .into_iter()
             .map(|pixel| {
-                let [y, cb, cr] = standard(pixel, weights);
-                [y, cb, cr, 0.0]
+                let [a, b, c] = weights.map_or(pixel, |weights| standard(pixel, weights));
+                [a, b, c, 0.0]
             })
             .collect();
         let top = u16::try_from((1u32 << bits) - 1).ok()?;
@@ -180,20 +208,27 @@ impl Table {
 }
 
 /// The tables made last (a source's pictures all have the same colours), the newest first.
-fn table(color: ColorInfo, bits: u32, target: Matrix) -> Option<Arc<Table>> {
-    type Made = ((ColorInfo, u32, Matrix), Arc<Table>);
+fn table(
+    color: ColorInfo,
+    bits: u32,
+    target: Option<Matrix>,
+    nits: Option<f32>,
+) -> Option<Arc<Table>> {
+    type Made = ((ColorInfo, u32, Option<Matrix>, Option<u32>), Arc<Table>);
+    /// (A disc of HLG, PQ and BT.2020 films, whose menus show them too.)
+    const KEPT: usize = 6;
     static MADE: Mutex<Vec<Made>> = Mutex::new(Vec::new());
-    let key = (color, bits, target);
+    let key = (color, bits, target, nits.map(f32::to_bits));
     let made = || MADE.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((_, table)) = made().iter().find(|(of, _)| *of == key) {
         return Some(Arc::clone(table));
     }
     // Made outside the lock: a pictures' thread that waits for its own part of it may take up another picture, which wants
     // the table too (M6.1095).
-    let table = Arc::new(Table::new(color, bits, target)?);
+    let table = Arc::new(Table::new(color, bits, target, nits)?);
     let mut made = made();
     made.insert(0, (key, Arc::clone(&table)));
-    made.truncate(4);
+    made.truncate(KEPT);
     Some(table)
 }
 
@@ -222,6 +257,15 @@ impl Sample for u16 {
 /// colours around it, as that conversion makes it (M6.795: across, its own pixel twice and the two beside it once each).
 /// `None`: RGB, alpha, or an odd size.
 pub(crate) fn standard_picture(frame: &VideoFrame, target: Matrix) -> Option<VideoFrame> {
+    standard_picture_up_to(frame, target, None)
+}
+
+/// [`standard_picture`] of a film whose brightest light is `nits` cd/m² ([`crate::bright_film`]).
+pub(crate) fn standard_picture_up_to(
+    frame: &VideoFrame,
+    target: Matrix,
+    nits: Option<f32>,
+) -> Option<VideoFrame> {
     let size = (
         usize::try_from(frame.width).ok()?,
         usize::try_from(frame.height).ok()?,
@@ -232,7 +276,7 @@ pub(crate) fn standard_picture(frame: &VideoFrame, target: Matrix) -> Option<Vid
             chroma,
             alpha: None,
         } => {
-            let table = table(frame.color, 8, target)?;
+            let table = table(frame.color, 8, Some(target), nits)?;
             converted(&table, 1.0, ([y, u, v], *chroma), size)?
         }
         PixelData::Yuv16 {
@@ -241,7 +285,7 @@ pub(crate) fn standard_picture(frame: &VideoFrame, target: Matrix) -> Option<Vid
             bits,
             alpha: None,
         } if (8..=16).contains(bits) => {
-            let table = table(frame.color, *bits, target)?;
+            let table = table(frame.color, *bits, Some(target), nits)?;
             let codes = f32::from(u16::try_from(1u32 << (bits - table.bits)).ok()?);
             converted(&table, codes, ([y, u, v], *chroma), size)?
         }
@@ -354,6 +398,105 @@ fn converted<T: Sample>(
     Some(out)
 }
 
+/// The picture `frame` as RGBA of 8 bits, its alpha straight, as a disc shows it: the media reader's for the colours of an
+/// ordinary film, and for wide or bright ones M6.1096 by the same grid as [`standard_picture`]'s.
+pub(crate) fn rgba(frame: &VideoFrame) -> Vec<u8> {
+    wide_rgba(frame, None).unwrap_or_else(|| frame.to_rgba8())
+}
+
+/// [`rgba`] of a picture of wide or bright colours in planes, of a film whose brightest light is `nits` cd/m² where it says
+/// so ([`crate::bright_film`]); `None` for any other.
+pub(crate) fn wide_rgba(frame: &VideoFrame, nits: Option<f32>) -> Option<Vec<u8>> {
+    let _ = WideColours::of(frame.color)?;
+    let size = (
+        usize::try_from(frame.width).ok()?,
+        usize::try_from(frame.height).ok()?,
+    );
+    match &frame.data {
+        PixelData::Yuv8 {
+            planes: [y, u, v],
+            chroma,
+            alpha,
+        } => {
+            let table = table(frame.color, 8, None, nits)?;
+            let alpha = alpha.as_ref().map(|alpha| alpha.as_slice());
+            rgba_of(&table, 8, ([y, u, v], *chroma), alpha, size)
+        }
+        PixelData::Yuv16 {
+            planes: [y, u, v],
+            chroma,
+            bits,
+            alpha,
+        } if (8..=16).contains(bits) => {
+            let table = table(frame.color, *bits, None, nits)?;
+            let alpha = alpha.as_ref().map(|alpha| alpha.as_slice());
+            rgba_of(&table, *bits, ([y, u, v], *chroma), alpha, size)
+        }
+        _ => None,
+    }
+}
+
+/// The planes (of `bits`) of a `width` x `height` picture, and its alpha's, as RGBA by `table`, which holds RGB.
+fn rgba_of<T: Sample>(
+    table: &Table,
+    bits: u32,
+    ([y, u, v], chroma): ([&[T]; 3], Chroma),
+    alpha: Option<&[T]>,
+    (width, height): (usize, usize),
+) -> Option<Vec<u8>> {
+    let pixels = width.checked_mul(height)?;
+    let (across, down) = match chroma {
+        Chroma::C420 => (2, 2),
+        Chroma::C422 => (2, 1),
+        Chroma::C444 => (1, 1),
+    };
+    let (cw, ch) = (width.div_ceil(across), height.div_ceil(down));
+    let whole = |plane: &[T], length: usize| plane.len() == length;
+    if pixels == 0
+        || !whole(y, pixels)
+        || !whole(u, cw * ch)
+        || !whole(v, cw * ch)
+        || alpha.is_some_and(|alpha| !whole(alpha, pixels))
+    {
+        return None;
+    }
+    let codes = f32::from(u16::try_from(1u32 << bits.saturating_sub(table.bits)).ok()?);
+    let scale = table.scale / codes;
+    let opaque = 255.0 / f32::from(u16::try_from((1u32 << bits) - 1).ok()?);
+    /// Lines for a thread at a time.
+    const LINES: usize = 16;
+    let mut out = vec![0_u8; pixels.checked_mul(4)?];
+    out.par_chunks_mut(4 * width * LINES)
+        .enumerate()
+        .for_each_init(
+            // (Two pixels take their chroma together.)
+            || [0, 1].map(|_| vec![0.0_f32; width.next_multiple_of(2)]),
+            |[cb, cr], (block, lines)| {
+                for (line, out) in lines.chunks_mut(4 * width).enumerate() {
+                    let row = block * LINES + line;
+                    chroma_line(u, (cw, ch), (across, down), row, scale, cb);
+                    chroma_line(v, (cw, ch), (across, down), row, scale, cr);
+                    let luma = y.get(row * width..).unwrap_or_default();
+                    let pixels = out.as_chunks_mut::<4>().0.iter_mut().zip(luma);
+                    for ((pixel, luma), (cb, cr)) in pixels.zip(cb.iter().zip(cr.iter())) {
+                        let [r, g, b, _] = table.at([luma.value() * scale, *cb, *cr]);
+                        *pixel = [rounded(r), rounded(g), rounded(b), u8::MAX];
+                    }
+                    let alpha = alpha.and_then(|alpha| alpha.get(row * width..));
+                    for (pixel, alpha) in out
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(alpha.unwrap_or_default())
+                    {
+                        pixel[3] = rounded(alpha.value() * opaque);
+                    }
+                }
+            },
+        );
+    Some(out)
+}
+
 /// `value` as the nearest sample. (`as` saturates.)
 #[inline(always)]
 fn rounded(value: f32) -> u8 {
@@ -416,25 +559,42 @@ mod tests {
 
     use super::*;
 
-    /// HLG (as phones record), PQ (HDR10) and SDR BT.2020, each at 10 bits.
-    fn colours() -> [ColorInfo; 3] {
-        let hdr = ColorInfo {
+    /// HLG (as phones record), PQ (HDR10), SDR BT.2020 and Display P3, PQ of P3's primaries, and HLG of the full range.
+    fn colours() -> [ColorInfo; 6] {
+        let hlg = ColorInfo {
             primaries: Primaries::Bt2020,
             transfer: Transfer::Hlg,
             matrix: Matrix::Bt2020Ncl,
             range: Range::Limited,
         };
+        let of = |primaries, transfer, matrix| ColorInfo {
+            primaries,
+            transfer,
+            matrix,
+            ..hlg
+        };
         [
-            hdr,
+            hlg,
+            of(Primaries::Bt2020, Transfer::Pq, Matrix::Bt2020Ncl),
+            of(Primaries::Bt2020, Transfer::Bt709, Matrix::Bt2020Ncl),
+            of(Primaries::P3D65, Transfer::Bt709, Matrix::Bt709),
+            of(Primaries::P3D65, Transfer::Pq, Matrix::Bt2020Ncl),
             ColorInfo {
-                transfer: Transfer::Pq,
-                ..hdr
-            },
-            ColorInfo {
-                transfer: Transfer::Bt709,
-                ..hdr
+                range: Range::Full,
+                ..hlg
             },
         ]
+    }
+
+    /// What a disc shows of `sample` (10-bit codes): red, green and blue, 0 to 255, unrounded.
+    fn exact(color: ColorInfo, sample: [u16; 3]) -> [f32; 3] {
+        let [y, cb, cr] = sample.map(u32::from);
+        let luma = normalize_y(y, 10, color.range);
+        let [cb, cr] = [cb, cr].map(|code| normalize_c(code, 10, color.range));
+        let numbers = ycbcr_to_rgb(luma, cb, cr, color.matrix);
+        let wide = WideColours::of(color).unwrap();
+        wide.shown(numbers.map(|value| value.clamp(0.0, 1.0)))
+            .map(|value| value * 255.0)
     }
 
     /// A 4:4:4 picture of `samples` (Y', Cb, Cr at 10 bits) in a row.
@@ -497,19 +657,25 @@ mod tests {
             .collect()
     }
 
+    /// M6.1096: an ordinary film's RGB picture is the media reader's, to the bit, whatever its layout.
     #[test]
-    fn a_pixels_colour_is_its_own() {
-        // The same sample converted alone and among others comes out the same: the table holds the conversion.
-        for color in colours() {
-            let many = samples();
-            let together = picture(color, &many).to_rgba8();
-            for (at, sample) in many.iter().enumerate().step_by(97) {
-                let alone = picture(color, &[*sample]).to_rgba8();
-                assert_eq!(
-                    alone[..3],
-                    together[at * 4..at * 4 + 3],
-                    "{color:?} {sample:?}"
-                );
+    fn ordinary_colours_stay_as_they_are() {
+        let many = samples();
+        for (primaries, matrix) in [
+            (Primaries::Bt709, Matrix::Bt709),
+            (Primaries::Bt601_525, Matrix::Bt601),
+            (Primaries::Bt601_625, Matrix::Bt601),
+        ] {
+            for range in [Range::Limited, Range::Full] {
+                let color = ColorInfo {
+                    primaries,
+                    transfer: Transfer::Bt709,
+                    matrix,
+                    range,
+                };
+                let frame = picture(color, &many);
+                assert!(WideColours::of(color).is_none());
+                assert_eq!(rgba(&frame), frame.to_rgba8());
             }
         }
     }
@@ -517,24 +683,27 @@ mod tests {
     #[test]
     fn the_table_interpolates_the_conversion() {
         for color in colours() {
-            let table = colour_table(color, 10).unwrap();
+            let table = colour_table(color, 10, None).unwrap();
             assert_eq!(table.len(), (TABLE_POINTS.pow(3) * 3) as usize);
             let many = samples();
-            let exact = picture(color, &many).to_rgba8();
             let (mut worst, mut total) = (0.0f32, 0.0f32);
-            for (sample, rgba) in many.iter().zip(exact.as_chunks::<4>().0) {
-                let want = bt709([rgba[0], rgba[1], rgba[2]]);
+            // Those at the edge of the disc's colours, where a little more light of the colour that is not in them is many
+            // codes (most of these samples lie there or beyond, a film's hardly ever).
+            let mut far = 0;
+            for sample in &many {
+                let want = bt709(exact(color, *sample));
                 let got = interpolated(&table, *sample);
                 for channel in 0..3 {
                     let off = (got[channel] - want[channel]).abs();
                     worst = worst.max(off);
                     total += off;
+                    far += u32::from(off > 3.0);
                 }
             }
             let mean = total / (many.len() * 3) as f32;
-            eprintln!("{color:?}: worst {worst:.2}, mean {mean:.3} codes");
-            assert!(mean < 0.5, "{color:?}: mean {mean}");
-            assert!(worst < 4.0, "{color:?}: worst {worst}");
+            eprintln!("{color:?}: worst {worst:.2}, mean {mean:.3} codes, {far} far");
+            assert!(mean < 0.1, "{color:?}: mean {mean}");
+            assert!(far < 60 && worst < 15.0, "{color:?}: {far}, {worst}");
         }
     }
 
@@ -596,7 +765,7 @@ mod tests {
                     par: (1, 1),
                     pts: Tick(7),
                 };
-                let rgba = frame.to_rgba8();
+                let shown = rgba(&frame);
                 for (target, weights) in [
                     (Matrix::Bt709, (0.2126, 0.0722)),
                     (Matrix::Bt601, (0.299, 0.114)),
@@ -612,12 +781,25 @@ mod tests {
                         panic!("not 8-bit 4:2:0");
                     };
                     let (mut worst, mut total) = (0.0f32, 0.0f32);
+                    let (mut worst_rgb, mut total_rgb) = (0.0f32, 0.0f32);
                     for at in 0..across * down {
                         // The middle of the patch, where nothing of its neighbours is.
                         let (x, row) = (at % across * 8 + 4, at / across * 8 + 4);
-                        let pixel = (row * width + x) * 4;
-                        let want =
-                            standard([rgba[pixel], rgba[pixel + 1], rgba[pixel + 2]], weights);
+                        // (Of 8 bits, the codes the picture has.)
+                        let sample = if bits == 8 {
+                            patch(x, row).map(|code| code >> 2 << 2)
+                        } else {
+                            patch(x, row)
+                        };
+                        let color_of = exact(color, sample);
+                        let pixel = &shown[(row * width + x) * 4..][..4];
+                        for (want, got) in color_of.into_iter().zip(pixel) {
+                            let off = (want - f32::from(*got)).abs();
+                            worst_rgb = worst_rgb.max(off);
+                            total_rgb += off;
+                        }
+                        assert_eq!(pixel[3], 255);
+                        let want = standard(color_of, weights);
                         let half = row / 2 * (width / 2) + x / 2;
                         let got = [y[row * width + x], u[half], v[half]];
                         for (want, got) in want.into_iter().zip(got) {
@@ -626,11 +808,14 @@ mod tests {
                             total += off;
                         }
                     }
-                    let mean = total / (across * down * 3) as f32;
-                    assert!(
-                        mean < 0.6 && worst < 4.5,
-                        "{color:?} {chroma:?} {bits} {target:?}: worst {worst}, mean {mean}"
+                    let [mean, mean_rgb] =
+                        [total, total_rgb].map(|total| total / (across * down * 3) as f32);
+                    eprintln!(
+                        "{color:?} {chroma:?} {bits} {target:?}: worst {worst:.2}, mean {mean:.3}; RGB \
+                         {worst_rgb:.2}, {mean_rgb:.3}"
                     );
+                    assert!(mean < 0.4 && worst < 4.0);
+                    assert!(mean_rgb < 0.4 && worst_rgb < 8.0);
                 }
             }
         }
@@ -643,9 +828,9 @@ mod tests {
 
     #[test]
     fn eight_bit_tables_and_other_depths() {
-        let table = colour_table(colours()[0], 8).unwrap();
+        let table = colour_table(colours()[0], 8, None).unwrap();
         assert_eq!(table.len(), (TABLE_POINTS.pow(3) * 3) as usize);
-        assert!(colour_table(colours()[0], 12).is_none());
+        assert!(colour_table(colours()[0], 12, None).is_none());
         assert_eq!(code(0, 65, 10), 0);
         assert_eq!(code(64, 65, 10), 1023);
         assert_eq!(code(64, 65, 8), 255);
@@ -672,7 +857,10 @@ mod tests {
                 let target = [Matrix::Bt601, Matrix::Bt709][film];
                 for picture in 0..100 {
                     let (color, bits) = wanted[picture % wanted.len()];
-                    assert!(pool.install(|| table(color, bits, target)).is_some());
+                    assert!(
+                        pool.install(|| table(color, bits, Some(target), None))
+                            .is_some()
+                    );
                     let pause = (film * 5 + picture * 7) % 11;
                     std::thread::sleep(std::time::Duration::from_micros(pause as u64 * 300));
                 }

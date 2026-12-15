@@ -14,8 +14,8 @@
 
 use std::path::{Path, PathBuf};
 
-use craft_media::ReadSeekSource;
 use craft_media::mpegts::{File, StreamId};
+use craft_media::source::ByteSource;
 
 use crate::TranscodeError;
 use crate::embedded_subtitles::push_sup;
@@ -259,7 +259,7 @@ fn part_sets(sets: Vec<DisplaySet>, from: i64, to: i64) -> Vec<DisplaySet> {
 /// before `from` (read back at most [`MAX_BACK`] units) to the last set that shows before `to`.
 fn read_sets(
     file: &File,
-    source: &ReadSeekSource<std::fs::File>,
+    source: &impl ByteSource,
     stream: usize,
     (from, to): (i64, i64),
     go_on: &dyn Fn() -> bool,
@@ -383,6 +383,34 @@ pub fn extract_bd_subtitle(
     }
     std::fs::write(out, &bytes).map_err(|error| fail(error.to_string()))?;
     Ok(count)
+}
+
+/// M6.1128: the presentation graphics stream `stream` of `file` as a `.sup`, as [`extract_bd_subtitle`] makes it, from
+/// `from` to `to` by the clock of `file`; `None` when it shows nothing.
+///
+/// # Errors
+///
+/// When a unit cannot be read, or it is too large.
+pub(crate) fn whole(
+    (source, file): (&impl ByteSource, &File),
+    stream: usize,
+    (from, to): (i64, i64),
+) -> Result<Option<Vec<u8>>, String> {
+    let sets = read_sets(file, source, stream, (from, to), &|| true)?.unwrap_or_default();
+    let mut bytes = Vec::new();
+    let mut is_shown = false;
+    for set in part_sets(sets, from, to) {
+        is_shown |= set.shows();
+        for segment in &set.segments {
+            let of_video = |time: i64| time.saturating_sub(from).max(0);
+            let times = (of_video(segment.pts), of_video(segment.dts));
+            let _ = push_sup(&mut bytes, &segment.bytes, times);
+        }
+        if bytes.len() > MAX_TRACK {
+            return Err("the subtitle stream is too large".to_owned());
+        }
+    }
+    Ok(is_shown.then_some(bytes))
 }
 
 #[cfg(test)]

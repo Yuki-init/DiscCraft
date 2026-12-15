@@ -27,8 +27,14 @@
 //! two woven into one frame's fields. M12.70: a progressive picture of another size than its place is scaled by the same
 //! kernels ([`GpuScale`], `nvdec/scale.rs`), not by the decoder, after it is turned and its colours are converted.
 //!
+//! M6.1166: which of the pictures are coded, and when, is asked of the caller as each is decoded ([`GpuShows`]), and for a
+//! film in more pictures than its own it is told with some lines of the picture ([`GpuPlace::film`]); those that it may
+//! still want are held.
+//!
 //! The structures are zeroed blocks with their fields at the headers' offsets ([`layout`], generated from the headers
 //! by `scripts/nvenc/nvdec_layout.c`).
+
+use disccraft_transcode::hd::{GpuFilm, GpuShows};
 
 use crate::hw_video::{HwPacket, HwVideoConfig};
 
@@ -129,7 +135,7 @@ pub struct GpuPlace {
     /// fields have them), scaled across only (its area as high as the pictures shown) and not turned. M12.69: with
     /// [`GpuPlace::moments`], at another height too: each frame's lines woven from its two fields' moments.
     pub fields: bool,
-    /// M6.785: each frame coded is woven of two of a progressive stream's pictures: the times [`GpuTimes`] gives are
+    /// M6.785: each frame coded is woven of two of a progressive stream's pictures: the pictures [`GpuShows`] wants are
     /// its fields', two in turn for each frame (the frame's time both), the top field's lines from the picture given the
     /// first and the bottom field's from the one given the second.
     pub pairs: bool,
@@ -143,6 +149,11 @@ pub struct GpuPlace {
     /// field's moment's and those of its bottom field the other's ([`GpuPlace::scale`] must be given). Not turned and
     /// its colours not converted; [`GpuPlace::shown`] must be given.
     pub moments: Option<GpuMoments>,
+    /// M6.1166: lines of each picture are given back as they are decoded, for a film to be found in them
+    /// ([`GpuShows::decoded`]); [`GpuPlace::shown`] must be given, and the pictures neither turned nor scaled by the decoder.
+    /// With [`GpuPlace::moments`] the pictures are the stream's frames, and their moments and the pictures of two fields are
+    /// made when they are wanted ([`GpuPicture`]); without [`GpuPlace::fields`] and [`GpuPlace::pairs`] then.
+    pub film: Option<GpuFilm>,
 }
 
 impl GpuPlace {
@@ -269,11 +280,6 @@ fn field_rows(rows: u32, parity: u32) -> u32 {
     rows.saturating_add(1).saturating_sub(parity.min(1)) / 2
 }
 
-/// The times (100 ns) at which to code a picture shown at the first time, the next picture shown at the second
-/// (`None`: it is the last): none, one or several. M6.785: with [`GpuPlace::pairs`], the times of the frames whose
-/// fields show it, a frame's once for each field.
-pub type GpuTimes<'a> = dyn FnMut(i64, Option<i64>) -> Vec<i64> + 'a;
-
 /// A transcode on the graphics card: the source's coded stream in, the stream's access units out (H.264 for a
 /// Blu-ray, coded as frames or, M12.56, as their fields).
 pub struct GpuTranscoder {
@@ -302,8 +308,8 @@ impl GpuTranscoder {
     }
 
     /// Gives the decoder `data` (a part of the coded stream: Annex B, or an MPEG-2 elementary stream) shown at `pts`
-    /// (100 ns; `None`: the decoder counts on from the last). Each picture the decoder showed before the last is
-    /// coded at the times `times` gives it, from its own time and the next picture's: the access units coded.
+    /// (100 ns; `None`: the decoder counts on from the last). What `shows` wants of the pictures decoded so far is coded:
+    /// its access units.
     ///
     /// # Errors
     ///
@@ -312,25 +318,26 @@ impl GpuTranscoder {
         &mut self,
         data: &[u8],
         pts: Option<i64>,
-        times: &mut GpuTimes<'_>,
+        shows: &mut dyn GpuShows,
     ) -> Result<Vec<HwPacket>, String> {
-        self.inner.push(data, pts, times)
+        self.inner.push(data, pts, shows)
     }
 
-    /// The end of the coded stream: the pictures the decoder held back, the last one's times asked with no next
-    /// picture (`times` as in [`GpuTranscoder::push`]), and the encoder's last access units.
+    /// The end of the coded stream: what `shows` wants of the pictures the decoder held back, and the encoder's last
+    /// access units.
     ///
     /// # Errors
     ///
     /// As [`GpuTranscoder::push`].
-    pub fn finish(&mut self, times: &mut GpuTimes<'_>) -> Result<Vec<HwPacket>, String> {
-        self.inner.finish(times)
+    pub fn finish(&mut self, shows: &mut dyn GpuShows) -> Result<Vec<HwPacket>, String> {
+        self.inner.finish(shows)
     }
 }
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {
+    use std::collections::VecDeque;
     use std::ffi::c_void;
 
     use windows::core::{s, w};
@@ -370,7 +377,9 @@ mod imp {
     };
     use super::moments::Moments;
     use super::scale::{Frames, Scaler};
-    use super::{GpuPlace, GpuSourceCodec, GpuTimes, field_rows};
+    use disccraft_transcode::hd::{GpuPicture, GpuShown};
+
+    use super::{GpuFilm, GpuPlace, GpuShows, GpuSourceCodec, field_rows};
     use crate::cuda::imp::{Context, Library, function};
     use crate::hw_video::{HwPacket, HwVideoConfig};
     use crate::nvenc::{Block, NvencEncoder};
@@ -431,6 +440,15 @@ mod imp {
         bits: u32,
     }
 
+    /// A picture taken out of the decoder: its buffer and the bytes of its rows there, when it is shown, and (M6.1166) the
+    /// lines of it that are given back.
+    struct Shown {
+        buffer: u64,
+        pitch: u32,
+        time: i64,
+        lines: Vec<u8>,
+    }
+
     /// What the parser's callbacks work on: they run inside `cuvidParseVideoData`, on the transcoder's thread, while
     /// the transcoder holds no reference to it.
     struct State {
@@ -458,8 +476,8 @@ mod imp {
         coded: (u32, u32),
         /// M6.673: the decode surfaces the decoder was made with.
         surfaces: u32,
-        /// The pictures shown, in display order, taken out of the decoder: their buffers, pitch and times.
-        shown: Vec<(u64, u32, i64)>,
+        /// The pictures shown, in display order, taken out of the decoder.
+        shown: Vec<Shown>,
         /// Buffers free for the next pictures, and every buffer made (freed at the end).
         free: Vec<u64>,
         made: Vec<u64>,
@@ -547,10 +565,11 @@ mod imp {
                 ));
             }
             // The copy runs on the card: done before the surface goes back to the decoder.
-            let taken = if self.place.moments.is_some() {
-                self.take_fields(context, (device, pitch), time)
-            } else {
-                self.take_whole(context, (device, pitch), time)
+            let surface = (device, pitch);
+            let taken = match (self.place.film, self.place.moments.is_some()) {
+                (Some(film), true) => self.take_frame(context, surface, (film, time)),
+                (None, true) => self.take_fields(context, surface, time),
+                (_, false) => self.take_whole(context, surface, time),
             };
             // SAFETY: the picture mapped above, unmapped once, after its copy is done.
             let _ = unsafe { (self.functions.unmap)(self.decoder, device) };
@@ -592,6 +611,10 @@ mod imp {
             (device, pitch): (u64, u32),
             time: i64,
         ) -> Result<(), String> {
+            let lines = match self.place.film {
+                Some(film) => self.lines(context, (device, pitch), film)?,
+                None => Vec::new(),
+            };
             // A picture of the kernels goes to a frame of its own pitch; otherwise the frame is the decoder's surface.
             let frames = self.frames();
             let frame_pitch = if self.alone() { frames.pitch } else { pitch };
@@ -612,8 +635,100 @@ mod imp {
             }
             self.fill_bands(context, buffer, frame_pitch)?;
             context.synchronize()?;
-            self.shown.push((buffer, frame_pitch, time));
+            self.shown.push(Shown {
+                buffer,
+                pitch: frame_pitch,
+                time,
+                lines,
+            });
             Ok(())
+        }
+
+        /// M6.1166: the lines of the decoder's picture at `device` (`pitch` bytes a row) that `film` wants.
+        fn lines(
+            &self,
+            context: &Context,
+            (device, pitch): (u64, u32),
+            film: GpuFilm,
+        ) -> Result<Vec<u8>, String> {
+            let Some((width, height)) = self.place.shown else {
+                return Err("GPU transcode: lines of pictures of a known size only".to_string());
+            };
+            // Alone in the surface, or where it goes in the frame.
+            let [x, y, _, _] = self.place.area;
+            let (x, y) = if self.alone() { (0, 0) } else { (x, y) };
+            let first = u64::from(y).saturating_add(u64::from(film.first));
+            let start = first
+                .saturating_mul(u64::from(pitch))
+                .saturating_add(u64::from(x));
+            let apart = film.apart.max(1);
+            let rows = height.saturating_sub(film.first).div_ceil(apart);
+            let size = |value: u32| usize::try_from(value).unwrap_or(0);
+            context.download_rows(
+                (
+                    device.saturating_add(start),
+                    size(pitch).saturating_mul(size(apart)),
+                ),
+                (size(width), size(rows)),
+            )
+        }
+
+        /// M6.1166: the decoder's woven picture at `surface` (its address and bytes a row), shown at `time`, kept as it is
+        /// for what is made of it later, with the lines that `film` wants.
+        fn take_frame(
+            &mut self,
+            context: &Context,
+            (device, pitch): (u64, u32),
+            (film, time): (GpuFilm, i64),
+        ) -> Result<(), String> {
+            let Some(moments) = self.moments.as_mut() else {
+                return Err("GPU transcode: no kernels for the fields' moments".to_string());
+            };
+            moments.of_pitch(context, pitch)?;
+            let bytes = moments.frame_bytes();
+            let lines = self.lines(context, (device, pitch), film)?;
+            let buffer = self.buffer(context, bytes)?;
+            context.copy(buffer, device, bytes)?;
+            context.synchronize()?;
+            self.shown.push(Shown {
+                buffer,
+                pitch,
+                time,
+                lines,
+            });
+            Ok(())
+        }
+
+        /// M6.1166: makes `picture` of the source's frames that are `held`, in its place in the frame at `to`.
+        fn make(
+            &self,
+            context: &Context,
+            (picture, held): (GpuPicture, &dyn Fn(u64) -> Option<u64>),
+            to: u64,
+        ) -> Result<(), String> {
+            let Some(moments) = &self.moments else {
+                return Err("GPU transcode: no kernels for the fields' moments".to_string());
+            };
+            let there = |number: u64| {
+                held(number)
+                    .ok_or_else(|| "GPU transcode: a picture is not there any more".to_string())
+            };
+            match picture {
+                GpuPicture::Decoded(number) => {
+                    moments.put_together(context, [there(number)?; 2], to)?;
+                }
+                GpuPicture::Fields { top, bottom } => {
+                    moments.put_together(context, [there(top)?, there(bottom)?], to)?;
+                }
+                GpuPicture::Moment { frame, is_second } => {
+                    let before = frame.checked_sub(1).and_then(held);
+                    let after = frame.checked_add(1).and_then(held);
+                    let around = [before, Some(there(frame)?), after];
+                    moments.make_of(context, around, (is_second, false), to)?;
+                }
+            }
+            self.fill_bands(context, to, self.frames().pitch)?;
+            context.synchronize()
         }
 
         /// M12.70: the frame of a picture turned or converted at its own size ([`State::whole`]), all of it.
@@ -687,14 +802,24 @@ mod imp {
                 moments.make(context, false, true, buffer)?;
                 moments.make(context, true, true, buffer)?;
                 self.fill_bands(context, buffer, pitch)?;
-                self.shown.push((buffer, pitch, first));
+                self.shown.push(Shown {
+                    buffer,
+                    pitch,
+                    time: first,
+                    lines: Vec::new(),
+                });
                 return Ok(());
             }
             for (is_second, time) in [(false, first), (true, second)] {
                 let buffer = self.buffer(context, bytes)?;
                 moments.make(context, is_second, false, buffer)?;
                 self.fill_bands(context, buffer, pitch)?;
-                self.shown.push((buffer, pitch, time));
+                self.shown.push(Shown {
+                    buffer,
+                    pitch,
+                    time,
+                    lines: Vec::new(),
+                });
             }
             Ok(())
         }
@@ -1180,8 +1305,18 @@ mod imp {
         u64::try_from(callback as usize).unwrap_or(0)
     }
 
-    /// A picture taken out of the decoder: its buffer, pitch and time.
-    type Picture = (u64, u32, i64);
+    /// A decoded picture that may still be coded: its number in the order they are shown, its buffer and its pitch.
+    struct Held {
+        number: u64,
+        buffer: u64,
+        pitch: u32,
+    }
+
+    /// M6.1166: a frame for the pictures that are made when they are wanted, and the one in it.
+    struct Made {
+        buffer: u64,
+        picture: Option<GpuPicture>,
+    }
 
     /// M6.785: the frame woven of two pictures ([`GpuPlace::pairs`]).
     struct Woven {
@@ -1196,8 +1331,10 @@ mod imp {
         /// From `Box::into_raw`: the parser's user data, used through this pointer only, freed by `Drop`.
         state: *mut State,
         parser: *mut c_void,
-        /// The last picture shown, coded once the next one's time is known.
-        held: Option<Picture>,
+        /// The pictures decoded that may still be coded, and how many there were in all.
+        held: VecDeque<Held>,
+        count: u64,
+        made: Option<Made>,
         /// M6.785: the frame being woven.
         woven: Option<Woven>,
         encoder: Option<NvencEncoder>,
@@ -1252,6 +1389,14 @@ mod imp {
             }
             if place.scale.is_some() && place.shown.is_none() {
                 return Err("GPU transcode: pictures of a known size only are scaled".to_string());
+            }
+            // M6.1166: lines of the pictures as decoded: as large as the stream's, or alone in their surface.
+            if place.film.is_some()
+                && (place.turn != GpuPlace::UPRIGHT
+                    || !(place.scale.is_some() || place.shown == Some((width, height)))
+                    || place.moments.is_some() && (place.fields || place.pairs))
+            {
+                return Err("GPU transcode: no film in these pictures".to_string());
             }
             // A whole table of 8 to 10 bits.
             if let Some(colours) = &place.colours {
@@ -1326,7 +1471,9 @@ mod imp {
             let mut transcoder = Self {
                 state,
                 parser: std::ptr::null_mut(),
-                held: None,
+                held: VecDeque::new(),
+                count: 0,
+                made: None,
                 woven: None,
                 encoder: None,
                 context,
@@ -1510,12 +1657,10 @@ mod imp {
             for (above, plane) in [(0, rows), (rows, rows / 2)] {
                 let first = u64::from(pitch)
                     .saturating_mul(u64::from(above).saturating_add(u64::from(parity)));
+                let apart = size(pitch).saturating_mul(2);
                 self.context.copy_rows(
-                    (
-                        woven.buffer.saturating_add(first),
-                        buffer.saturating_add(first),
-                    ),
-                    size(pitch).saturating_mul(2),
+                    (woven.buffer.saturating_add(first), apart),
+                    (buffer.saturating_add(first), apart),
                     (size(width), size(field_rows(plane, parity))),
                 )?;
             }
@@ -1532,85 +1677,120 @@ mod imp {
             Ok(Some(frame))
         }
 
-        /// Codes `picture` at each time `times` gives it (`next`: the next picture's time) into `packets`; M6.785: or
-        /// weaves it into the frames of those times.
-        fn code(
-            &mut self,
-            (buffer, pitch, time): Picture,
-            next: Option<i64>,
-            times: &mut GpuTimes<'_>,
-            packets: &mut Vec<HwPacket>,
-        ) -> Result<(), String> {
+        /// The frame with `picture` in its place, and its bytes a row: a decoded one's, or (M6.1166) one made of them.
+        fn frame_of(&mut self, picture: GpuPicture) -> Result<(u64, u32), String> {
+            // SAFETY: outside a parse nothing else references the state.
+            let state = unsafe { &mut *self.state };
+            let of = |number: u64| self.held.iter().find(|held| held.number == number);
+            let is_made = state.place.film.is_some() && state.moments.is_some();
+            if let GpuPicture::Decoded(number) = picture
+                && !is_made
+            {
+                return of(number)
+                    .map(|held| (held.buffer, held.pitch))
+                    .ok_or_else(|| "GPU transcode: a picture is not there any more".to_string());
+            }
+            let pitch = state.frames().pitch;
+            let made = match self.made.take() {
+                Some(made) if made.picture == Some(picture) => made,
+                before => {
+                    let buffer = match before {
+                        Some(before) => before.buffer,
+                        None => {
+                            let buffer = self.context.alloc(state.frame_bytes(pitch))?;
+                            state.made.push(buffer);
+                            buffer
+                        }
+                    };
+                    let held = |number: u64| of(number).map(|held| held.buffer);
+                    state.make(&self.context, (picture, &held), buffer)?;
+                    Made {
+                        buffer,
+                        picture: Some(picture),
+                    }
+                }
+            };
+            let buffer = made.buffer;
+            self.made = Some(made);
+            Ok((buffer, pitch))
+        }
+
+        /// Codes what is `wanted` into `packets`; M6.785: or weaves it into the frame of its time.
+        fn code(&mut self, wanted: GpuShown, packets: &mut Vec<HwPacket>) -> Result<(), String> {
+            let (buffer, pitch) = self.frame_of(wanted.picture)?;
             // SAFETY: outside a parse nothing else references the state.
             let pairs = unsafe { (*self.state).place.pairs };
-            for pts in times(time, next) {
-                let frame = if pairs {
-                    match self.weave((buffer, pitch))? {
-                        Some(frame) => frame,
-                        None => continue,
-                    }
-                } else {
-                    buffer
-                };
-                let encoder = self
-                    .encoder
-                    .as_mut()
-                    .ok_or_else(|| "GPU transcode: no encoder".to_string())?;
-                packets.extend(encoder.encode_device(frame, pitch, pts)?);
-            }
+            let frame = if pairs {
+                match self.weave((buffer, pitch))? {
+                    Some(frame) => frame,
+                    None => return Ok(()),
+                }
+            } else {
+                buffer
+            };
+            let encoder = self
+                .encoder
+                .as_mut()
+                .ok_or_else(|| "GPU transcode: no encoder".to_string())?;
+            packets.extend(encoder.encode_device(frame, pitch, wanted.time)?);
             Ok(())
         }
 
-        /// Codes the pictures shown since the last call, each once the next one's time is known (the last held
-        /// back, unless it is the `end`); their buffers are free again.
-        fn drain(&mut self, times: &mut GpuTimes<'_>, end: bool) -> Result<Vec<HwPacket>, String> {
+        /// The buffers of the pictures before number `needed` are free again.
+        fn let_go(&mut self, needed: u64) {
+            while let Some(held) = self.held.pop_front_if(|held| held.number < needed) {
+                // SAFETY: outside a parse nothing else references the state.
+                unsafe { (*self.state).free.push(held.buffer) };
+            }
+        }
+
+        /// Codes what `shows` wants now that the pictures shown since the last call are there, or (at the `end`) that there
+        /// are no more.
+        fn drain(&mut self, shows: &mut dyn GpuShows, end: bool) -> Result<Vec<HwPacket>, String> {
             // SAFETY: outside a parse nothing else references the state.
             let shown = unsafe { std::mem::take(&mut (*self.state).shown) };
             let mut packets = Vec::new();
-            let mut result = Ok(());
-            let mut done = Vec::new();
             for picture in shown {
-                if let Some(held) = self.held.replace(picture) {
-                    if result.is_ok() {
-                        result = self.code(held, Some(picture.2), times, &mut packets);
-                    }
-                    done.push(held.0);
+                self.held.push_back(Held {
+                    number: self.count,
+                    buffer: picture.buffer,
+                    pitch: picture.pitch,
+                });
+                self.count = self.count.saturating_add(1);
+                for wanted in shows.decoded(picture.time, picture.lines)? {
+                    self.code(wanted, &mut packets)?;
+                }
+                self.let_go(shows.needed());
+            }
+            if end {
+                for wanted in shows.ended()? {
+                    self.code(wanted, &mut packets)?;
                 }
             }
-            if end && let Some(held) = self.held.take() {
-                if result.is_ok() {
-                    result = self.code(held, None, times, &mut packets);
-                }
-                done.push(held.0);
-            }
-            // SAFETY: as above.
-            unsafe {
-                (*self.state).free.extend(done);
-            }
-            result.map(|()| packets)
+            Ok(packets)
         }
 
         pub(crate) fn push(
             &mut self,
             data: &[u8],
             pts: Option<i64>,
-            times: &mut GpuTimes<'_>,
+            shows: &mut dyn GpuShows,
         ) -> Result<Vec<HwPacket>, String> {
             self.context.push()?;
             let result = self
                 .parse(data, 0, pts)
-                .and_then(|()| self.drain(times, false));
+                .and_then(|()| self.drain(shows, false));
             self.context.pop();
             result
         }
 
-        pub(crate) fn finish(&mut self, times: &mut GpuTimes<'_>) -> Result<Vec<HwPacket>, String> {
+        pub(crate) fn finish(&mut self, shows: &mut dyn GpuShows) -> Result<Vec<HwPacket>, String> {
             self.context.push()?;
             let result = (|| {
                 self.parse(&[], CUVID_PKT_ENDOFSTREAM, None)?;
                 // SAFETY: the parse has returned; nothing else references the state now.
                 unsafe { (*self.state).last_moments()? };
-                let mut packets = self.drain(times, true)?;
+                let mut packets = self.drain(shows, true)?;
                 if let Some(encoder) = self.encoder.as_mut() {
                     packets.extend(encoder.finish()?);
                 }
@@ -1679,18 +1859,19 @@ mod imp {
     mod tests {
         use super::super::scale::tests::{Planes, same};
         use super::{
-            CUVID_PKT_ENDOFSTREAM, Context, Frames, GpuPlace, GpuSourceCodec, HwVideoConfig,
-            Transcoder, nv12_bytes, pitch_of,
+            CUVID_PKT_ENDOFSTREAM, Context, Frames, GpuFilm, GpuPlace, GpuSourceCodec,
+            HwVideoConfig, Transcoder, nv12_bytes, pitch_of,
         };
         use crate::hw_video::{HwCodec, scale_of};
         use disccraft_transcode::hd::{GpuScale, reference_picture};
 
-        /// The frames the card's way makes of the H.264 `stream` for its encoder: the bytes a row and the NV12 of each.
+        /// The frames the card's way makes of the H.264 `stream` for its encoder: the bytes a row and the NV12 of each, and
+        /// the lines that come back of the picture in it.
         fn made(
             stream: &[u8],
             place: &GpuPlace,
             (width, height): (u32, u32),
-        ) -> Vec<(u32, Vec<u8>)> {
+        ) -> Vec<(u32, Vec<u8>, Vec<u8>)> {
             let config = HwVideoConfig {
                 codec: HwCodec::H264,
                 width,
@@ -1714,10 +1895,11 @@ mod imp {
             // SAFETY: outside a parse nothing else references the state.
             let shown = unsafe { std::mem::take(&mut (*transcoder.state).shown) };
             let frames = shown
-                .iter()
-                .map(|(buffer, pitch, _)| {
-                    let bytes = nv12_bytes(*pitch, height);
-                    (*pitch, transcoder.context.download(*buffer, bytes).unwrap())
+                .into_iter()
+                .map(|shown| {
+                    let bytes = nv12_bytes(shown.pitch, height);
+                    let frame = transcoder.context.download(shown.buffer, bytes).unwrap();
+                    (shown.pitch, frame, shown.lines)
                 })
                 .collect();
             transcoder.context.pop();
@@ -1761,7 +1943,8 @@ mod imp {
         /// M12.70: what the encoder gets of a coded progressive stream is the processor's path's picture to the bit: the
         /// decoder's pictures (ffmpeg, the outside oracle, gives the same of an H.264 stream), turned or not, scaled
         /// by the filters of "Use Maximum Render Quality", smaller and larger, black around them; a picture of its
-        /// place's own size as decoded. Nothing without an NVIDIA card or ffmpeg.
+        /// place's own size as decoded. M6.1166: and the lines that come back of one that is not turned are the decoder's.
+        /// Nothing without an NVIDIA card or ffmpeg.
         #[test]
         fn the_encoders_pictures_are_the_processors() {
             let Some(ffmpeg) = disccraft_test_support::ffmpeg() else {
@@ -1822,9 +2005,11 @@ mod imp {
                 let [_, _, columns, rows] = area;
                 let on_its_side = turn[0] == 0;
                 let shown = if on_its_side { (360, 640) } else { (640, 360) };
+                let film = (turn == GpuPlace::UPRIGHT).then_some(GpuFilm { first: 1, apart: 7 });
                 let place = GpuPlace {
                     shown: Some(shown),
                     area,
+                    film,
                     turn,
                     colours: None,
                     fields: false,
@@ -1836,7 +2021,7 @@ mod imp {
                 let pictures = made(&stream, &place, frame);
                 assert_eq!(pictures.len(), 6, "{turn:?} {area:?}");
                 let luma = width * height;
-                for ((pitch, picture), source) in
+                for ((pitch, picture, lines), source) in
                     pictures.iter().zip(raw.chunks_exact(luma * 3 / 2))
                 {
                     // A picture kept as it is has the decoder's rows, one of the kernels its own.
@@ -1848,6 +2033,10 @@ mod imp {
                         rows: frame.1,
                     };
                     let (y, chroma) = source.split_at(luma);
+                    let some = y.chunks_exact(width).skip(1).step_by(7);
+                    let wanted: Vec<u8> =
+                        some.filter(|_| film.is_some()).flatten().copied().collect();
+                    assert!(*lines == wanted, "{area:?}: {} bytes of lines", lines.len());
                     let (u, v) = chroma.split_at(luma / 4);
                     let half = (width / 2, height / 2);
                     let ((y, size), (u, _), (v, _)) = (
@@ -1871,7 +2060,7 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use super::{GpuPlace, GpuSourceCodec, GpuTimes};
+    use super::{GpuPlace, GpuShows, GpuSourceCodec};
     use crate::hw_video::{HwPacket, HwVideoConfig};
 
     pub(crate) struct Transcoder;
@@ -1889,14 +2078,14 @@ mod imp {
             &mut self,
             _data: &[u8],
             _pts: Option<i64>,
-            _times: &mut GpuTimes<'_>,
+            _shows: &mut dyn GpuShows,
         ) -> Result<Vec<HwPacket>, String> {
             Err("GPU transcode: only on Windows here".to_string())
         }
 
         pub(crate) fn finish(
             &mut self,
-            _times: &mut GpuTimes<'_>,
+            _shows: &mut dyn GpuShows,
         ) -> Result<Vec<HwPacket>, String> {
             Ok(Vec::new())
         }

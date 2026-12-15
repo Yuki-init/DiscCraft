@@ -524,8 +524,8 @@ fn write_atomic(json: &str, tmp: &Path, target: &Path) -> Result<(), ProjectErro
         .map_err(|e| io_error(tmp, e))?;
     file.sync_all().map_err(|e| io_error(tmp, e))?;
     drop(file);
-    fs::rename(tmp, target).map_err(|e| io_error(target, e))?;
-    Ok(())
+    // M6.1183: the project is replaced whole or not at all, and a program reading it for a moment is waited out.
+    crate::finish_file(tmp, target).map_err(|e| io_error(target, e))
 }
 
 fn io_error(path: &Path, error: std::io::Error) -> ProjectError {

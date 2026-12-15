@@ -655,7 +655,7 @@ fn skip_scaling_list(bits: &mut Bits<'_>, size: u32) -> Option<()> {
 }
 
 /// A bit reader over a NAL payload that steps over emulation prevention bytes (00 00 03).
-struct Bits<'a> {
+pub(crate) struct Bits<'a> {
     data: &'a [u8],
     /// The next byte.
     at: usize,
@@ -668,7 +668,7 @@ struct Bits<'a> {
 }
 
 impl<'a> Bits<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self {
             data,
             at: 0,
@@ -678,7 +678,7 @@ impl<'a> Bits<'a> {
         }
     }
 
-    fn bit(&mut self) -> Option<u32> {
+    pub(crate) fn bit(&mut self) -> Option<u32> {
         if self.used == 0 && self.zeros >= 2 && self.data.get(self.at) == Some(&3) {
             self.at = self.at.checked_add(1)?;
             self.zeros = 0;
@@ -699,7 +699,7 @@ impl<'a> Bits<'a> {
         Some(u32::from(bit))
     }
 
-    fn read(&mut self, count: u8) -> Option<u32> {
+    pub(crate) fn read(&mut self, count: u8) -> Option<u32> {
         let mut value = 0u32;
         for _ in 0..count.min(32) {
             value = value << 1 | self.bit()?;
@@ -708,7 +708,7 @@ impl<'a> Bits<'a> {
     }
 
     /// An unsigned Exp-Golomb code (9.1).
-    fn ue(&mut self) -> Option<u32> {
+    pub(crate) fn ue(&mut self) -> Option<u32> {
         let mut zeros = 0u8;
         while self.bit()? == 0 {
             zeros += 1;

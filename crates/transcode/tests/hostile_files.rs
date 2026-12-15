@@ -1,7 +1,8 @@
 //! Rule 1 (AGENTS.md): every byte of a source file is hostile. Small files of each container and codec DiscCraft
 //! reads with its own code (AVI with FFV1, H.263, PNG, Hap, r210, r10k and
 //! MPEG-2; raw DV and DV in AVI, QuickTime and MXF; Ogg Theora;
-//! MPEG-2 elementary streams and program streams; raw AC-3; transport streams and Blu-ray clips with DTS; Matroska
+//! MPEG-2 elementary streams and program streams; raw AC-3; transport streams, one with DVB subtitles, one with Japanese
+//! captions, one with teletext, and Blu-ray clips with DTS; Matroska
 //! and MP4 with subtitles, chapters and languages; WAV and AIFF) are damaged the ways a file can be (truncations,
 //! the header bytes set to 0xFF and flipped, seeded random changes), and every reader the program runs on an import
 //! (probes, first and later frames, field order, GOP starts, stream types, subtitles and their extraction, chapters,
@@ -20,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
 
+use disccraft_test_support::broadcast::{Stream, arib, teletext, with_streams};
 use disccraft_test_support::{TempDir, ffmpeg};
 use disccraft_transcode::BdSubtitlePart;
 
@@ -113,6 +115,11 @@ fn read_everything(path: &Path, scratch: &Path) {
 /// Makes `name` with ffmpeg (`args` between the inputs and the output) and reads every damaged copy of it, each on
 /// a thread of its own with a time limit; fails with every case that panicked or did not come back.
 fn hostile(name: &str, inputs: &[&str], args: &[&str], random: usize) {
+    hostile_with(name, inputs, args, random, &[]);
+}
+
+/// [`hostile`] with `streams` put into the transport stream that ffmpeg made.
+fn hostile_with(name: &str, inputs: &[&str], args: &[&str], random: usize, streams: &[Stream]) {
     let Some(ffmpeg) = ffmpeg() else {
         eprintln!("skipped: no ffmpeg");
         return;
@@ -123,6 +130,7 @@ fn hostile(name: &str, inputs: &[&str], args: &[&str], random: usize) {
         "1\n00:00:00,000 --> 00:00:00,400\nHello\n\n2\n00:00:00,400 --> 00:00:00,800\nWorld\n\n",
     )
     .unwrap();
+    std::fs::write(dir.join("subs.sup"), pictures()).unwrap();
     std::fs::write(dir.join("chapters.txt"), ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=300\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=300\nEND=800\ntitle=Two\n").unwrap();
     let clean = dir.join(name);
     let status = Command::new(ffmpeg)
@@ -134,6 +142,10 @@ fn hostile(name: &str, inputs: &[&str], args: &[&str], random: usize) {
         .status()
         .unwrap();
     assert!(status.success(), "ffmpeg made no {name}");
+    if !streams.is_empty() {
+        let made = std::fs::read(&clean).unwrap();
+        std::fs::write(&clean, with_streams(&made, streams)).unwrap();
+    }
     // The clean file is read, or the damaged ones test nothing: its first picture, or (no picture) its sound.
     let sound_only = matches!(
         Path::new(name).extension().and_then(|e| e.to_str()),
@@ -205,6 +217,25 @@ fn hostile(name: &str, inputs: &[&str], args: &[&str], random: usize) {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// Two subtitles that are pictures, as a Blu-ray has them.
+fn pictures() -> Vec<u8> {
+    let of = |start: u64| disccraft_pgs::Subtitle {
+        start: start * 9_000,
+        end: (start + 3) * 9_000,
+        x: 10,
+        y: 30,
+        width: 40,
+        height: 12,
+        pixels: (0..480u16).map(|at| (at / 7 % 3) as u8).collect(),
+        palette: vec![
+            disccraft_pgs::rgba_to_entry(1, [255, 255, 255, 255], 48),
+            disccraft_pgs::rgba_to_entry(2, [0, 0, 0, 128], 48),
+        ],
+        forced: false,
+    };
+    disccraft_pgs::to_sup(&disccraft_pgs::encode_subtitles(&[of(0), of(4)], 64, 48).unwrap())
 }
 
 const PICTURE: [&str; 4] = ["-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10"];
@@ -445,6 +476,65 @@ fn hostile_transport_streams() {
         ],
         40,
     );
+}
+
+/// M6.1125: a television recording with DVB subtitles.
+#[test]
+fn hostile_dvb_subtitles() {
+    let inputs = [&PICTURE[..], &["-i", "subs.sup"]].concat();
+    let coding = ["-t", "0.8", "-c:v", "mpeg2video", "-c:s", "dvbsub"];
+    hostile("c.ts", &inputs, &coding, 60);
+}
+
+/// M6.1126: a television recording with Japanese captions.
+#[test]
+fn hostile_japanese_captions() {
+    // The screen is cleared, characters of several sets and sizes at a place, a drawing, colours, a wait.
+    let text = b"\x0C\x9B7 S\x9B170;30 _\x9B36;36 W\x1C\x47\x42\x8A$3$s\x88\x83\xB3\xF3\x1B)\x20A\x0E!\x0F\x9D\x20D$O";
+    let captions = Stream {
+        pid: 0x130,
+        descriptors: arib::DESCRIPTORS.to_vec(),
+        packets: vec![
+            (0, arib::management(&[(b"jpn", 0x80)], &[])),
+            (9_000, arib::statement(0, text)),
+            (45_000, arib::statement(0, b"\x0C")),
+        ],
+    };
+    let coding = ["-t", "0.8", "-c:v", "mpeg2video"];
+    hostile_with("d.ts", &PICTURE, &coding, 60, &[captions]);
+}
+
+/// M6.1127: a television recording with teletext.
+#[test]
+fn hostile_teletext() {
+    let page = |rows: &[(u8, &[u8])], additions: &[(u8, u8, Vec<u32>)]| {
+        teletext::packet(&[teletext::Page {
+            magazine: 8,
+            number: 0x88,
+            control: teletext::subtitle(1),
+            rows,
+            additions,
+        }])
+    };
+    let rows: [(u8, &[u8]); 2] = [
+        (20, b"\x0D\x0B\x0BTall\x0A"),
+        (22, b"\x03\x0B\x0BGr}~e\x1B{\x0A"),
+    ];
+    let additions = [
+        (
+            26,
+            0,
+            vec![60 | 4 << 6, 5 | 0x12 << 6 | 0x65 << 11, 63 | 0x1F << 6],
+        ),
+        (28, 0, vec![0, 0]),
+    ];
+    let pages = Stream {
+        pid: 0x150,
+        descriptors: teletext::descriptor(&[(b"deu", 2, 8, 0x88)]),
+        packets: vec![(9_000, page(&rows, &additions)), (45_000, page(&[], &[]))],
+    };
+    let coding = ["-t", "0.8", "-c:v", "mpeg2video"];
+    hostile_with("e.ts", &PICTURE, &coding, 60, &[pages]);
 }
 
 #[test]

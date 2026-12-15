@@ -4,25 +4,49 @@
 //! pictures of 23.976. A clip that is encoded gets as many pictures as end nearest its end on the timeline (M6.810), but
 //! one that goes on the disc as it is has the pictures it has, up to half a frame more or less than the timeline counts
 //! for it. Each such clip moved the ones after it by that much from their sound: a timeline of sixty of them was up to a
-//! second off at its end. No picture can be left out of such a clip, or shown twice, without encoding it, so what goes
-//! with the pictures is moved to them instead: each clip's sound to the frame nearest its first picture, chapters and
-//! subtitles to its very time.
+//! second off at its end. M6.1165: such a clip gets a picture more, or one fewer, for the next one to start where the
+//! timeline has it ([`super::hd`]). Where that cannot be (nothing is encoded, or a player's buffer does not hold it), what
+//! goes with the pictures is moved to them instead: the clip's sound to the frame nearest its first picture, chapters and
+//! subtitles to its very time. The others stay at their places.
 
 use disccraft_dvd::SubtitleTrack;
 use disccraft_project::{AudioClip, Project, Timeline};
 
 /// Ticks a second of the times on a disc (27 MHz).
 const CLOCK: i128 = 27_000_000;
-/// How far (27 MHz) a title's clips may be from their places on the timeline: 25 milliseconds. That is more than half a
-/// picture of 23.976 a second, what clips that are encoded are at most: such titles stay as they were.
-const NEAR: i64 = 675_000;
+/// What the times are rounded by, or more (a tick of 90 kHz).
+const ROUNDED: i64 = 300;
 
-/// Where the clips of a title start, on its timeline and on the disc (27 MHz from the title's start), for a title whose
-/// pictures are not where the timeline has them.
+/// The start of a clip of a title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Start {
+    /// The frame of the timeline it starts at.
+    pub(crate) frame: u64,
+    /// The picture of the title that is its first one to be shown.
+    pub(crate) picture: u64,
+    /// M6.1165: how many of its pictures are not shown before that.
+    pub(crate) hidden: u64,
+    /// It is one part of the file with the clip before it, and both go on the disc as they are.
+    pub(crate) goes_on: bool,
+}
+
+/// [`Start`] in times (27 MHz from the title's start).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Place {
+    timeline: i64,
+    /// Where that time is on the disc: the timeline's own when the clip is at most half a picture from it, which is as near
+    /// as its pictures can be.
+    disc: i64,
+    /// When the first of its pictures is shown that is not hidden behind the clip before it, if any is.
+    shown: Option<i64>,
+}
+
+/// Where the clips of a title start, on its timeline and on the disc, for a title whose pictures are not all where the
+/// timeline has them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Places {
-    /// Each clip's start on the timeline and on the disc, in order.
-    starts: Vec<(i64, i64)>,
+    /// Each clip's, in order.
+    starts: Vec<Place>,
     /// The disc standard's frames a second (numerator, denominator): what the timeline counts.
     standard: (u32, u32),
 }
@@ -35,33 +59,65 @@ fn time_of(count: u64, (num, den): (u32, u32)) -> Option<i64> {
 }
 
 impl Places {
-    /// The places of clips that start at `clips`, each a frame of the timeline (`standard` a second) and a picture of the
-    /// title (`hd` a second); `None` when all of them are near enough.
+    /// The places of the clips that start at `clips` of a title of `hd` pictures a second, on a timeline of `standard` frames;
+    /// `None` when all of them are near enough.
     pub(crate) fn of(
-        clips: impl Iterator<Item = (u64, u64)>,
+        clips: impl Iterator<Item = Start>,
         standard: (u32, u32),
         hd: (u32, u32),
     ) -> Option<Self> {
-        let starts = clips
-            .map(|(frame, picture)| Some((time_of(frame, standard)?, time_of(picture, hd)?)))
-            .collect::<Option<Vec<_>>>()?;
+        let near = time_of(1, hd)? / 2 + ROUNDED;
+        let mut starts: Vec<Place> = Vec::new();
+        for clip in clips {
+            let timeline = time_of(clip.frame, standard)?;
+            let first = time_of(clip.picture, hd)?;
+            let before = starts.last().filter(|_| clip.goes_on);
+            let disc = match before {
+                // As far from its time as the part of the file it is in.
+                Some(before) => {
+                    timeline.saturating_add(before.disc.saturating_sub(before.timeline))
+                }
+                None => {
+                    let disc = first.saturating_sub(time_of(clip.hidden, hd)?);
+                    let far = disc.abs_diff(timeline) > near.unsigned_abs();
+                    if far { disc } else { timeline }
+                }
+            };
+            starts.push(Place {
+                timeline,
+                disc,
+                shown: (clip.hidden > 0).then_some(first),
+            });
+        }
         starts
             .iter()
-            .any(|(timeline, disc)| timeline.abs_diff(*disc) > NEAR.unsigned_abs())
+            .any(|place| place.disc != place.timeline || place.shown.is_some())
             .then_some(Self { starts, standard })
     }
 
     /// Where the time `time` of the timeline is on the disc (27 MHz from the title's start): as far behind its clip's
-    /// first picture as it is behind the clip's start, and no further than the next clip's.
+    /// first picture as it is behind the clip's start, and no further than the next clip's. M6.1165: and not before the first
+    /// of its pictures that is shown.
     pub(crate) fn time(&self, time: i64) -> i64 {
-        let next = self.starts.partition_point(|(start, _)| *start <= time);
-        let end = self.starts.get(next).map_or(i64::MAX, |(_, disc)| *disc);
-        let (start, disc) = next
-            .checked_sub(1)
-            .and_then(|clip| self.starts.get(clip))
-            .copied()
-            .unwrap_or_default();
-        disc.saturating_add(time.saturating_sub(start)).min(end)
+        let (clip, end) = self.clip_at(time);
+        let shown = clip.and_then(|clip| clip.shown);
+        let on_disc = Self::moved(clip, time).min(end);
+        shown.map_or(on_disc, |shown| on_disc.max(shown))
+    }
+
+    /// The clip that plays at the time `time` of the timeline, if one has started, and where the next one is on the disc.
+    fn clip_at(&self, time: i64) -> (Option<&Place>, i64) {
+        let next = self.starts.partition_point(|clip| clip.timeline <= time);
+        let end = self.starts.get(next).map_or(i64::MAX, |clip| clip.disc);
+        let clip = next.checked_sub(1).and_then(|clip| self.starts.get(clip));
+        (clip, end)
+    }
+
+    /// Where the time `time` of the timeline, in the clip `clip`, is on the disc.
+    fn moved(clip: Option<&Place>, time: i64) -> i64 {
+        clip.map_or(time, |clip| {
+            time.saturating_sub(clip.timeline).saturating_add(clip.disc)
+        })
     }
 
     /// The frame of the disc's standard nearest to where frame `frame` of the timeline is on the disc.
@@ -71,7 +127,9 @@ impl Places {
         };
         let (num, den) = self.standard;
         let per = (i128::from(den) * CLOCK).max(1);
-        let found = (i128::from(self.time(time)) * i128::from(num) + per / 2).div_euclid(per);
+        let (clip, end) = self.clip_at(time);
+        let on_disc = Self::moved(clip, time).min(end);
+        let found = (i128::from(on_disc) * i128::from(num) + per / 2).div_euclid(per);
         u32::try_from(found).unwrap_or(0)
     }
 
@@ -140,15 +198,62 @@ fn length_of(project: &Project, clip: &AudioClip, standard: (u32, u32)) -> Optio
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::Places;
+    use super::{Places, Start};
     use disccraft_project::{AssetId, AudioClip, AudioTrack, Project};
 
     const NTSC: (u32, u32) = (30_000, 1001);
     const FILM: (u32, u32) = (24_000, 1001);
 
+    /// A clip that starts at the frame `frame` with the picture `picture`.
+    fn start(frame: u64, picture: u64) -> Start {
+        Start {
+            frame,
+            picture,
+            hidden: 0,
+            goes_on: false,
+        }
+    }
+
     /// Clips of 42 pictures, 52.5 frames: 53 on the timeline.
     fn places(clips: u64) -> Option<Places> {
-        Places::of((0..clips).map(|clip| (clip * 53, clip * 42)), NTSC, FILM)
+        let starts = (0..clips).map(|clip| start(clip * 53, clip * 42));
+        Places::of(starts, NTSC, FILM)
+    }
+
+    /// M6.1165: a clip whose first pictures are hidden behind the one before it: its sound is at its place, a chapter at its
+    /// start at the first picture it shows. And clips of one part of a file are as far from their times as the first is.
+    #[test]
+    fn hidden_pictures_move_only_what_is_on_them() {
+        let second = |pictures: i64| pictures * 27_000_000 * 1001 / 24_000;
+        let frame = |frame: i64| frame * 27_000_000 * 1001 / 30_000;
+        // The second clip belongs at 40.8 pictures, the nearest one is 41; the one before it ends at 42.
+        let hidden = Start {
+            hidden: 1,
+            ..start(51, 42)
+        };
+        let places = Places::of([start(0, 0), hidden].into_iter(), NTSC, FILM).unwrap();
+        assert_eq!(places.time(frame(51)), second(42));
+        assert_eq!(places.time(frame(52)), second(42));
+        assert_eq!(places.time(frame(53)), frame(53));
+        assert_eq!(places.frame(51), 51);
+        // Three pictures of 24 a second late: so is the clip that goes on from it, whatever picture is its first.
+        let goes_on = Start {
+            goes_on: true,
+            ..start(101, 85)
+        };
+        let clips = [start(0, 0), start(50, 43), goes_on, start(150, 120)];
+        let places = Places::of(clips.into_iter(), NTSC, FILM).unwrap();
+        let late = second(43) - frame(50);
+        assert_eq!(places.time(frame(50)), second(43));
+        assert_eq!(places.time(frame(101)), frame(101) + late);
+        assert_eq!(places.time(frame(150)), frame(150));
+        assert_eq!(places.frame(101), 105);
+        // Half a picture is as near as can be, at any rate.
+        assert_eq!(
+            Places::of([start(5, 10)].into_iter(), NTSC, (60_000, 1001)),
+            None
+        );
+        assert!(Places::of([start(5, 11)].into_iter(), NTSC, (60_000, 1001)).is_some());
     }
 
     #[test]
@@ -205,10 +310,10 @@ mod tests {
     #[test]
     fn places_out_of_range_are_not_moved() {
         assert_eq!(
-            Places::of([(0, 0), (u64::MAX, 1)].into_iter(), NTSC, FILM),
+            Places::of([start(0, 0), start(u64::MAX, 1)].into_iter(), NTSC, FILM),
             None
         );
-        assert_eq!(Places::of([(0, 9)].into_iter(), (0, 0), (0, 0)), None);
+        assert_eq!(Places::of([start(0, 9)].into_iter(), (0, 0), (0, 0)), None);
     }
 
     #[test]

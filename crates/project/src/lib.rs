@@ -2,7 +2,8 @@
 //!
 //! This crate owns the serializable document model for a DVD / Blu-ray authoring
 //! project. It intentionally contains no engine, UI, or filesystem side effects
-//! except for the explicit save/load helpers in [`io`].
+//! except for the explicit save/load helpers in [`io`] and the putting of a finished
+//! file in its place that every crate above shares ([`finish_file`], M6.1183).
 
 #![deny(
     clippy::unwrap_used,
@@ -32,6 +33,8 @@ mod folder;
 mod graphic;
 mod hd_frame;
 mod ids;
+mod in_place;
+pub use in_place::{finish_cached, finish_file, part_of, part_tag, rename, retried};
 mod io;
 mod library;
 mod library_layers;
@@ -43,7 +46,10 @@ mod model;
 mod pages;
 pub use pages::{MAX_COMPOSED_BUTTONS, MAX_COMPOSED_PAGES};
 mod parental_bd;
+mod programs;
+pub use programs::program_on_path;
 mod quantize;
+mod reach;
 mod references;
 mod relink;
 mod remove;
@@ -60,6 +66,7 @@ mod transition;
 pub use parental_bd::ParentalClip;
 
 mod user_ops;
+pub mod version;
 mod words;
 pub use arrange::{
     Align, Arrange, Axis, align_rects, arranged_order, bounds, distribute_rects, free_offset,
@@ -97,10 +104,10 @@ pub use lists::{
 pub use menu::{AUTO_LEADING, LINE_PITCHES, MAX_LINE_PITCH, MIN_LINE_PITCH};
 pub use menu::{
     Button, DEFAULT_TEXT_SIZE, LETTERBOX_MOST_BUTTONS, MAX_BUTTONS, MAX_FONT_NAME_CHARS,
-    MAX_LEADING, MAX_MENU_AUDIO_SECONDS, MAX_MENU_SECONDS, MAX_MENU_TEXTS, MAX_TEXT_CHARS,
-    MAX_TEXT_SIZE, MAX_TRACKING, MIN_LEADING, MIN_TEXT_SIZE, MIN_TRACKING, MenuBackground,
-    MenuText, Rect, TextAlign, TextCaps, TextFormat, TextThread, auto_button_rect, frame_size,
-    safe_area_guides,
+    MAX_LEADING, MAX_LOOP_SECONDS, MAX_MENU_AUDIO_SECONDS, MAX_MENU_SECONDS, MAX_MENU_TEXTS,
+    MAX_TEXT_CHARS, MAX_TEXT_SIZE, MAX_TRACKING, MIN_LEADING, MIN_TEXT_SIZE, MIN_TRACKING,
+    MenuBackground, MenuText, Rect, TextAlign, TextCaps, TextFormat, TextThread, auto_button_rect,
+    frame_size, safe_area_guides,
 };
 pub use menu::{ButtonDefaults, ButtonKind, NO_PSD_PAGE, PopupBackground, RouteOptions, WrapMode};
 pub use menu::{
@@ -138,6 +145,7 @@ pub use model::{
 pub use model::{FLOWCHART_DISC, FLOWCHART_LIMIT, FlowPoint, LayerBreakPoint};
 pub use model::{MAX_PARENTAL_CHAPTERS, ParentalChapter, ParentalVariant, bd_parental_age};
 pub use quantize::{diffuse_colors, reduce_colors};
+pub use reach::Reached;
 pub use replace::{DesignButton, MenuDesign};
 pub use rom::{
     BD_ROOT_NAMES, MAX_ROM_DEPTH, MAX_ROM_ENTRIES, RomContent, RomFile, rom_content, rom_disc_bytes,

@@ -8,6 +8,7 @@
 //!    の描き方を移したもの。M9.12）: 目盛り、チャプターポイントの旗、青い再生ヘッド。押す・ドラッグで動かす。
 
 use crate::DiscCraftApp;
+use crate::accessible::{Accessible as _, Item};
 use crate::craft_timeline::{self, style};
 use crate::i18n::{tl, tlf};
 use crate::icons::{self, Icon};
@@ -166,7 +167,7 @@ impl DiscCraftApp {
             ui,
             ui.scope_id().with("monitor_time"),
             (row1.right_center(), Align2::RIGHT_CENTER),
-            &now_text,
+            (tl!("Playhead"), &now_text),
             time_font,
         ) {
             crate::hot_text::HotChange::Frames(frames) => {
@@ -325,7 +326,7 @@ impl DiscCraftApp {
             pos2(row1.min.x, row1.max.y + 4.0),
             vec2(row1.width(), SCRUB),
         );
-        if let Some(seconds) = scrub_bar(ui, bar, (now, end, fps), &points) {
+        if let Some(seconds) = scrub_bar(ui, bar, (now, end, fps), &now_text, &points) {
             self.playback = None;
             set_playhead_seconds(&ctx, id, seconds);
         }
@@ -370,17 +371,19 @@ impl DiscCraftApp {
         let Some(id) = self.viewer_timeline() else {
             return;
         };
+        // M6.1187: a row or a tile with the keyboard keeps the arrows, Home and End for its list.
+        let row = crate::panel_keys::row_has_keys(ctx);
         let (frames, jump) = ctx.input_mut(|input| {
             let mut frames = 0_i32;
-            while input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+            while !row && input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
                 frames = frames.saturating_sub(1);
             }
-            while input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+            while !row && input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
                 frames = frames.saturating_add(1);
             }
-            let jump = if input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+            let jump = if !row && input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
                 Some(Jump::Start)
-            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+            } else if !row && input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
                 Some(Jump::End)
             } else if input.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) {
                 Some(Jump::Previous)
@@ -477,6 +480,7 @@ fn bar_button(ui: &mut Ui, rect: Rect, icon: Icon, enabled: bool, tip: &str) -> 
                 Sense::hover()
             },
         )
+        .named(tip, (enabled, false))
         .tip(tip);
     let hovered = enabled && response.hovered();
     if hovered {
@@ -504,13 +508,16 @@ fn scrub_bar(
     ui: &mut Ui,
     bar: Rect,
     (now, end, fps): (f64, f64, f64),
+    shown: &str,
     points: &[f64],
 ) -> Option<f64> {
-    let response = ui.interact(
-        bar,
-        ui.scope_id().with("monitor_scrub"),
-        Sense::click_and_drag(),
-    );
+    let response = ui
+        .interact(
+            bar,
+            ui.scope_id().with("monitor_scrub"),
+            Sense::click_and_drag(),
+        )
+        .item(|| Item::slider(tl!("Playhead"), shown.to_owned()));
     let painter = ui.painter();
     let x_of = |seconds: f64| bar.min.x + ((seconds / end).clamp(0.0, 1.0) as f32) * bar.width();
 

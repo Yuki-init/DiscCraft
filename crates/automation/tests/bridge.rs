@@ -19,7 +19,8 @@ const TOKEN: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba98765
 /// answer as the application does, anything else is refused. The server is the application's (craft-automation's);
 /// a thread answers its requests in the window's place.
 fn control_channel(roots: &Roots) -> SocketAddr {
-    let project = roots.project_file().to_string_lossy().into_owned();
+    let file = roots.project_file().to_string_lossy().into_owned();
+    let project = roots.project();
     let ctx = egui::Context::default();
     let (requests, listening) = craft_automation::server::listen(
         0,
@@ -34,10 +35,13 @@ fn control_channel(roots: &Roots) -> SocketAddr {
         while let Ok(request) = requests.recv() {
             let params = &request.params;
             let reply = match request.method.as_str() {
+                "command" if params["command"] == "project.inspect" => {
+                    json!({ "ok": true, "result": project })
+                }
                 "command" => json!({ "ok": true, "result": { "ran": params } }),
                 // The window's project, as the application answers `status`.
                 "status" => {
-                    json!({ "ok": true, "result": { "project": project, "unsaved": true } })
+                    json!({ "ok": true, "result": { "project": file, "unsaved": true } })
                 }
                 "inspect" => json!({ "ok": true, "result": { "inspect": {}, "check": [] } }),
                 "screenshot" => {
@@ -57,6 +61,7 @@ fn control_channel(roots: &Roots) -> SocketAddr {
 struct Roots {
     read: TempDir,
     write: TempDir,
+    elsewhere: TempDir,
 }
 
 impl Roots {
@@ -64,6 +69,7 @@ impl Roots {
         Self {
             read: TempDir::new("bridge-read").unwrap(),
             write: TempDir::new("bridge-write").unwrap(),
+            elsewhere: TempDir::new("bridge-elsewhere").unwrap(),
         }
     }
 
@@ -75,6 +81,13 @@ impl Roots {
     /// The folder the test's tools may write.
     fn write(&self) -> std::path::PathBuf {
         std::fs::canonicalize(&self.write).unwrap()
+    }
+
+    /// The stand-in window's project: its ROM content is a folder outside both roots.
+    fn project(&self) -> Value {
+        let mut project = disccraft_project::Project::default();
+        project.settings.rom_content = Some(self.elsewhere.to_string_lossy().into_owned());
+        serde_json::to_value(project).unwrap()
     }
 
     /// The stand-in window's project file, in the read root only.
@@ -262,4 +275,35 @@ fn the_bridge_keeps_commands_inside_the_roots() {
             .unwrap()
             .contains("open.dcproj")
     );
+}
+
+/// M6.1132: the files the window's project brings with it are checked too, and the window is told to keep its
+/// transcodes out of a folder that may only be read.
+#[test]
+fn the_bridge_checks_what_the_windows_project_uses() {
+    let roots = Roots::new();
+    let address = control_channel(&roots);
+    let mut server = started(address, TOKEN, &roots);
+    let mut execute = |command: &str, params: Value| {
+        let reply = call(
+            &mut server,
+            2,
+            "tools/call",
+            json!({ "name": "disccraft_execute", "arguments": { "command": command, "params": params } }),
+        );
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        (reply["result"]["isError"] == json!(true), text.to_owned())
+    };
+    let disc = shown(&roots.write()).join("disc.iso");
+    let (refused, why) = execute("build.start", json!({ "output": "iso", "path": disc }));
+    assert!(refused, "{why}");
+    assert!(why.contains("ROM content"), "{why}");
+    // The project's own transcodes would be in the read root.
+    let (refused, ran) = execute(
+        "build.transcode",
+        json!({ "output": "iso", "path": disc, "asset": 1 }),
+    );
+    assert!(!refused, "{ran}");
+    let ran: Value = serde_json::from_str(&ran).unwrap();
+    assert_eq!(ran["ran"]["params"]["projectCache"], false, "{ran}");
 }

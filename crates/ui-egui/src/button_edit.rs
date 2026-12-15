@@ -480,9 +480,10 @@ impl DiscCraftApp {
 
     /// メニュービューアで、選んでいるボタンを矢印キーで動かす（Shift で 10 ピクセルずつ）。
     pub(crate) fn nudge_buttons(&mut self, ctx: &egui::Context, menu: &Menu, frame: (u16, u16)) {
-        // M6.519: an open list or menu (a link field's) takes the arrow keys.
+        // M6.519: an open list or menu (a link field's) takes the arrow keys. M6.1187: the Menu Viewer's canvas with the
+        // keyboard leaves them here; a row with it keeps them.
         if self.selected_buttons.is_empty()
-            || ctx.egui_wants_keyboard_input()
+            || crate::panel_keys::keys_taken(ctx)
             || egui::Popup::is_any_open(ctx)
         {
             return;

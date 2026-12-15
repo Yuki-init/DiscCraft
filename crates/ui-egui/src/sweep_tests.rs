@@ -1,8 +1,8 @@
 //! M6.603: the UI sweep: what a person can press in DiscCraft's window, pressed by a test.
 //!
 //! A project with something of every kind is made through the engine's commands: a timeline with sound, subtitles
-//! and chapters, an empty timeline (with nothing selected only: an error, the preview stays shut; the project is
-//! otherwise whole, so the preview opens), menus whose buttons link to each other (and to the slideshow) and one with
+//! and chapters, an empty timeline (with nothing selected only; nothing leads to it, so that it is left off the disc and
+//! the preview opens without it), menus whose buttons link to each other (and to the slideshow) and one with
 //! no buttons (an item with several problems for Check Project), a picture, a shape and a text on the main menu, a
 //! slideshow, a playlist and a chapter playlist, first play. For each kind of
 //! selection (nothing, an asset, a timeline, a menu with its first button, a slideshow, a playlist, a chapter
@@ -17,8 +17,9 @@
 //! drag dragged a step each way and onto the other parts of the window.
 //!
 //! What counts as a problem: a panic in a pass (it stops that run; the sweep goes on with a new window) or one the app
-//! caught, a widget id used twice in a pass (egui paints "Second use of … ID"), a job that stopped unexpectedly, and a
-//! pass slower than 10 s; a pass that does not end (a freeze) stops the tests with how it was reached. The sandbox
+//! caught, a widget id used twice in a pass (egui paints "Second use of … ID"), a button of a picture or a symbol alone
+//! without a name for assistive technology ([`unnamed_widgets`]), a job that stopped unexpectedly, and a pass slower
+//! than 10 s; a pass that does not end (a freeze) stops the tests with how it was reached. The sandbox
 //! ([`crate::sandbox`]) keeps it all in the process: no program is started, no disc written, no sound played; file
 //! dialogs are cancelled.
 //!
@@ -185,8 +186,7 @@ struct Ids {
     asset: AssetId,
     timeline: TimelineId,
     menu: MenuId,
-    /// With [`Pick::PsdMenu`] only.
-    psd_menu: Option<MenuId>,
+    psd_menu: MenuId,
     slideshow: u64,
     playlist: u64,
     chapter_playlist: u64,
@@ -273,6 +273,10 @@ struct Seen {
     texts: Vec<(String, egui::Rect)>,
     /// The small shapes painted (a port, a handle, an icon): where they are seen.
     marks: Vec<egui::Rect>,
+    /// The buttons that show only a picture or a symbol and have no name.
+    unnamed: Vec<Unnamed>,
+    /// The rows that the keys of their list do not go to (M6.1186).
+    unkeyed: Vec<Unnamed>,
     /// The drags and the items on canvases are in `controls` too.
     full: bool,
 }
@@ -291,8 +295,8 @@ struct World {
 }
 
 /// The files the project is made of (and file dialogs are answered with), in `dir`.
-/// (`psd`: the layered PSD too, for [`Pick::PsdMenu`] alone: PhotoCraft starts some 30 threads for each read of a
-/// PSD, which takes seconds on the gate's busy machine though 13 ms on a quiet one.)
+/// (`psd`: the layered PSD too, which the sweeps have and the other tests leave out. M9.164: in every sweep's project,
+/// not in [`Pick::PsdMenu`]'s alone, as reading one of this size no longer takes seconds on the gate's busy machine.)
 pub(crate) fn write_files(dir: &Path, psd: bool) -> Vec<PathBuf> {
     std::fs::create_dir_all(dir).unwrap();
     // A second of quiet 48 kHz stereo sound.
@@ -353,13 +357,25 @@ pub(crate) fn write_files(dir: &Path, psd: bool) -> Vec<PathBuf> {
 
 /// A layered PSD made as menus are in Photoshop (M6.614): a background, a hidden layer, two button sets (one with a
 /// subpicture layer), a plain group and a page's `(#)` group with its own buttons: imported as a menu with two pages.
-/// Written once (its pages are then drawn from the menus' cache, kept by the file's time, in every run).
+/// Written once (its pages are then drawn from the menus' cache, kept by the file's time, in every run). M9.164: made
+/// once in the process, then copied: PhotoCraft's writer takes seconds on the gate's busy machine.
 pub(crate) fn write_menu_psd(dir: &Path) -> PathBuf {
-    use disccraft_photo::PsdLayer;
+    static MADE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     let path = dir.join("menu.psd");
     if path.is_file() {
         return path;
     }
+    let made = MADE.get_or_init(|| {
+        make_menu_psd(&path);
+        std::fs::read(&path).unwrap()
+    });
+    std::fs::write(&path, made).unwrap();
+    path
+}
+
+/// [`write_menu_psd`]'s PSD, made at `path`.
+fn make_menu_psd(path: &Path) {
+    use disccraft_photo::PsdLayer;
     let (w, h) = (720_u32, 480_u32);
     let fill = |(x0, y0, x1, y1): (u32, u32, u32, u32), colour: [u8; 4]| {
         let mut rgba = vec![0_u8; (w * h * 4) as usize];
@@ -396,7 +412,7 @@ pub(crate) fn write_menu_psd(dir: &Path) -> PathBuf {
         }
     };
     disccraft_photo::write_layered_psd(
-        &path,
+        path,
         w,
         h,
         &[
@@ -429,7 +445,6 @@ pub(crate) fn write_menu_psd(dir: &Path) -> PathBuf {
         ],
     )
     .unwrap();
-    path
 }
 
 /// The first number in a command's answer under `key` (else any number in it).
@@ -446,24 +461,18 @@ fn id_of(value: &Value, key: &str) -> u64 {
 }
 
 impl World {
-    /// (With `pick` [`Pick::Nothing`], the project has an empty timeline: an error Check Project shows, and the
-    /// preview does not open. The other kinds of selection have a project the preview opens.)
+    /// (With `pick` [`Pick::Nothing`], the project has an empty timeline, which Check Project says is left off the disc.
+    /// The preview opens without it.)
     fn new(dir: &Path, depth: Depth, pick: Pick) -> Self {
         let ctx = egui::Context::default();
         crate::framework::install_headless(&ctx);
         ctx.enable_accesskit();
         let mut app = DiscCraftApp::new(&ctx);
         app.welcome.open = false;
-        let files = write_files(dir, pick == Pick::PsdMenu);
+        let files = write_files(dir, true);
         let answer_files = depth.answer_files;
         let dir_owned = dir.to_path_buf();
-        // M6.624: the PSD answers the open dialogs when deep only (Import as Menu read it in a timed pass: 13 s on
-        // the gate's busy machine, PhotoCraft#19880).
-        let all: Vec<PathBuf> = files
-            .iter()
-            .filter(|file| answer_files || file.extension().is_none_or(|ext| ext != "psd"))
-            .cloned()
-            .collect();
+        let all = files.clone();
         app.dialogs.set_override(Some(Box::new(move |request| {
             answer(request, answer_files, &dir_owned, &all)
         })));
@@ -591,12 +600,10 @@ impl World {
         );
         // A page of the main menu (its Layers panel's `(#)` rows), and the menu made from the PSD with a page.
         let _ = run("menu.addPage", json!({ "menu": menu }));
-        let psd_menu = (pick == Pick::PsdMenu).then(|| {
-            MenuId(id_of(
-                &run("menu.import", json!({ "path": dir.join("menu.psd") })),
-                "menu",
-            ))
-        });
+        let psd_menu = MenuId(id_of(
+            &run("menu.import", json!({ "path": dir.join("menu.psd") })),
+            "menu",
+        ));
         let _ = run("nav.setFirstPlay", json!({ "target": { "menu": menu } }));
         // M6.618: a dual-layer DVD with its break set by hand at the main timeline's start (the Build tab's Layer
         // Break takes input only on a DVD9, and shows its timeline, time and Playhead only for a manual break).
@@ -647,10 +654,8 @@ impl World {
             };
         }
         // M6.621: the PSD's pages and layer tree read here, outside the timed passes, into the caches the window draws
-        // from (a read takes seconds on the gate's busy machine, PhotoCraft#19880; the passes are timed for freezes).
-        if let Some(id) = psd_menu
-            && let Some(found) = app.session.project.menu(id).cloned()
-        {
+        // from, as they are the same in every run (the passes are timed for freezes).
+        if let Some(found) = app.session.project.menu(psd_menu).cloned() {
             let _ = app.render_menu_picture(&found);
             let _ = crate::layers_panel::kept_psd_tree(&dir.join("menu.psd").to_string_lossy());
         }
@@ -682,7 +687,7 @@ impl World {
             Pick::Asset => Selection::Asset(ids.asset),
             Pick::Timeline => Selection::Timeline(ids.timeline),
             Pick::Menu => Selection::Menu(ids.menu),
-            Pick::PsdMenu => Selection::Menu(ids.psd_menu.unwrap_or(ids.menu)),
+            Pick::PsdMenu => Selection::Menu(ids.psd_menu),
             Pick::MenuText | Pick::MenuGraphic => Selection::Menu(ids.menu),
             Pick::Slideshow => Selection::Slideshow(ids.slideshow),
             Pick::Playlist => Selection::Playlist(ids.playlist),
@@ -778,6 +783,8 @@ impl World {
             .collect();
         if look && let Some(update) = output.platform_output.accesskit_update.take() {
             seen.controls = self.gestures(&update.nodes, (&texts, &[]), None);
+            seen.unnamed = unnamed_widgets(&self.ctx, &update.nodes, &texts);
+            seen.unkeyed = rows_without_keys(&self.ctx, &update.nodes);
             seen.nodes = update.nodes;
             seen.texts = texts;
             seen.marks = marks;
@@ -1523,6 +1530,147 @@ fn windows_of(nodes: &[(NodeId, Node)]) -> BTreeMap<NodeId, String> {
     nodes.iter().map(|(id, _)| (*id, window_of(*id))).collect()
 }
 
+/// M6.1176: a button that shows only a picture or a symbol and tells assistive technology no name. M6.1181: or a row, a
+/// tile or a canvas that does not tell it what it is.
+#[derive(Clone, Debug)]
+pub(crate) struct Unnamed {
+    /// Its window and panel, its size, the name and the tip it has.
+    pub(crate) what: String,
+    pub(crate) at: egui::Pos2,
+}
+
+/// Whether a name says something: a word or a number, not only a symbol or a letter ("▲", "T²", "B").
+fn says_something(name: &str) -> bool {
+    let letters = || name.chars().filter(|letter| letter.is_alphabetic());
+    letters().count() >= 2
+        || letters().any(|letter| !letter.is_ascii())
+        || name.chars().any(|digit| digit.is_ascii_digit())
+}
+
+/// The buttons among `nodes` (what takes a click and the keyboard, what says it is a button, and the pictures with a
+/// tip: a button that cannot be pressed now is one), at most 100 points wide and high, with no word painted on them
+/// (`texts`) and none in their name. What is also dragged and has no tip (a column's edge, a scroll bar, a canvas) is no
+/// button, and what something else covers is left for when it can be seen.
+///
+/// M6.1181: also what takes a click and the keyboard, of any size, and does not say what it is (a row, a tile or a canvas
+/// drawn by hand: the words painted on it are only a picture for assistive technology), or says it and has no name (but
+/// a scroll bar and an edge, which are all that their role says). Such a thing has
+/// [`crate::accessible::Accessible::item`].
+pub(crate) fn unnamed_widgets(
+    ctx: &egui::Context,
+    nodes: &[(NodeId, Node)],
+    texts: &[(String, egui::Rect)],
+) -> Vec<Unnamed> {
+    let screen = ctx.content_rect();
+    // The title bar egui draws over a window that the tests show inside the main one (its own window in the app): a
+    // strip that is dragged, as wide as the window, at its top.
+    let frames: Vec<egui::accesskit::Rect> = nodes
+        .iter()
+        .filter(|(_, node)| node.role() == Role::Window)
+        .filter_map(|(_, node)| node.bounds())
+        .collect();
+    let title_bar = |bounds: egui::accesskit::Rect| {
+        let near = |a: f64, b: f64| (a - b).abs() < 0.5;
+        frames.iter().any(|frame| {
+            near(frame.x0, bounds.x0) && near(frame.x1, bounds.x1) && near(frame.y0, bounds.y0)
+        })
+    };
+    let mut found = Vec::new();
+    for (id, node) in nodes {
+        // (Plain text takes a click too, to select a part of it; the keyboard does not stop there.)
+        let picture = node.role() == Role::Unknown;
+        let pressed = node.supports_action(Act::Click) && node.supports_action(Act::Focus);
+        let button =
+            pressed || node.role() == Role::Button || (picture && node.description().is_some());
+        let name = node.label().or_else(|| node.value()).unwrap_or("");
+        let bar = matches!(node.role(), Role::ScrollBar | Role::Splitter);
+        let silent = pressed && (picture || (name.is_empty() && !bar));
+        let nameless = button && !bar && !says_something(name);
+        let Some(bounds) = node.bounds().filter(|_| silent || nameless) else {
+            continue;
+        };
+        if picture && title_bar(bounds) {
+            continue;
+        }
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+            egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+        );
+        let small = |size: f32| (4.0..=100.0).contains(&size);
+        let room = |size: f32| if silent { size >= 4.0 } else { small(size) };
+        if !room(rect.width()) || !room(rect.height()) {
+            continue;
+        }
+        // In its middle, or (a row that reaches under the panel beside its own) near its left end.
+        let places = [rect.center(), rect.left_center() + egui::vec2(6.0, 0.0)];
+        let seen = places.into_iter().find_map(|at| {
+            let (there, _, _) = ctx.widgets_at(egui::ViewportId::ROOT, at)?;
+            let found = there.iter().find(|it| it.accesskit_id() == *id).copied();
+            found.filter(|_| screen.contains(at))
+        });
+        let Some(this) = seen else {
+            continue;
+        };
+        let drags = |widget: egui::WidgetRect| widget.sense.senses_drag();
+        let dragged = picture
+            && node.description().is_none()
+            && ctx.widget_rect_last_pass(this).is_some_and(drags);
+        let words = |(text, place): &(String, egui::Rect)| {
+            rect.contains(place.center()) && says_something(text)
+        };
+        if !silent && (dragged || texts.iter().any(words)) {
+            continue;
+        }
+        let tip = node.description().unwrap_or("");
+        found.push((id, node.role(), name, tip, rect));
+    }
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let windows = windows_of(nodes);
+    let button = |(id, role, name, tip, rect): (&NodeId, Role, &str, &str, egui::Rect)| Unnamed {
+        what: format!(
+            "{:?}, {role:?}, {:.0} x {:.0}, name {name:?}, tip {tip:?}",
+            windows.get(id).map_or("", String::as_str),
+            rect.width(),
+            rect.height()
+        ),
+        at: rect.center(),
+    };
+    found.into_iter().map(button).collect()
+}
+
+/// M6.1186: the rows and tiles drawn by hand among `nodes` that take the keyboard and whose list does not take the
+/// keys (↑ / ↓, Home, End): there the arrows only moved the keyboard, as egui moves it among widgets, and chose nothing.
+/// Such a list has [`crate::list_keys::Rows`].
+pub(crate) fn rows_without_keys(ctx: &egui::Context, nodes: &[(NodeId, Node)]) -> Vec<Unnamed> {
+    let rows = crate::accessible::rows_without_keys(ctx);
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let windows = windows_of(nodes);
+    let row = |(id, node): &(NodeId, Node)| {
+        if !rows.iter().any(|row| row.accesskit_id() == *id) {
+            return None;
+        }
+        let bounds = node.bounds()?;
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+            egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+        );
+        Some(Unnamed {
+            what: format!(
+                "{:?}, {:?}, name {:?}",
+                windows.get(id).map_or("", String::as_str),
+                node.role(),
+                node.label().unwrap_or("")
+            ),
+            at: rect.center(),
+        })
+    };
+    nodes.iter().filter_map(row).collect()
+}
+
 /// The nodes that take a click or the keyboard's focus (enabled, on the screen), in the tree's order, keyed by
 /// role, label and window.
 fn controls(nodes: &[(NodeId, Node)]) -> Vec<(Control, egui::Rect)> {
@@ -2078,6 +2226,17 @@ impl Sweep {
                         path,
                     );
                 }
+                for button in &seen.unnamed {
+                    // Where it is changes with what is open beside it: the place is in the path.
+                    let mut path = path.to_vec();
+                    path.push(format!("at {:.0},{:.0}", button.at.x, button.at.y));
+                    self.note(&format!("a button without a name: {}", button.what), &path);
+                }
+                for row in &seen.unkeyed {
+                    let mut path = path.to_vec();
+                    path.push(format!("at {:.0},{:.0}", row.at.x, row.at.y));
+                    self.note(&format!("a row the keys pass over: {}", row.what), &path);
+                }
                 let status = world.app.status.to_lowercase();
                 if status.contains("unexpectedly") || status.contains("panicked") {
                     self.note(&format!("status: {}", world.app.status), path);
@@ -2263,8 +2422,9 @@ fn sweep(pick: Pick, share: Share) {
                     continue;
                 }
                 // M6.621: an action that does the same whatever part of the menu is selected runs with the button
-                // selected only (quick; deep: with each). Edit Menu in PhotoCraft writes the viewer's menu as a PSD:
-                // three of those at once took 10 to 13 s on the gate's machine (PhotoCraft#19880).
+                // selected only (quick; deep: with each). Edit Menu in PhotoCraft writes the viewer's menu as a PSD, in
+                // the pass in a test's window: three of those at once took 10 to 13 s on the gate's machine, and
+                // PhotoCraft's writing (unlike its reading, M9.164) still takes seconds on a busy one.
                 if depth.clicks != usize::MAX
                     && matches!(pick, Pick::MenuText | Pick::MenuGraphic)
                     && action == Action::EditMenuInPhotoCraft
@@ -2354,14 +2514,14 @@ pub(crate) fn filled(dir: &Path) -> (egui::Context, DiscCraftApp) {
     (world.ctx, world.app)
 }
 
-/// M6.606: the sweep's project opens the project preview (unless the empty timeline is in it): the preview's code is
-/// in the sweep. (A chapter playlist with no entries and a timeline with no video had kept it shut.)
+/// M6.606: the sweep's project opens the project preview: the preview's code is in the sweep. (A chapter playlist with no
+/// entries and a timeline with no video had kept it shut. The timeline is left off the disc, and so M6.1168 opens it.)
 #[test]
 fn the_sweeps_project_opens_the_preview() {
     install_panic_note();
     let _sandbox = Sandbox::open();
     let dir = std::env::temp_dir().join(format!("disccraft-sweep-{}-preview", std::process::id()));
-    for (pick, opens) in [(Pick::Timeline, true), (Pick::Nothing, false)] {
+    for pick in [Pick::Timeline, Pick::Nothing] {
         let mut world = World::new(&dir, Depth::from_env(), pick);
         world.select(pick);
         let none = egui::Modifiers::NONE;
@@ -2371,9 +2531,8 @@ fn the_sweeps_project_opens_the_preview() {
             let shown = world.pass(Vec::new(), none, None, true);
             assert!(shown.is_ok(), "{:?}", shown.err());
         }
-        assert_eq!(
+        assert!(
             world.app.project_preview.is_some(),
-            opens,
             "{pick:?}: {}",
             world.app.status
         );
@@ -2420,11 +2579,7 @@ fn the_sweeps_menus_list_their_layers_and_pages() {
         .map(|(_, rect)| rect.center())
         .unwrap();
     let _ = texts(&mut world, click(page, egui::PointerButton::Primary));
-    let pages = world
-        .app
-        .session
-        .project
-        .menu_pages(world.ids.psd_menu.unwrap());
+    let pages = world.app.session.project.menu_pages(world.ids.psd_menu);
     assert_eq!(pages.len(), 2);
     assert_eq!(world.app.selection, Selection::Menu(pages[1]));
     let mut world = World::new(&dir, Depth::from_env(), Pick::Menu);
@@ -2653,4 +2808,109 @@ fn the_preview_plays_a_title_and_a_slideshow() {
         assert!(world.app.preview_playback.is_some(), "button {button}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// M6.1176: what [`unnamed_widgets`] finds: a picture or a symbol that is pressed, or has a tip, and has no name; not a
+/// button with words, with a name, plain text, or what lies under a window. M6.1181: and a row that does not say what it
+/// is, also one with words on it, and anything of any size that takes a press and the keyboard and says nothing of what
+/// it is (the window over the last one); not a row that does, nor a scroll bar.
+#[test]
+fn a_picture_button_without_a_name_is_found() {
+    use crate::accessible::{Accessible as _, Item};
+    use crate::widgets::{CraftTips as _, CraftWidgets as _};
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    ctx.enable_accesskit();
+    let mut found = Vec::new();
+    for _ in 0..2 {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut picture = |sense| ui.allocate_exact_size(egui::vec2(20.0, 20.0), sense).1;
+            let _ = picture(egui::Sense::click());
+            let _ = picture(egui::Sense::hover()).tip("It cannot be pressed now");
+            let _ = picture(egui::Sense::click_and_drag());
+            let _ = picture(egui::Sense::hover());
+            let _ = ui.push_button("▲");
+            let _ = ui.push_button("OK");
+            let _ = ui.push_button("右");
+            let _ = ui.add(egui::Label::new("▸").sense(egui::Sense::click()));
+            let _ = ui.add(egui::Label::new("Name").sense(egui::Sense::click()));
+            let _ = ui.add(egui::Label::new("--").selectable(true));
+            let mut row = |text: &str| {
+                let size = egui::vec2(300.0, 20.0);
+                let (rect, row) = ui.allocate_exact_size(size, egui::Sense::click());
+                let font = egui::FontId::proportional(12.0);
+                let center = egui::Align2::CENTER_CENTER;
+                let white = egui::Color32::WHITE;
+                let _ = ui.painter().text(rect.center(), center, text, font, white);
+                row
+            };
+            let _ = row("A row that says nothing");
+            let _ = row("A row that has no name").item(|| Item::entry("", "", false));
+            let _ = row("Film").item(|| Item::entry("Film", "Timeline", true));
+            let _ = row("").item(Item::scroll_bar);
+            let under = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+            let _ = egui::Area::new(egui::Id::unique("over it"))
+                .fixed_pos(under.0.min - egui::vec2(20.0, 20.0))
+                .show(ui.ctx(), |ui| {
+                    let size = egui::vec2(120.0, 120.0);
+                    ui.allocate_exact_size(size, egui::Sense::click_and_drag())
+                });
+        });
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            shape_texts(&clipped.shape, clipped.clip_rect, &mut texts);
+        }
+        if let Some(update) = output.platform_output.accesskit_update.take() {
+            found = unnamed_widgets(&ctx, &update.nodes, &texts);
+        }
+    }
+    let of = |part: &str| {
+        let has = |button: &&Unnamed| button.what.contains(part);
+        found.iter().filter(has).count()
+    };
+    // (What is dragged too.)
+    assert_eq!(of("20 x 20, name \"\", tip \"\""), 2, "{found:?}");
+    assert_eq!(of("It cannot be pressed now"), 1, "{found:?}");
+    assert_eq!(of("name \"▲\""), 1, "{found:?}");
+    assert_eq!(of("name \"▸\""), 1, "{found:?}");
+    assert_eq!(of("Unknown, 300 x 20"), 1, "{found:?}");
+    assert_eq!(of("ListItem, 300 x 20"), 1, "{found:?}");
+    assert_eq!(of("Unknown, 120 x 120"), 1, "{found:?}");
+    assert_eq!(found.len(), 8, "{found:?}");
+}
+
+/// M6.1186: what [`rows_without_keys`] finds: a row that says what it is and takes the keyboard, whose list's keys
+/// do not go to it; not one whose list's do.
+#[test]
+fn a_row_the_keys_pass_over_is_found() {
+    use crate::accessible::{Accessible as _, Item};
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    ctx.enable_accesskit();
+    let mut found = Vec::new();
+    for _ in 0..2 {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut keys = crate::list_keys::Rows::new("a list with keys");
+            for name in ["Film", "Song"] {
+                let size = egui::vec2(300.0, 20.0);
+                let (_, row) = ui.allocate_exact_size(size, egui::Sense::click());
+                let row = row.item(|| Item::entry(name, "Timeline", false));
+                if name == "Film" {
+                    keys.row(ui, &row, false);
+                }
+            }
+            let _ = keys.pressed(ui.ctx(), false);
+        });
+        output.textures_delta.clear();
+        if let Some(update) = output.platform_output.accesskit_update.take() {
+            found = rows_without_keys(&ctx, &update.nodes);
+        }
+    }
+    let names: Vec<&str> = found.iter().map(|row| row.what.as_str()).collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(
+        names[0].contains("ListItem, name \"Song, Timeline\""),
+        "{names:?}"
+    );
 }

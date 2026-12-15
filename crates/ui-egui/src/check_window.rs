@@ -116,7 +116,7 @@ impl CheckCategory {
             "missingTarget" | "missingButton" | "buttonLinkNotSet" | "buttonOutOfFrame"
             | "badDefaultButton" | "buttonUnreachable" | "menuWithoutExit" => Self::ButtonLinks,
             "firstPlayNotSet" => Self::FirstPlay,
-            "unreachableMenu" | "unreachableTimeline" => Self::Orphans,
+            "unreachableMenu" | "unreachableTimeline" | "leftOff" => Self::Orphans,
             "endActionNotSet" | "resumeOutsideMenu" => Self::EndActions,
             "resumeUnreachable" => Self::ButtonLinks,
             "titleButtonNotMenu" => Self::TitleButton,
@@ -131,7 +131,8 @@ impl CheckCategory {
                 Self::MenuSize
             }
             "chapterOrder" | "firstChapter" | "tooManyChapters" | "emptyTimeline"
-            | "chapterPastEnd" | "chaptersShareGop" | "trimNotAtGop" => Self::Chapters,
+            | "chapterPastEnd" | "chaptersShareGop" | "chapterMoved" | "chaptersClose"
+            | "trimNotAtGop" | "soundPastEnd" => Self::Chapters,
             "timelineBitrateTooHigh" => Self::TimelineBitrate,
             "subtitleTextOverflow" | "subtitleCharacters" => Self::SubtitleOverflow,
             "subtitleSpacing" => Self::SubtitleSpacing,
@@ -139,7 +140,7 @@ impl CheckCategory {
             "playbackType" => Self::PlaybackType,
             "assetOffline" | "missingAsset" | "unsupportedMedia" | "undecodableVideo"
             | "unreadableFile" | "undecodedSound" | "partOfDts" | "soundLeftOut" | "romContent"
-            | "flacLpcm" | "longGop" | "bdLongGop" => Self::Media,
+            | "flacLpcm" | "longGop" | "bdLongGop" | "picturesLeftOut" => Self::Media,
             "tooManyAudio" | "tooManySubtitles" | "tooManyTitles" | "noTitles" => {
                 Self::StreamLimits
             }
@@ -369,6 +370,36 @@ fn problem_subject(message: &str) -> Option<(&'static str, u64, Option<usize>)> 
     Some((kind, id, button))
 }
 
+/// What stops a build of `project` for certain, for people: each item's name (the disc's for what is no item's) with what is
+/// wrong with it, in the window's language (M6.1143).
+pub(crate) fn certain_stops(project: &disccraft_project::Project) -> Vec<CheckRow> {
+    stop_rows(project, |_| true)
+}
+
+/// Those of [`certain_stops`] that a build which failed with `error` refused: it names them (M6.1146).
+pub(crate) fn stops_named_in(project: &disccraft_project::Project, error: &str) -> Vec<CheckRow> {
+    stop_rows(project, |stop| match stop.item.name(project) {
+        Some(name) => error.contains(&format!("\"{name}\"")),
+        None => error.contains(&stop.message),
+    })
+}
+
+fn stop_rows(
+    project: &disccraft_project::Project,
+    of: impl Fn(&disccraft_build::Fault) -> bool,
+) -> Vec<CheckRow> {
+    let stops: Vec<ProblemView> = disccraft_build::certain_stops(project)
+        .into_iter()
+        .filter(of)
+        .map(|stop| ProblemView {
+            severity: "error".to_owned(),
+            code: stop.code,
+            message: stop.message,
+        })
+        .collect();
+    check_rows(project, &stops.iter().collect::<Vec<_>>())
+}
+
 /// The name of the item a problem is about (`None`: the disc, or an item that no longer exists).
 fn subject_name(project: &disccraft_project::Project, message: &str) -> Option<String> {
     let (kind, id, button) = problem_subject(message)?;
@@ -430,14 +461,35 @@ fn problem_text(problem: &ProblemView) -> String {
         }
         "unreachableTimeline" => tl!("Orphaned timeline").to_owned(),
         "unreachableMenu" => tl!("Orphaned menu").to_owned(),
+        // M6.1143.
+        "leftOff" => tl!(
+            "Orphaned, and it would stop the build: it is left off the disc."
+        )
+        .to_owned(),
         // M6.867: what stopped the build without a word here.
         "noTitles" => tl!("There is no timeline or slideshow to put on the disc.").to_owned(),
         "chapterPastEnd" => tlf!(
             "Chapter {n} is past the end of the video.",
             n = number_after(&problem.message, "chapter ")
         ),
+        // M6.1161: with Reject audio truncation.
+        "soundPastEnd" => tlf!(
+            "Audio track {n} goes on past the end of the video, and Reject audio truncation is on.",
+            n = number_after(&problem.message, "audio track ")
+        ),
         "chaptersShareGop" => tlf!(
             "Chapters {a} and {b} fall in the same GOP of the video, which goes on the disc as it is.",
+            a = number_after(&problem.message, "chapters "),
+            b = number_after(&problem.message, " and ")
+        ),
+        // M6.1117.
+        "chapterMoved" => tlf!(
+            "Chapters {a} and {b} fall in the same GOP of the video, which goes on the disc as it is: one starts at the GOP beside it.",
+            a = number_after(&problem.message, "chapters "),
+            b = number_after(&problem.message, " and ")
+        ),
+        "chaptersClose" => tlf!(
+            "Chapters {a} and {b} are less than half a second apart.",
             a = number_after(&problem.message, "chapters "),
             b = number_after(&problem.message, " and ")
         ),
@@ -462,6 +514,8 @@ fn problem_text(problem: &ProblemView) -> String {
                 most = number_after(&problem.message, "more than the ")
             )
         }
+        // M6.1149.
+        "picturesLeftOut" => pace_text(&problem.message),
         "layerBreakPastEnd" => tl!("The layer break is past the end of the video.").to_owned(),
         "unreadableFile" => {
             let reason = problem.message.split_once("cannot be read: ");
@@ -647,6 +701,33 @@ fn number_after(message: &str, words: &str) -> u64 {
         .split_once(words)
         .and_then(|(_, rest)| numbers(rest).first().copied())
         .unwrap_or_default()
+}
+
+/// A video with pictures that its Blu-ray format does not show (`disccraft_dvd::PaceMisfit`).
+fn pace_text(message: &str) -> String {
+    // (From the end: the video's name is in front, and may say anything.)
+    let (video, rest) = message.rsplit_once("\" has ").unwrap_or(("", message));
+    let file = video.split_once('"').map_or("", |(_, name)| name);
+    let (rate, rest) = rest.split_once(" pictures a second, ").unwrap_or_default();
+    let (format, rest) = rest.split_once(" shows ").unwrap_or_default();
+    let (shown, rest) = rest.split_once(", ").unwrap_or_default();
+    match rest.split_once("shown by ") {
+        Some((_, fits)) => tlf!(
+            "“{file}” has {n} pictures a second, and {format} shows {shown}: some are left out, and movement is not smooth. All of them are shown by {fits}.",
+            file = file,
+            n = rate,
+            format = format,
+            shown = shown,
+            fits = fits
+        ),
+        None => tlf!(
+            "“{file}” has {n} pictures a second, and {format} shows {shown}: some are left out, and movement is not smooth.",
+            file = file,
+            n = rate,
+            format = format,
+            shown = shown
+        ),
+    }
 }
 
 /// What sound a message names: the words from `before` up to " sound".
@@ -959,8 +1040,20 @@ mod tests {
                 "timeline 2 chapter 3 (00;00;05;00) is past the end of the video (00;00;04;00)",
             ),
             (
+                "soundPastEnd",
+                "timeline 2 audio track 1 goes on past the end of the video (00;00;04;00), and Reject Blu-ray Audio Truncation is on: trim its end or turn the option off",
+            ),
+            (
                 "chaptersShareGop",
                 "timeline 2 chapters 1 and 2 (00;00;00;00 and 00;00;00;03) fall in the same GOP of the video, which goes on the disc as it is",
+            ),
+            (
+                "chapterMoved",
+                "timeline 2 chapters 1 and 2 (00;00;00;00 and 00;00;00;03) fall in the same GOP of the video, which goes on the disc as it is: one starts at the GOP beside it",
+            ),
+            (
+                "chaptersClose",
+                "timeline 2 chapters 2 and 3 are less than half a second apart (frames: 1)",
             ),
             (
                 "trimNotAtGop",
@@ -973,6 +1066,14 @@ mod tests {
             (
                 "bdLongGop",
                 "asset 3 has a GOP of 250 frames at 00;00;10;10 of the file, more than the 24 of a Blu-ray, and goes on the disc as it is",
+            ),
+            (
+                "picturesLeftOut",
+                "timeline 2: \"a.mp4\" has 25 pictures a second, 1080p24 shows 24, and some are left out; all of them are shown by 1080i50",
+            ),
+            (
+                "picturesLeftOut",
+                "menu 4: \"a.mp4\" has 37 pictures a second, 1080p24 shows 24, and some are left out",
             ),
             (
                 "layerBreakPastEnd",
@@ -1052,6 +1153,11 @@ mod tests {
                 "chapterPastEnd",
                 "timeline 7 chapter 12 (00;00;05;00) is past the end of the video (00;00;04;00)",
                 ["12", ""],
+            ),
+            (
+                "soundPastEnd",
+                "timeline 7 audio track 2 goes on past the end of the video (00;00;04;00), and Reject Blu-ray Audio Truncation is on: trim its end or turn the option off",
+                ["2", ""],
             ),
             (
                 "longGop",

@@ -22,13 +22,13 @@ use crate::bd_audio::Frames;
 use crate::{BdSubtitlePart, TranscodeError};
 
 /// The syncword (4.4.1.1).
-const SYNC: [u8; 2] = [0x0B, 0x77];
+pub(crate) const SYNC: [u8; 2] = [0x0B, 0x77];
 /// The bytes of the syncinfo and of the bsi up to bsid read here.
 const HEADER_BYTES: usize = 6;
 /// The highest bsid of AC-3 (4.4.2.1: a decoder of this version mutes for more).
 const MAX_BSID: u8 = 8;
 /// Audio samples a syncframe holds (4.1: six blocks of 256).
-const SAMPLES: i64 = 1536;
+pub(crate) const SAMPLES: i64 = 1536;
 
 /// Table 4.13: the 16-bit words of a syncframe by its nominal bit rate (frmsizecod / 2) at 32 kHz, at 44.1 kHz (one
 /// more for an odd frmsizecod) and at 48 kHz.
@@ -57,7 +57,6 @@ const WORDS: [(u16, u16, u16); 19] = [
 /// A TrueHD stream's Dolby Digital frames, as [`crate::bd_audio`] takes them out.
 const AC3: Frames = Frames {
     name: "Dolby Digital (AC-3)",
-    extension: "ac3",
     of_unit: unit_frames,
     form: stream_form,
     // Three hours at 640 kbit/s, the most of Table 4.13, are about 0.9 GB.
@@ -114,24 +113,54 @@ fn crc(register: u16, data: &[u8]) -> u16 {
     })
 }
 
+/// What some bytes start with ([`starts_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Syncframe {
+    /// A whole AC-3 syncframe of so many bytes, whose crc1 and crc2 both check.
+    Whole(usize),
+    /// One of which some is missing.
+    Cut,
+    /// Something else, or a damaged one.
+    None,
+}
+
+/// Whether `data` starts with a syncframe of AC-3 (bsid 8 or less).
+pub(crate) fn starts_with(data: &[u8]) -> Syncframe {
+    let header = data
+        .get(..HEADER_BYTES)
+        .and_then(|header| <[u8; HEADER_BYTES]>::try_from(header).ok());
+    let Some([s0, s1, _, _, code, bsi]) = header else {
+        return match data.starts_with(&SYNC) {
+            true => Syncframe::Cut,
+            false => Syncframe::None,
+        };
+    };
+    if [s0, s1] != SYNC || bsi >> 3 > MAX_BSID {
+        return Syncframe::None;
+    }
+    let Some(words) = frame_words(code >> 6, code & 0x3F) else {
+        return Syncframe::None;
+    };
+    let Some(frame) = data.get(..words.saturating_mul(2)) else {
+        return Syncframe::Cut;
+    };
+    // 6.10.1: crc1 covers the first 5/8 of the syncframe, crc2 the rest after it; the syncword neither.
+    let five_eighths = ((words >> 1) + (words >> 3)).saturating_mul(2);
+    let checks = |part: Option<&[u8]>| part.is_some_and(|part| crc(0, part) == 0);
+    match checks(frame.get(SYNC.len()..five_eighths)) && checks(frame.get(five_eighths..)) {
+        true => Syncframe::Whole(frame.len()),
+        false => Syncframe::None,
+    }
+}
+
 /// The AC-3 syncframe `data` starts with: its bytes and how long it plays (90 kHz). `None` when `data` does not
 /// start with a whole syncframe of AC-3 (bsid 8 or less) whose crc1 and crc2 both check.
 fn syncframe(data: &[u8]) -> Option<(usize, i64)> {
-    let [s0, s1, _, _, code, bsi] =
-        <[u8; HEADER_BYTES]>::try_from(data.get(..HEADER_BYTES)?).ok()?;
-    if [s0, s1] != SYNC || bsi >> 3 > MAX_BSID {
+    let Syncframe::Whole(len) = starts_with(data) else {
         return None;
-    }
-    let (fscod, frmsizecod) = (code >> 6, code & 0x3F);
-    let words = frame_words(fscod, frmsizecod)?;
-    let frame = data.get(..words.checked_mul(2)?)?;
-    // 6.10.1: crc1 covers the first 5/8 of the syncframe, crc2 the rest after it; the syncword neither.
-    let five_eighths = ((words >> 1) + (words >> 3)).checked_mul(2)?;
-    if crc(0, frame.get(SYNC.len()..five_eighths)?) != 0 || crc(0, frame.get(five_eighths..)?) != 0
-    {
-        return None;
-    }
-    Some((frame.len(), SAMPLES * 90_000 / sample_rate(fscod)?))
+    };
+    let rate = sample_rate(data.get(4)? >> 6)?;
+    Some((len, SAMPLES * 90_000 / rate))
 }
 
 /// The AC-3 syncframes of a unit (one PES packet's payload): all of them when it is AC-3 syncframes back to back to

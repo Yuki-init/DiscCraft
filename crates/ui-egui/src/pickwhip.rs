@@ -323,17 +323,21 @@ impl DiscCraftApp {
     /// Draw a pick-whip handle for `port`. Its tooltip names every place it can be dropped (M6.525: it named only the
     /// Project panel).
     pub(crate) fn pick_whip(&mut self, ui: &mut Ui, port: Port) {
-        let response = whip_handle(ui, PickWhip(port));
-        let _ = response.tip(tl!(
+        let name = tl!(
             "Drag onto an item in the Project panel, a box in the Flowchart, a button in the Menu Viewer or a chapter marker to link it"
-        ));
+        );
+        let _ = whip_handle(ui, PickWhip(port))
+            .named(name, (true, false))
+            .tip(name);
     }
 
     /// Draw the pick-whip handle of an asset field (M6.520): dragged onto an asset of the kind the field takes in the
     /// Project panel, it puts that asset in the field.
     pub(crate) fn asset_pick_whip(&mut self, ui: &mut Ui, slot: AssetSlot) {
-        let response = whip_handle(ui, AssetWhip(slot));
-        let _ = response.tip(tl!("Drag onto an asset in the Project panel to use it"));
+        let name = tl!("Drag onto an asset in the Project panel to use it");
+        let _ = whip_handle(ui, AssetWhip(slot))
+            .named(name, (true, false))
+            .tip(name);
     }
 
     /// Make `response` (a Project panel row of the asset `asset`) a target of asset fields' pick whips (M6.520): the
@@ -419,20 +423,13 @@ impl DiscCraftApp {
                 let Some(found) = project.menu(menu) else {
                     return;
                 };
-                let seconds = match found.background {
-                    disccraft_project::MenuBackground::Video {
-                        asset: now,
-                        seconds,
-                        ..
-                    } => {
-                        if now == asset {
-                            return;
-                        }
-                        seconds
-                    }
-                    _ => crate::properties::DEFAULT_LOOP_SECONDS,
-                };
-                self.set_background_video(menu, asset, seconds);
+                if matches!(
+                    found.background,
+                    disccraft_project::MenuBackground::Video { asset: now, .. } if now == asset
+                ) {
+                    return;
+                }
+                self.set_background_video(menu, asset, None);
             }
             AssetSlot::MenuAudio(menu) => {
                 if project

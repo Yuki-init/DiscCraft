@@ -11,7 +11,12 @@
 //! ([`disccraft_mpeg2venc::hold_end`], [`disccraft_mpeg2venc::hold_still`]); and where there is one too many, the picture
 //! of that group decoded last is left out ([`disccraft_mpeg2venc::without_last`]). It is done between two groups, and the
 //! others are the recording's own. What is less than a frame, the sound makes up for ([`crate::closed_up`]).
+//!
+//! M6.1190: where packets were lost in the middle of a group, the rest of it came early by as much (up to half a second): the
+//! picture before the place is shown for longer there, in the group ([`disccraft_mpeg2venc::hold_within`]), as far as the
+//! group stays short enough; what is left, between the groups as before.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Range;
 
@@ -74,11 +79,15 @@ pub(crate) fn shown_of_made(made: &MadePicture) -> Shown {
     made.bytes.iter().for_each(|byte| {
         let _ = fields.feed(*byte);
     });
+    // The picture's coding type, after its temporal reference.
+    let header = made.bytes.windows(4).position(|code| code == [0, 0, 1, 0]);
+    let kind = header.and_then(|at| made.bytes.get(at.checked_add(5)?));
     Shown {
         time: Some(made.pts),
         fields: i64::try_from(fields.fields()).unwrap_or(2),
         starts_a_group: made.key,
         number: made.number,
+        bidirectional: kind.is_some_and(|byte| (byte >> 3) & 0x07 == 3),
     }
 }
 
@@ -91,6 +100,7 @@ pub(crate) fn shown_of_own(stream: &Stream, unit: usize) -> Option<Shown> {
         fields: 2 + i64::from(picture.repeat_first_field),
         starts_a_group: picture.gop,
         number: Some(picture.temporal_reference),
+        bidirectional: picture.coding_type == 3,
     })
 }
 
@@ -116,17 +126,13 @@ pub(crate) fn evened(
     still: &dyn Fn(i64) -> Option<Frame420>,
 ) -> Option<Vec<Recording>> {
     let stream = file.streams.get(index)?;
-    let standard = standard_of(&match recordings.first()?.made.first() {
-        Some(made) => made.bytes.clone(),
-        None => file.read_unit(source, index, 0).ok()?,
-    })?;
+    let standard = stream_standard((source, file), index, recordings)?;
+    // M6.1190: first in the middle of the groups; between them what is left.
+    let within = held_within((source, file), index, recordings, (start, standard));
+    let recordings = within.as_deref().unwrap_or(recordings);
     let pictures = pictures_of(stream, recordings)?;
     let shown: Vec<Shown> = pictures.iter().map(|picture| picture.shown).collect();
-    let mut groups: Vec<Range<usize>> = Vec::new();
-    for group in shown.chunk_by(|_, next| !next.starts_a_group) {
-        let from = groups.last().map_or(0, |last| last.end);
-        groups.push(from..from.checked_add(group.len())?);
-    }
+    let groups = groups_of(&shown)?;
     let bytes = |picture: &Picture| match picture.from {
         Origin::Made(recording, at) => Some(recordings.get(recording)?.made.get(at)?.bytes.clone()),
         Origin::Own(unit) => disccraft_transcode::read_unit(source, file, index, unit).ok(),
@@ -135,10 +141,7 @@ pub(crate) fn evened(
     let mut ends: Vec<(usize, End)> = Vec::new();
     let place = Place {
         frame: frame_90k(standard),
-        longest: match standard {
-            VideoStandard::Ntsc => 18,
-            VideoStandard::Pal => 15,
-        },
+        longest: longest_of(standard),
         still,
     };
     crate::closed_up::even(&shown, start, standard, &mut |number, frames| {
@@ -154,7 +157,7 @@ pub(crate) fn evened(
         end().unwrap_or(0)
     })?;
     if ends.is_empty() {
-        return None;
+        return within;
     }
     let mut out = Vec::new();
     let mut ends = ends.into_iter().peekable();
@@ -177,6 +180,155 @@ pub(crate) fn evened(
         end.held.into_iter().for_each(|one| add_made(&mut out, one));
     }
     Some(out)
+}
+
+/// The most frames a group of pictures is shown for on a disc of `standard`.
+fn longest_of(standard: VideoStandard) -> usize {
+    match standard {
+        VideoStandard::Ntsc => 18,
+        VideoStandard::Pal => 15,
+    }
+}
+
+/// The pictures of `shown` (decoding order) in their groups.
+fn groups_of(shown: &[Shown]) -> Option<Vec<Range<usize>>> {
+    let mut groups: Vec<Range<usize>> = Vec::new();
+    for group in shown.chunk_by(|_, next| !next.starts_a_group) {
+        let from = groups.last().map_or(0, |last| last.end);
+        groups.push(from..from.checked_add(group.len())?);
+    }
+    Some(groups)
+}
+
+/// M6.1190: `recordings` with the picture before each place in the middle of a group of pictures where the file has none
+/// for a frame or more (packets were lost) shown for as long ([`crate::closed_up::within_groups`],
+/// [`disccraft_mpeg2venc::hold_within`]): the rest of the group was early by as much. `None` where there is no such place,
+/// or nothing can be done there.
+fn held_within(
+    (source, file): (&ReadSeekSource<fs::File>, &File),
+    index: usize,
+    recordings: &[Recording],
+    (start, standard): (i64, VideoStandard),
+) -> Option<Vec<Recording>> {
+    let stream = file.streams.get(index)?;
+    let pictures = pictures_of(stream, recordings)?;
+    let shown: Vec<Shown> = pictures.iter().map(|picture| picture.shown).collect();
+    let holds = crate::closed_up::within_groups(&shown, start, standard, longest_of(standard));
+    if holds.is_empty() {
+        return None;
+    }
+    let groups = groups_of(&shown)?;
+    let bytes = |picture: &Picture| match picture.from {
+        Origin::Made(recording, at) => Some(recordings.get(recording)?.made.get(at)?.bytes.clone()),
+        Origin::Own(unit) => disccraft_transcode::read_unit(source, file, index, unit).ok(),
+    };
+    let mut anew = BTreeMap::new();
+    for (number, holds) in holds {
+        let held = || {
+            let group = pictures.get(groups.get(number)?.clone())?;
+            let read: Vec<Vec<u8>> = group.iter().map(bytes).collect::<Option<_>>()?;
+            let units: Vec<&[u8]> = read.iter().map(Vec::as_slice).collect();
+            // (A disc's group starts with a sequence header: what is put in is coded as it says.)
+            let first = units
+                .first()
+                .filter(|first| first.starts_with(&[0, 0, 1, 0xB3]))?;
+            let made = disccraft_mpeg2venc::hold_within(&units, first, &holds)?;
+            timed(group, made, frame_90k(standard))
+        };
+        if let Some(made) = held() {
+            anew.insert(number, made);
+        }
+    }
+    if anew.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (number, group) in groups.iter().enumerate() {
+        if let Some(made) = anew.remove(&number) {
+            made.into_iter().for_each(|one| add_made(&mut out, one));
+            continue;
+        }
+        for picture in pictures.get(group.clone())? {
+            match picture.from {
+                Origin::Own(unit) => add_own(&mut out, unit),
+                Origin::Made(recording, at) => {
+                    add_made(&mut out, recordings.get(recording)?.made.get(at)?.clone());
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The pictures `made` (decoding order) of a group of pictures made anew from `group` ([`held_within`]), with their times:
+/// one of the group keeps its own; one put in, or one whose time the file does not say, is shown when the one before it has
+/// been (the first: so that the next one is shown at its time). A frame is `frame` long (90 kHz).
+fn timed(
+    group: &[Picture],
+    made: Vec<disccraft_mpeg2venc::GroupPicture>,
+    frame: i64,
+) -> Option<Vec<MadePicture>> {
+    // Each one's time, if it has one, and fields; in the order they are shown.
+    let of = |one: &disccraft_mpeg2venc::GroupPicture| {
+        let shown = one.own.and_then(|own| group.get(own)).map(|own| own.shown);
+        (
+            shown.and_then(|shown| shown.time),
+            shown.map_or(2, |shown| shown.fields),
+        )
+    };
+    let mut order: Vec<usize> = (0..made.len()).collect();
+    order.sort_by_key(|at| made.get(*at).map(|one| one.number));
+    let mut times: Vec<(Option<i64>, i64)> = made.iter().map(of).collect();
+    let length = |fields: i64| fields.saturating_mul(frame) / 2;
+    let mut end = None;
+    for at in &order {
+        let (time, fields) = times.get_mut(*at)?;
+        *time = time.or(end);
+        end = time.map(|time| time.saturating_add(length(*fields)));
+    }
+    let mut next = None;
+    for at in order.iter().rev() {
+        let (time, fields) = times.get_mut(*at)?;
+        *time = time.or_else(|| next.map(|next: i64| next.saturating_sub(length(*fields))));
+        next = *time;
+    }
+    made.into_iter()
+        .zip(times)
+        .map(|(one, (time, _))| {
+            let pts = time?;
+            Some(MadePicture {
+                key: one.own == Some(0) && group.first()?.shown.starts_a_group,
+                number: Some(one.number),
+                bytes: one.data,
+                pts,
+                dts: pts.saturating_sub(frame),
+            })
+        })
+        .collect()
+}
+
+/// M6.1190: whether [`evened`] shows some of the pictures of `recordings` (as there) for longer in the middle of a group of
+/// pictures; `None` when that is not known.
+pub(crate) fn holds_within(
+    (source, file): (&ReadSeekSource<fs::File>, &File),
+    index: usize,
+    recordings: &[Recording],
+    start: i64,
+) -> Option<bool> {
+    let standard = stream_standard((source, file), index, recordings)?;
+    Some(held_within((source, file), index, recordings, (start, standard)).is_some())
+}
+
+/// The TV standard of the video stream `index` of `file` whose `recordings` go on a disc.
+fn stream_standard(
+    (source, file): (&ReadSeekSource<fs::File>, &File),
+    index: usize,
+    recordings: &[Recording],
+) -> Option<VideoStandard> {
+    standard_of(&match recordings.first()?.made.first() {
+        Some(made) => made.bytes.clone(),
+        None => file.read_unit(source, index, 0).ok()?,
+    })
 }
 
 /// The TV standard of a stream whose first unit is `head`, by its frame rate.

@@ -611,6 +611,7 @@ impl DiscCraftApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;
         };
+        self.job_ran();
         // M6.505: a stop while the disc was read back left it written (and closed), only not verified.
         let verifying = matches!(self.disc.progress(), Some((BurnStep::Verifying, _, _)));
         self.disc.job = None;
@@ -622,12 +623,14 @@ impl DiscCraftApp {
             }
             Ok(()) => {
                 let copies = self.disc.copies;
-                self.end_writing(match (copies > 1, self.disc.verify) {
+                let text = match (copies > 1, self.disc.verify) {
                     (true, true) => tlf!("{copies} discs written and verified", copies = copies),
                     (true, false) => tlf!("{copies} discs written", copies = copies),
                     (false, true) => tl!("Disc written and verified").to_owned(),
                     (false, false) => tl!("Disc written").to_owned(),
-                });
+                };
+                self.end_writing(text.clone());
+                self.say_done(crate::build_done::BuildDone::written(text));
             }
             Err(BurnError::Cancelled) if verifying => self.end_writing(
                 tl!("Verify stopped: the disc is written and closed, but not verified").to_owned(),
@@ -894,6 +897,6 @@ mod tests {
         app.request_build();
         assert_eq!(app.status, tl!("No recorder"));
         assert!(!app.build_job.is_running());
-        assert!(!app.build_prompt);
+        assert!(app.build_prompt.is_none());
     }
 }

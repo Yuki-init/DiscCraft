@@ -8,6 +8,7 @@
 //! a menu is entered at), over its name; a menu lists its buttons under it page by page. The arrow of a link is
 //! two thirds along it. The pictures, marks and the disc go when thumbnails are off.
 
+use crate::accessible::{Accessible as _, Item as Told, listens, painted};
 use crate::app::{DiscCraftApp, Selection};
 use crate::fonts::chart_font;
 use crate::gui_params::with_target;
@@ -1373,7 +1374,7 @@ fn menu_node(project: &Project, menu: &Menu) -> Node {
 
 /// A button's row: its text, else its name (a button without text, as one taken from a Blu-ray's menu, M6.430: its
 /// name says what it plays), else its number.
-fn button_text(index: usize, button: &Button) -> String {
+pub(crate) fn button_text(index: usize, button: &Button) -> String {
     if !button.label.is_empty() {
         button.label.clone()
     } else if !button.name.is_empty() {
@@ -2531,20 +2532,39 @@ fn click_node(
     if let Some((port, _)) = grips
         .iter()
         .find(|(port, grip)| matches!(port, Port::Button { .. }) && grip.contains(point))
-        && let Port::Button { menu, index } = *port
     {
-        pick(app, Selection::Menu(menu), open);
-        app.selected_buttons = vec![index];
-        // Encore lines the button's link up with its row; the menu stays where it is.
-        if let Some(edge) = edges.iter().find(|edge| edge.from == *port) {
-            let _ = app.flow_focus.insert(edge.source, *port);
-            app.flow_anchor = FlowAnchor::at(placement, AnchorItem::Node(edge.source), origin);
-        }
-        return;
+        click_button(app, *port, (placement, edges, origin), open);
+    } else if let Some(hit) = placement.hit_link(point) {
+        click_box(app, hit, (placement, edges, origin), open);
     }
-    let Some((id, rect, link)) = placement.hit_link(point) else {
+}
+
+/// A click on a button's row.
+fn click_button(
+    app: &mut DiscCraftApp,
+    port: Port,
+    (placement, edges, origin): (&Placement, &[Edge], Pos2),
+    open: bool,
+) {
+    let Port::Button { menu, index } = port else {
         return;
     };
+    pick(app, Selection::Menu(menu), open);
+    app.selected_buttons = vec![index];
+    // Encore lines the button's link up with its row; the menu stays where it is.
+    if let Some(edge) = edges.iter().find(|edge| edge.from == port) {
+        let _ = app.flow_focus.insert(edge.source, port);
+        app.flow_anchor = FlowAnchor::at(placement, AnchorItem::Node(edge.source), origin);
+    }
+}
+
+/// A click on a node, or on a repeat of it, at `rect`, reached by `link` ([`Placement::hit_link`]).
+fn click_box(
+    app: &mut DiscCraftApp,
+    (id, rect, link): (NodeId, Rect, Option<usize>),
+    (placement, edges, origin): (&Placement, &[Edge], Pos2),
+    open: bool,
+) {
     // The place clicked: the node itself or one of its repeats (Encore glows it blue, the item's other places grey).
     let place = if placement.rects.contains(&(id, rect)) {
         AnchorItem::Node(id)
@@ -2572,6 +2592,68 @@ fn click_node(
     }
     // After the selection, which forgets the place clicked before.
     app.flow_clicked = Some(place);
+}
+
+/// What kind of item a node is, as the Project panel says it.
+fn kind_name(id: NodeId) -> &'static str {
+    match id {
+        NodeId::FirstPlay => tl!("Disc"),
+        NodeId::Menu(_) => tl!("Menu"),
+        NodeId::Timeline(_) => tl!("Timeline"),
+        NodeId::Slideshow(_) => tl!("Slideshow"),
+        NodeId::Playlist(_) => tl!("Playlist"),
+        NodeId::ChapterPlaylist(_) => tl!("Chapter Playlist"),
+    }
+}
+
+/// M6.1181: the flowchart's boxes and the rows of the buttons in them for assistive technology: a press there is a click
+/// on the box or the row.
+fn tell_boxes(
+    app: &mut DiscCraftApp,
+    ui: &Ui,
+    canvas: &Response,
+    nodes: &[Node],
+    (placement, grips, edges, origin): (&Placement, &[(Port, Rect)], &[Edge], Pos2),
+) {
+    if !listens(ui.ctx()) {
+        return;
+    }
+    let (selected, lit) = app.flow_selection();
+    let mut row = None;
+    let mut hit = None;
+    for (id, rect) in &placement.rects {
+        let Some(node) = find(nodes, *id) else {
+            continue;
+        };
+        let chosen = selected == Some(*id);
+        let what = || Told::entry(&node.title, kind_name(*id), chosen);
+        if painted(ui, canvas, ("box", node_key(*id)), *rect, what) {
+            hit = Some((*id, *rect, placement.entered.get(id).copied()));
+        }
+        for (port, text) in &node.ports {
+            let (Port::Button { menu, index }, Some((_, place))) =
+                (port, grips.iter().find(|(grip, _)| grip == port))
+            else {
+                continue;
+            };
+            let what = || Told::entry(text, tl!("Button"), lit.contains(port));
+            if painted(ui, canvas, ("row", menu.0, index), *place, what) {
+                row = Some(*port);
+            }
+        }
+    }
+    for (link, id, rect) in &placement.repeats {
+        let title = find(nodes, *id).map_or("", |node| node.title.as_str());
+        let what = || Told::entry(title, kind_name(*id), selected == Some(*id));
+        if painted(ui, canvas, ("repeat", link), *rect, what) {
+            hit = Some((*id, *rect, Some(*link)));
+        }
+    }
+    if let Some(port) = row {
+        click_button(app, port, (placement, edges, origin), false);
+    } else if let Some(hit) = hit {
+        click_box(app, hit, (placement, edges, origin), false);
+    }
 }
 
 /// Select `selection` without bringing its viewer forward, and with `open` bring it forward (also when it was
@@ -2608,6 +2690,10 @@ fn node_context_menu(
                 app.select_showing(selection, false);
             }
         }
+    } else if crate::widgets::menu_key(response) {
+        // M6.1181: from the keyboard, the menu of the chosen box.
+        let node = crate::context_menus::selection_node(app.selection);
+        ui.data_mut(|data| data.insert_temp(key, node));
     }
 
     let node = ui
@@ -2928,6 +3014,7 @@ impl DiscCraftApp {
             let hit = Rect::from_center_size(mark.center(), vec2(mark.width() + 8.0, BAR - 2.0));
             if ui
                 .interact(hit, Id::unique("flowchart").with(key), Sense::click())
+                .named(tip, (true, false))
                 .tip(tip)
                 .clicked()
             {
@@ -2962,6 +3049,7 @@ impl DiscCraftApp {
                 Id::unique("flowchart_zoom_slider"),
                 Sense::click_and_drag(),
             )
+            .item(|| Told::slider(tl!("Zoom"), format!("{:.0}%", self.flow_zoom * 100.0)))
             .tip(tl!("Zoom"));
         if (response.dragged() || response.is_pointer_button_down_on())
             && let Some(pointer) = response.interact_pointer_pos()
@@ -3027,7 +3115,7 @@ impl DiscCraftApp {
             // Nothing selected is the disc, as the Properties panel shows it (Encore opens with the disc selected:
             // it glows and its First Play link is blue).
             Selection::None => return (Some(NodeId::FirstPlay), vec![Port::FirstPlay]),
-            Selection::Asset(_) => return (None, Vec::new()),
+            Selection::Asset(_) | Selection::Folder(_) => return (None, Vec::new()),
         };
         // Encore: the selected button's link, else the selected item's end action, is blue (a menu's buttons' links
         // stay as they are when the menu itself is selected).
@@ -3052,6 +3140,9 @@ impl DiscCraftApp {
         let size = content_size(&preview, Pos2::ZERO).max(ui.available_size());
 
         let (response, painter) = ui.allocate_painter(size, Sense::click_and_drag());
+        let response = response.item(|| Told::area(tl!("Flowchart"), ""));
+        // M6.1187: with the keyboard, the Flowchart's keys are as after a press on it.
+        crate::panel_keys::panel_canvas(&response);
         let origin = response.rect.min;
         let mut placement = layout(nodes, edges, origin, m, (moved, focus));
         place_moved(&mut placement.rects, moved, origin, m.zoom);
@@ -3175,6 +3266,13 @@ impl DiscCraftApp {
             let point = response.interact_pointer_pos();
             click_node(self, point, (&placement, &grips, edges, origin), open);
         }
+        tell_boxes(
+            self,
+            ui,
+            &response,
+            nodes,
+            (&placement, &grips, edges, origin),
+        );
         node_context_menu(self, ui, &response, &placement);
         if drag.is_none()
             && moving.is_none()
@@ -3365,7 +3463,10 @@ impl DiscCraftApp {
                     let selection = crate::context_menus::node_selection(*id);
                     pick(self, selection, response.double_clicked());
                 }
-                let response = response.tip(node.title.clone());
+                let response = response
+                    .item(|| Told::entry(&node.title, kind_name(*id), selected == Some(*id)))
+                    .tip(node.title.clone());
+                crate::accessible::keys_elsewhere(&response);
                 crate::widgets::context_menu(ui, &response, tl!("Flowchart"), |ui| {
                     self.flow_node_menu(ui, *id)
                 });

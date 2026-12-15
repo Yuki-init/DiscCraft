@@ -10,13 +10,17 @@ use std::path::Path;
 use std::process::Command;
 
 use disccraft_test_support::{TempDir, ffmpeg, ffprobe};
+use disccraft_transcode::hd::{HdCodec, HdOptions, transcode_h264_range};
 use disccraft_transcode::{
-    FrameReader, RateMode, Standard, TranscodeOptions, is_paced_by_fields, times_are_rounded,
-    transcode,
+    FrameReader, RateMode, Rendering, Standard, TranscodeOptions, is_paced_by_fields,
+    mp4_film_is_in_fields, times_are_rounded, transcode,
 };
+use filmcraft_time::Tick;
 
 const NTSC: (u32, u32) = (30_000, 1001);
+const FILM: (u32, u32) = (24_000, 1001);
 const PAL: (u32, u32) = (25, 1);
+const TICKS_PER_SECOND: i64 = 254_016_000_000;
 
 /// How bright picture `index` is.
 fn level(index: usize) -> u8 {
@@ -166,6 +170,56 @@ fn pictures_with_rounded_times_go_on_a_disc_one_after_the_other() {
     }
 }
 
+/// M6.1109: a telephone's MP4 and its copy in a Matroska file: every picture up to 10 ms from where it would be evenly. Each is
+/// shown once, where 29.97 a second go on a disc of as many (one in four was left out), and one is left out where 30 do.
+#[test]
+fn pictures_with_wavering_times_go_on_a_disc_one_after_the_other() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("wavering-times").unwrap();
+    for (name, rate, length, others) in [
+        ("ntsc", "30000/1001", 3003, &[][..]),
+        // (Its pictures are 3 ms late: they pass the disc's times in the second second.)
+        ("thirty", "30", 3000, &[2]),
+    ] {
+        let late = if others.is_empty() { 0 } else { 270 };
+        let made = dir.join(format!("{name}.mp4"));
+        let pictures = format!(
+            "nullsrc=s=320x180:r={rate}:d=4,format=yuv420p,geq=lum='40+25*mod(N\\,8)':cb=128:cr=128,settb=1/90000,\
+             setpts='N*{length}+if(N\\,{late}+900*sin(N*1.7)\\,0)'"
+        );
+        let status = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", &pictures])
+            .args("-f lavfi -i sine=frequency=440:sample_rate=48000:duration=4".split(' '))
+            .args(
+                "-fps_mode passthrough -enc_time_base 1/90000 -video_track_timescale 90000"
+                    .split(' '),
+            )
+            .args("-c:v libx264 -preset ultrafast -qp 10 -bf 0 -c:a ac3".split(' '))
+            .arg(&made)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name}");
+        let copied = dir.join(format!("{name}.mkv"));
+        let status = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&made)
+            .args(["-c", "copy"])
+            .arg(&copied)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name}");
+        for input in [&made, &copied] {
+            assert!(times_are_rounded(input, NTSC), "{}", input.display());
+            let found = steps(input);
+            let other: Vec<usize> = found.iter().copied().filter(|step| *step != 1).collect();
+            assert_eq!(other, others, "{}: {found:?}", input.display());
+        }
+    }
+}
+
 /// M6.955: the fields of 24 pictures a second from a Matroska file on an NTSC disc, and of a file cut out of one on a PAL
 /// disc, are not more than a millisecond early (and half of one of rounding). What such a file's own times are allowed was
 /// added to what each field is, and pictures were shown up to 2.3 ms before their time.
@@ -291,4 +345,80 @@ fn a_file_cut_just_before_a_picture_starts_with_it() {
     }
     assert!(!disccraft_transcode::started_before_its_cut(&exact));
     assert!(!disccraft_transcode::started_before_its_cut(&whole));
+}
+
+/// The steps between the first 40 pictures (modulo eight) of the 720p title of film's rate made of `input` from `from` on.
+fn film_steps(input: &Path, from: Tick) -> Vec<usize> {
+    let video = input.with_extension(format!("{}.m2v", from.0));
+    let index = video.with_extension("idx");
+    let options = HdOptions {
+        width: 1280,
+        height: 720,
+        fps_num: 24_000,
+        fps_den: 1001,
+        target_kbps: 20_000,
+        max_kbps: 25_000,
+        codec: HdCodec::Mpeg2,
+        quality: 3,
+        rendering: Rendering::default(),
+        mode: RateMode::Vbr,
+        interlaced: false,
+        wide: false,
+    };
+    let range = (from, Some(Tick(from.0 + 2 * TICKS_PER_SECOND)));
+    transcode_h264_range(input, (&video, &index), &options, range, None, &mut |_| {}).unwrap();
+    let reader = FrameReader::open(&video).unwrap();
+    let pictures: Vec<usize> = (0..40)
+        .map(|frame| {
+            let seconds = (f64::from(frame) + 0.5) * 1001.0 / 24_000.0;
+            let (width, height, rgb) = reader.frame(seconds).unwrap();
+            let middle = (height / 2 * width + width / 2) * 3;
+            shown(rgb[usize::try_from(middle).unwrap()])
+        })
+        .collect();
+    pictures
+        .windows(2)
+        .map(|pair| (pair[1] + 8 - pair[0]) % 8)
+        .collect()
+}
+
+/// M6.1195: film in an MP4 file whose pictures are timed for two and three fields of 59.94 in turn (its times counted in
+/// 60000ths of a second, or in milliseconds), on a Blu-ray of film's rate: each of its pictures once, one after the other,
+/// from whatever frame of the project (29.97 a second) a clip starts on. Where that fell between the times of one of the
+/// film's pictures and the file's, every second one was shown twice and the next one left out, all along.
+#[test]
+fn film_timed_in_fields_goes_on_a_film_disc_a_picture_at_a_time() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("film-in-fields").unwrap();
+    // (Twelve seconds, as long as the file it was found with: the media reader counts the pictures of some files evenly, by
+    // the rate it takes them for, and those were shown right.)
+    for timescale in ["60000", "1000"] {
+        let film = dir.join(format!("film-{timescale}.mp4"));
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(
+                "nullsrc=s=320x180:r=24000/1001:d=12,format=yuv420p,geq=lum='40+25*mod(N\\,8)':cb=128:cr=128,\
+                 settb=1/60000,setpts=floor(N*5/2)*1001",
+            )
+            .args("-c:v libx264 -preset ultrafast -qp 10 -bf 2 -fps_mode passthrough".split(' '))
+            .args(["-enc_time_base", "1/60000", "-video_track_timescale", timescale])
+            .arg(&film)
+            .status()
+            .unwrap();
+        assert!(made.success(), "{timescale}");
+        assert!(mp4_film_is_in_fields(&film, FILM), "{timescale}");
+        assert!(!mp4_film_is_in_fields(&film, NTSC), "{timescale}");
+        for frame in [0, 13, 46] {
+            let from = Tick(frame * TICKS_PER_SECOND * 1001 / 30_000);
+            let steps = film_steps(&film, from);
+            assert_eq!(steps, [1; 39], "{timescale}, from frame {frame}");
+        }
+    }
+    // Film at its own rate, and in pictures of 59.94 each shown again (M6.1148), are not such.
+    let even = dir.join("even.mp4");
+    make(&ffmpeg, &even, "24000/1001", "0");
+    assert!(!mp4_film_is_in_fields(&even, FILM));
 }

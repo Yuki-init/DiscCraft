@@ -34,13 +34,14 @@ use craft_media::isobmff;
 use craft_media::matroska::{ContentEncoding, Demuxer, OpenOptions, Track, TrackKind};
 
 use crate::TranscodeError;
+use crate::ts_subtitles::Recording;
 
 /// The most subtitles taken from one track.
-const MAX_CUES: usize = 100_000;
+pub(crate) const MAX_CUES: usize = 100_000;
 /// The most bytes of one stored subtitle frame, and of one inflated.
 const MAX_FRAME: usize = 4 << 20;
 /// The most bytes of a whole extracted track.
-const MAX_TRACK: usize = 512 << 20;
+pub(crate) const MAX_TRACK: usize = 512 << 20;
 /// The most videos of one name whose subtitles a folder takes.
 const MAX_SAME_NAMES: u32 = 999;
 /// How long a text subtitle with no duration of its own is shown, at most (until the next one otherwise), seconds.
@@ -69,14 +70,19 @@ pub struct EmbeddedSubtitle {
     pub name: String,
     /// The file marks it to be shown even with subtitles off (signs and foreign dialogue).
     pub forced: bool,
+    /// The PID of its stream, in a transport stream (M6.1128).
+    pub pid: Option<u16>,
 }
 
 /// The subtitle tracks of the video file `path` that can be taken out, in file order; empty for a file that is not
-/// Matroska, MP4 or MOV, or has none. Only the file's headers are read.
+/// Matroska, MP4, MOV or a television recording (a transport stream, M6.1125), or has none. Only the file's headers are
+/// read, but for a recording whose tables name subtitles ([`crate::ts_index`]).
 #[must_use]
 pub fn embedded_subtitles(path: &Path) -> Vec<EmbeddedSubtitle> {
     let Some(demuxer) = open(path, false) else {
-        return mp4_subtitles(path);
+        return mp4_subtitles(path)
+            .or_else(|| Some(Recording::open(path)?.subtitles()))
+            .unwrap_or_default();
     };
     usable_tracks(demuxer.tracks())
         .enumerate()
@@ -86,6 +92,7 @@ pub fn embedded_subtitles(path: &Path) -> Vec<EmbeddedSubtitle> {
             language: language(track),
             name: track.name.trim().to_owned(),
             forced: track.forced,
+            pid: None,
         })
         .collect()
 }
@@ -103,9 +110,35 @@ pub fn extract_embedded_subtitle(
     stream: usize,
     folder: &Path,
 ) -> Result<PathBuf, TranscodeError> {
+    let mut unknown = 0;
+    extract_counting_unknown(path, stream, folder, &mut unknown)
+}
+
+/// M6.1126: [`extract_embedded_subtitle`], and how many characters of the subtitles it wrote as a mark (`\u{3013}`) are
+/// added to `unknown`: Japanese captions have some that the broadcaster sent as drawings, without saying which they are.
+///
+/// # Errors
+///
+/// Those of [`extract_embedded_subtitle`].
+pub fn extract_counting_unknown(
+    path: &Path,
+    stream: usize,
+    folder: &Path,
+    unknown: &mut usize,
+) -> Result<PathBuf, TranscodeError> {
     let fail = |message: String| TranscodeError::Decode(format!("{}: {message}", path.display()));
     let Some(demuxer) = open(path, true) else {
-        return extract_mp4_text(path, stream, folder);
+        return match Recording::open(path) {
+            Some(recording) => {
+                let taken = recording.take_out(stream).map_err(fail)?;
+                let nothing = || fail(format!("subtitle stream {} holds nothing", stream + 1));
+                let content = taken.content.ok_or_else(nothing)?;
+                let files = [(taken.extension, content.as_slice())];
+                *unknown += taken.unknown;
+                write_beside(path, folder, (stream, taken.language.as_deref()), &files)
+            }
+            None => extract_mp4_text(path, stream, folder),
+        };
     };
     let (_, track, format) = usable_tracks(demuxer.tracks())
         .nth(stream)
@@ -163,7 +196,23 @@ pub fn extract_embedded_subtitle(
     let language = language(track);
     // A VobSub's pictures.
     let mut pictures = None;
+    let sent = || {
+        let ticks = |seconds: f64| (seconds * 90_000.0).round() as i64;
+        let frames = frames.iter();
+        frames.map(move |(start, _, bytes)| (ticks(*start), bytes.clone()))
+    };
     let (content, extension) = match format {
+        EmbeddedFormat::Pgs if track.codec_id == "S_DVBSUB" => {
+            let private =
+                undone(&track.encodings, track.codec_private.clone(), 2).unwrap_or_default();
+            let pictures = crate::ts_subtitles::stored_dvb(&private, sent()).map_err(fail)?;
+            (pictures.unwrap_or_default(), "sup")
+        }
+        EmbeddedFormat::Text if track.codec_id == "S_ARIBSUB" => {
+            let (text, marks) = crate::ts_subtitles::stored_captions(sent());
+            *unknown += marks;
+            (text, "srt")
+        }
         EmbeddedFormat::Text if track.codec_id.contains("WEBVTT") => {
             (webvtt(&frames).into_bytes(), "vtt")
         }
@@ -389,7 +438,7 @@ fn mp4_vobsub_palette(track: &isobmff::Track) -> Option<[[u8; 3]; 16]> {
 }
 
 /// A BT.601 video-range colour (Y, Cr, Cb) as RGB.
-fn rgb_601([y, cr, cb]: [u8; 3]) -> [u8; 3] {
+pub(crate) fn rgb_601([y, cr, cb]: [u8; 3]) -> [u8; 3] {
     let y = 1.164 * (f64::from(y) - 16.0);
     let (cr, cb) = (f64::from(cr) - 128.0, f64::from(cb) - 128.0);
     // `as` after clamping to a byte's range.
@@ -456,12 +505,11 @@ pub(crate) fn mp4_language(track: &isobmff::Track) -> Option<String> {
     (!code.is_empty() && !code.eq_ignore_ascii_case("und")).then(|| code.to_owned())
 }
 
-/// The text (M6.542) and VobSub (M6.547) tracks of an MP4 / MOV file as subtitles that can be taken out.
-fn mp4_subtitles(path: &Path) -> Vec<EmbeddedSubtitle> {
-    let Some((_, file)) = open_mp4(path) else {
-        return Vec::new();
-    };
-    mp4_subtitle_tracks(&file)
+/// The text (M6.542) and VobSub (M6.547) tracks of an MP4 / MOV file as subtitles that can be taken out; `None` for a file
+/// that is neither.
+fn mp4_subtitles(path: &Path) -> Option<Vec<EmbeddedSubtitle>> {
+    let (_, file) = open_mp4(path)?;
+    let subtitles = mp4_subtitle_tracks(&file)
         .into_iter()
         .filter_map(|(index, format)| Some((file.tracks.get(index)?, format)))
         .enumerate()
@@ -471,8 +519,10 @@ fn mp4_subtitles(path: &Path) -> Vec<EmbeddedSubtitle> {
             language: mp4_language(track),
             name: String::new(),
             forced: false,
+            pid: None,
         })
-        .collect()
+        .collect();
+    Some(subtitles)
 }
 
 /// Takes the MP4 / MOV subtitle track `stream` out: text as a `.srt` (M6.542), each sample's text from its
@@ -768,6 +818,9 @@ pub(crate) fn format(track: &Track) -> Option<EmbeddedFormat> {
         | "S_ASS" | "S_SSA" => EmbeddedFormat::Text,
         id if id.starts_with("D_WEBVTT/") => EmbeddedFormat::Text,
         "S_HDMV/PGS" => EmbeddedFormat::Pgs,
+        // M6.1129: a television recording's, as they were sent.
+        "S_DVBSUB" => EmbeddedFormat::Pgs,
+        "S_ARIBSUB" => EmbeddedFormat::Text,
         "S_VOBSUB" => EmbeddedFormat::VobSub,
         _ => return None,
     })
@@ -876,7 +929,7 @@ fn is_ass(codec: &str) -> bool {
 }
 
 /// Text frames as a SubRip file ([`blocks`]).
-fn srt(frames: &[(f64, f64, Vec<u8>)]) -> String {
+pub(crate) fn srt(frames: &[(f64, f64, Vec<u8>)]) -> String {
     blocks(frames, |bytes| (String::new(), text_of(bytes)))
 }
 

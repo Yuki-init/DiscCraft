@@ -7,7 +7,7 @@ use disccraft_project::{
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
-use super::source_subtitles::{LeftOutSubtitle, Why};
+use super::source_subtitles::{LeftOutSubtitle, Why, unread_characters};
 use super::{always_enabled, empty_object, object};
 
 pub(crate) const COMMANDS: &[CommandSpec] = &[
@@ -16,7 +16,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Import as Timeline",
         menu: &["File", "Import"],
         shortcut: None,
-        params: r#"{"paths": [string]} → {"assets": [id], "timelines": [id], "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives)}"#,
+        params: r#"{"paths": [string]} → {"assets": [id], "timelines": [id], "soundLeftOut"?, "soundAsItIs"?, "subtitlesLeftOut"? (as timeline.create gives), "programs"? (as asset.import gives)}"#,
         enabled: always_enabled,
         run: run_import,
         journal: true,
@@ -26,7 +26,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Create Timeline",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"asset"?: id (left out: an empty timeline), "name"?: string} → {"timeline", "soundLeftOut"?: [string] (sound of the video that no disc takes and DiscCraft cannot decode, such as Dolby TrueHD: it has no track), "soundAsItIs"?: [string] (DTS: its track goes on the disc as it is and is not heard before), "subtitlesLeftOut"?: [{"format", "language", "why"}] (subtitle tracks of the video that the timeline did not get: "format" for one that is not read, such as DVB or ARIB, "nothing" for an empty or damaged one, "full" past 32)}"#,
+        params: r#"{"asset"?: id (left out: an empty timeline), "name"?: string} → {"timeline", "soundLeftOut"?: [string] (sound of the video that no disc takes and DiscCraft cannot decode, such as Dolby TrueHD: it has no track), "soundAsItIs"?: [string] (DTS: its track goes on the disc as it is and is not heard before), "subtitlesLeftOut"?: [{"format", "language", "why"}] (subtitle tracks of the video that the timeline did not get: "format" for one that is not read, such as WebVTT in an MP4, "nothing" for an empty or damaged one, "full" past 32), "unreadCharacters"?: number (characters of its subtitles that have no text, such as those a Japanese broadcaster sends as drawings: each is written as 〓)}"#,
         enabled: always_enabled,
         run: run_create,
         journal: true,
@@ -236,7 +236,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Subtitles in the Video to Subtitle Tracks",
         menu: &["Timeline"],
         shortcut: None,
-        params: r#"{"timeline": id} → {"added", "extended", "there", "skipped", "subtitlesLeftOut"? (as timeline.create gives)} (the subtitles in the files of all the clips: an mkv's, and an mp4 / mov's text and VobSub tracks, are taken out to .srt / .sup / .idx in `<project>.subtitles` and added as subtitle tracks, one for each language; a track that has some of them from before is extended, and one that has them all is left as it is (there); a DVD draws PGS in its four colours, a Blu-ray makes VobSub PGS)"#,
+        params: r#"{"timeline": id} → {"added", "extended", "there", "skipped", "subtitlesLeftOut"?, "unreadCharacters"? (as timeline.create gives)} (the subtitles in the files of all the clips: an mkv's, an mp4 / mov's text and VobSub tracks, a television recording's DVB subtitles, teletext and ARIB captions, and a Blu-ray clip's PGS, are taken out to .srt / .sup / .idx in `<project>.subtitles` and added as subtitle tracks, one for each language; a track that has some of them from before is extended, and one that has them all is left as it is (there); a DVD draws PGS in its four colours, a Blu-ray makes VobSub PGS)"#,
         enabled: always_enabled,
         run: super::source_subtitles::run_import_source_subtitles,
         journal: true,
@@ -470,10 +470,14 @@ fn run_import(session: &mut Session, params: &Value) -> CommandResult {
         assets.push(Value::from(asset.0));
         timelines.push(Value::from(timeline.0));
     }
-    Ok(tracks.answer(&[
+    let mut fields = vec![
         ("assets", Value::Array(assets)),
         ("timelines", Value::Array(timelines)),
-    ]))
+    ];
+    fields.extend(super::asset::programs(
+        paths.iter().map(std::path::Path::new),
+    ));
+    Ok(tracks.answer(&fields))
 }
 
 /// What became of the sound and the subtitles of the videos a command put on a timeline, beside what is plain to see.
@@ -488,11 +492,13 @@ struct SourceTracks {
     not_joined: bool,
     /// The subtitle tracks that were left out (M6.1041).
     subtitles: Vec<LeftOutSubtitle>,
+    /// How many characters of its subtitles are not known (M6.1126).
+    unread_characters: usize,
 }
 
 impl SourceTracks {
-    /// A command's answer of `fields`, with these: `soundLeftOut`, `soundAsItIs`, `soundNotJoined` and `subtitlesLeftOut`,
-    /// each when there is any.
+    /// A command's answer of `fields`, with these: `soundLeftOut`, `soundAsItIs`, `soundNotJoined`, `subtitlesLeftOut`
+    /// and `unreadCharacters`, each when there is any.
     fn answer(self, fields: &[(&str, Value)]) -> Value {
         let mut fields = fields.to_vec();
         let named = [
@@ -509,6 +515,7 @@ impl SourceTracks {
         if !self.subtitles.is_empty() {
             fields.push(LeftOutSubtitle::field(&self.subtitles));
         }
+        fields.extend(unread_characters(self.unread_characters));
         object(&fields)
     }
 
@@ -535,8 +542,8 @@ impl SourceTracks {
         (0..streams.max(undecoded.len()))
             .filter(usable)
             .filter(|stream| *stream < streams)
-            // (M6.1075: the second of two mono tracks is heard with the first.)
-            .filter(|stream| !disccraft_transcode::is_second_of_pair(path, *stream))
+            // (M6.1075: the mono tracks that are one sound are all heard with the first of them.)
+            .filter(|stream| !disccraft_transcode::is_heard_with_another(path, *stream))
             .collect()
     }
 }
@@ -687,9 +694,7 @@ fn take_source_streams(session: &mut Session, timeline: TimelineId, tracks: &mut
             .get(&timeline)
             .is_some_and(|timeline| timeline.subtitles.is_empty());
         if empty {
-            tracks
-                .subtitles
-                .extend(add_embedded_subtitles(session, timeline, path));
+            add_embedded_subtitles(session, timeline, path, tracks);
         }
         // (A video without any sound that is listed was not looked at above.)
         let _ = tracks.look_at(path, 0);
@@ -701,16 +706,18 @@ pub(crate) const MAX_SUBTITLE_TRACKS: usize = 32;
 
 /// M6.422: the subtitle tracks inside the video file `path` (an MKV's, M6.542: an MP4 / MOV's text tracks), each
 /// taken out as a subtitle file (`.srt`, `.sup` — M6.541: a DVD draws PGS in its four colours — or, M6.542, a
-/// VobSub `.idx` + `.sub`, which a Blu-ray makes PGS, M6.546) and laid out as a subtitle track of `timeline` in the language the file
+/// VobSub `.idx` + `.sub`, which a Blu-ray makes PGS, M6.546; M6.1125 to M6.1127: a television recording's) and laid out as a subtitle track of `timeline` in the language the file
 /// names for it (English on every track counts as the file saying nothing, as for the sound streams), up to
 /// [`MAX_SUBTITLE_TRACKS`] in all. The file is the timeline's one clip, all of it (`source_subtitles` adds those of
-/// clips that were edited). A track that cannot be taken out and those past the limit are left out: the answer (M6.1041).
+/// clips that were edited). A track that cannot be taken out and those past the limit are left out: `tracks` has them (M6.1041).
 fn add_embedded_subtitles(
     session: &mut Session,
     timeline: TimelineId,
     path: &std::path::Path,
-) -> Vec<LeftOutSubtitle> {
-    let mut left_out: Vec<LeftOutSubtitle> = LeftOutSubtitle::of_file(path).collect();
+    tracks: &mut SourceTracks,
+) {
+    let left_out = &mut tracks.subtitles;
+    left_out.extend(LeftOutSubtitle::of_file(path));
     let room = session
         .project
         .timelines
@@ -733,9 +740,10 @@ fn add_embedded_subtitles(
             left_out.push(LeftOutSubtitle::new(&subtitle, Why::Full));
             continue;
         }
-        let Ok(file) =
-            disccraft_transcode::extract_embedded_subtitle(path, subtitle.stream, &folder)
-        else {
+        let unread = &mut tracks.unread_characters;
+        let taken =
+            disccraft_transcode::extract_counting_unknown(path, subtitle.stream, &folder, unread);
+        let Ok(file) = taken else {
             left_out.push(LeftOutSubtitle::new(&subtitle, Why::Nothing));
             continue;
         };
@@ -762,7 +770,6 @@ fn add_embedded_subtitles(
             });
         }
     }
-    left_out
 }
 
 /// The languages (ISO 639-1, as a track holds them) the media file at `path` names for its sound streams, in their
@@ -1183,15 +1190,15 @@ fn with_own_sound(
 /// Where a video clip is on its timeline: its file, its first frame on the timeline, the frames of its file's head it
 /// leaves out, and how many frames it plays.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct ClipPlace {
-    pub(super) asset: AssetId,
-    pub(super) start: i64,
-    pub(super) trim_start: u32,
-    pub(super) frames: i64,
+pub(crate) struct ClipPlace {
+    pub(crate) asset: AssetId,
+    pub(crate) start: i64,
+    pub(crate) trim_start: u32,
+    pub(crate) frames: i64,
 }
 
 /// The places of timeline `timeline`'s video clips (M6.379).
-pub(super) fn clip_places(
+pub(crate) fn clip_places(
     session: &mut Session,
     timeline: TimelineId,
 ) -> Result<Vec<ClipPlace>, String> {
@@ -1603,7 +1610,12 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
     // Video transcoded for a DVD (or an SD Blu-ray) is cut on any frame too (M6.409): the build starts a GOP there.
     // M6.1033: what is left of the clip decides it, which may leave out the part it is transcoded for (a GOP longer than a
     // DVD allows), or take it in.
-    let planned = project_trimmed_to(&session.project, (timeline, clip), (asked, out_edge), &path);
+    let planned = project_trimmed_to(
+        &session.project,
+        ((timeline, clip), (start, length)),
+        (asked, out_edge),
+        &path,
+    );
     let transcoded = transcoded_for_sd(&planned, asset);
     let gops = gops_of(&mut session.gops, &planned, asset, &path);
     // On an HD Blu-ray, MPEG-2 that goes on it as it is starts on the I picture of a GOP, not on the pictures an open one
@@ -1701,38 +1713,12 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
             .then(|| narrow(new_end))
             .transpose()?,
     };
-    // What leaves the timeline (a trim that lengthens the clip leaves nothing; the chapters after it move back
-    // by that much instead).
-    let end_tick = Tick(start.0.saturating_add(length.0));
-    let cut = if out_edge {
-        let kept = rate.tick_of(new_end.saturating_sub(old_start)).0;
-        let new_end_tick = Tick(start.0.saturating_add(kept));
-        (
-            new_end_tick,
-            Tick(end_tick.0.saturating_sub(new_end_tick.0)),
-            false,
-        )
-    } else {
-        (
-            start,
-            rate.tick_of(new_start.saturating_sub(old_start)),
-            true,
-        )
-    };
-    if cut.1.0 < 0 {
-        // The clip grows (a trim taken back): what follows makes room.
-        let by = Tick(cut.1.0.saturating_neg());
-        let from = if out_edge { end_tick } else { start };
-        session
-            .project
-            .grow_timeline_video(timeline, clip, (from, by), !out_edge)
-            .map_err(|error| error.to_string())?;
-    }
-    let cut = (cut.1.0 > 0).then_some(((cut.0, cut.1), cut.2));
-    session
-        .project
-        .trim_timeline_video(timeline, clip, trim, cut)
-        .map_err(|error| error.to_string())?;
+    set_trim(
+        &mut session.project,
+        (timeline, clip),
+        (start, length),
+        (trim, out_edge.then_some(new_end)),
+    )?;
     // Its linked sound is cut as it is, and the sound of the clips after it moves up with them (M6.379). (The project
     // moves the chapters and the subtitles, M6.820.)
     let mapping: Vec<Option<usize>> = (0..before.len()).map(Some).collect();
@@ -1743,46 +1729,97 @@ fn run_trim_video(session: &mut Session, params: &Value) -> CommandResult {
     ]))
 }
 
+/// Trims clip `clip` of `timeline`, which is at `place` on it (its start and its length), with its out point moved to a frame
+/// of its file or, without one, its in point. What leaves the timeline goes with the chapters in it, and what comes back makes
+/// room.
+fn set_trim(
+    project: &mut disccraft_project::Project,
+    (timeline, clip): (TimelineId, usize),
+    place: (Tick, Tick),
+    (trim, out): (ClipTrim, Option<i64>),
+) -> Result<(), String> {
+    let (start, length) = place;
+    let rate = project.settings.frame_rate();
+    let old = project
+        .timeline(timeline)
+        .map(|found| found.video_trim(clip));
+    let old_start = i64::from(old.unwrap_or_default().start);
+    // What leaves the timeline (a trim that lengthens the clip leaves nothing; the chapters after it move back
+    // by that much instead).
+    let end_tick = Tick(start.0.saturating_add(length.0));
+    let cut = if let Some(new_end) = out {
+        let kept = rate.tick_of(new_end.saturating_sub(old_start)).0;
+        let new_end_tick = Tick(start.0.saturating_add(kept));
+        (
+            new_end_tick,
+            Tick(end_tick.0.saturating_sub(new_end_tick.0)),
+            false,
+        )
+    } else {
+        (
+            start,
+            rate.tick_of(i64::from(trim.start).saturating_sub(old_start)),
+            true,
+        )
+    };
+    if cut.1.0 < 0 {
+        // The clip grows (a trim taken back): what follows makes room.
+        let by = Tick(cut.1.0.saturating_neg());
+        let from = if out.is_some() { end_tick } else { start };
+        project
+            .grow_timeline_video(timeline, clip, (from, by), out.is_none())
+            .map_err(|error| error.to_string())?;
+    }
+    let cut = (cut.1.0 > 0).then_some(((cut.0, cut.1), cut.2));
+    project
+        .trim_timeline_video(timeline, clip, trim, cut)
+        .map_err(|error| error.to_string())
+}
+
 /// `project` with one edge of a clip of a timeline (its out point when the second of `edge` is set) at a frame of its file at
 /// `path`, as far as something of the clip stays: only whether the file goes on the disc as it is is asked of it. When it
 /// does once the edge is on the GOP nearest the frame, the edge is there. (An HD Blu-ray's clip is encoded where it cannot
-/// be cut: the project as it is.)
+/// be cut: the project as it is.) `place`: where the clip is on the timeline.
 fn project_trimmed_to(
     project: &disccraft_project::Project,
-    (timeline, clip): (TimelineId, usize),
+    ((timeline, clip), place): ((TimelineId, usize), (Tick, Tick)),
     (frame, out_edge): (i64, bool),
     path: &std::path::Path,
 ) -> disccraft_project::Project {
     let cut_at = |frame: i64| {
         let mut planned = project.clone();
-        if let Some(found) = planned.timeline_mut(timeline) {
-            let mut trim = found.video_trim(clip);
-            let frame = u32::try_from(frame.max(0)).unwrap_or(u32::MAX);
-            if out_edge {
-                trim.end = Some(frame.max(trim.start.saturating_add(1)));
-            } else {
-                let last = trim.end.map_or(u32::MAX, |end| end.saturating_sub(1));
-                trim.start = frame.min(last);
-            }
-            if found.video_trims.len() <= clip {
-                found.video_trims.resize(clip + 1, ClipTrim::default());
-            }
-            if let Some(slot) = found.video_trims.get_mut(clip) {
-                *slot = trim;
-            }
+        let found = planned.timeline(timeline);
+        let mut trim = found
+            .map(|found| found.video_trim(clip))
+            .unwrap_or_default();
+        let frame = u32::try_from(frame.max(0)).unwrap_or(u32::MAX);
+        if out_edge {
+            trim.end = Some(frame.max(trim.start.saturating_add(1)));
+        } else {
+            let last = trim.end.map_or(u32::MAX, |end| end.saturating_sub(1));
+            trim.start = frame.min(last);
         }
+        // (The chapters move as they will: M6.1122 asks where they are. A clip that is not there is told of later.)
+        let out = trim.end.filter(|_| out_edge).map(i64::from);
+        let _ = set_trim(&mut planned, (timeline, clip), place, (trim, out));
         planned
     };
     if disccraft_dvd::BdVideoFormat::of(project).is_some() {
         return project.clone();
     }
-    let cuts = disccraft_dvd::long_gop_cuts(project, path).into_iter();
+    let cuts = disccraft_dvd::long_gop_cuts(project, path);
+    let cuts_anywhere = cuts.is_some();
     let nearest = cuts
+        .into_iter()
         .flatten()
         .min_by_key(|cut| (cut.saturating_sub(frame).abs(), *cut));
-    nearest
+    // (M6.1122: on the frame itself where it starts a GOP, or is in one of the few long ones, which are converted.)
+    let places = [cuts_anywhere.then_some(frame), nearest]
+        .into_iter()
+        .flatten();
+    places
         .map(cut_at)
-        .filter(|planned| {
+        .find(|planned| {
             let clip = planned
                 .timeline(timeline)
                 .and_then(|found| found.videos().get(clip).copied());
@@ -1824,16 +1861,31 @@ fn gops_of(
     }
     // (M6.1082: what was counted says nothing of how long the recording was paused.)
     let on_time = gops.is_some() && disccraft_dvd::is_put_on_time(path);
-    if let Some(gops) = gops.filter(|_| !on_time) {
-        return Some(gops.counted_in(frame));
+    let gops = if let Some(gops) = gops.filter(|_| !on_time) {
+        gops.counted_in(frame)
+    } else {
+        if on_time && hd {
+            return None;
+        }
+        let (starts, frames) =
+            disccraft_dvd::container_gop_starts(path, project.settings.standard)?;
+        std::sync::Arc::new(crate::gop::Gops {
+            starts,
+            frames,
+            frame,
+        })
+    };
+    // M6.1122: the few GOPs of a DVD's video that are converted get one wherever it is cut or has a chapter.
+    let mut starts = disccraft_dvd::frames_anew(project, path);
+    if starts.is_empty() {
+        return Some(gops);
     }
-    if on_time && hd {
-        return None;
-    }
-    let (starts, frames) = disccraft_dvd::container_gop_starts(path, project.settings.standard)?;
+    starts.extend(&gops.starts);
+    starts.sort_unstable();
+    starts.dedup();
     Some(std::sync::Arc::new(crate::gop::Gops {
         starts,
-        frames,
+        frames: gops.frames,
         frame,
     }))
 }
@@ -2804,6 +2856,8 @@ fn run_add_audio_track(session: &mut Session, params: &Value) -> CommandResult {
             let has_audio = disccraft_transcode::probe_video(std::path::Path::new(&path))
                 .is_ok_and(|probe| probe.has_audio);
             if !has_audio {
+                // (M6.1152: of sound that does not decode, what it is.)
+                crate::undecoded::refuse_undecoded(&session.project, asset_id, 0)?;
                 return Err(format!("video asset {} has no sound", asset_id.0));
             }
         }

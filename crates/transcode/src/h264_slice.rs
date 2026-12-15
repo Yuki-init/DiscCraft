@@ -830,9 +830,9 @@ impl<'a> Arithmetic<'a> {
     }
 }
 
-/// Reads past the messages of a supplemental enhancement NAL unit (`plain`, its header byte first) up to its picture
-/// timing one (payload type 1, 7.3.2.3.1); `None` when it has none.
-fn timing_message(plain: &[u8]) -> Option<Reader<'_>> {
+/// Reads past the messages of a supplemental enhancement NAL unit (`plain`, its header byte first) up to the one of payload
+/// type `wanted` (7.3.2.3.1: 0 a buffering period's, 1 a picture's timing); `None` when it has none.
+pub(crate) fn message(plain: &[u8], wanted: u32) -> Option<Reader<'_>> {
     let mut bits = Reader { data: plain, at: 8 };
     let number = |bits: &mut Reader<'_>| {
         let mut value = 0_u32;
@@ -846,7 +846,7 @@ fn timing_message(plain: &[u8]) -> Option<Reader<'_>> {
     };
     loop {
         let (kind, size) = (number(&mut bits)?, number(&mut bits)?);
-        if kind == 1 {
+        if kind == wanted {
             return Some(bits);
         }
         let past = usize::try_from(size).ok()?.checked_mul(8)?;
@@ -858,7 +858,7 @@ fn timing_message(plain: &[u8]) -> Option<Reader<'_>> {
 /// the picture is taken out of the buffer, how long after that it is shown, and `pic_struct`.
 pub(crate) fn read_timing(nal: &[u8], bits: (u8, u8)) -> Option<(u32, u32, u32)> {
     let plain = plain(nal, MOST_OF_A_HEADER).bytes;
-    let mut message = timing_message(&plain)?;
+    let mut message = message(&plain, 1)?;
     Some((
         message.read(bits.0)?,
         message.read(bits.1)?,
@@ -870,7 +870,7 @@ pub(crate) fn read_timing(nal: &[u8], bits: (u8, u8)) -> Option<(u32, u32, u32)>
 /// `times`.
 pub(crate) fn with_timing(nal: &[u8], bits: (u8, u8), times: (u32, u32)) -> Option<Vec<u8>> {
     let plain = plain(nal, usize::MAX).bytes;
-    let at = timing_message(&plain)?.at;
+    let at = message(&plain, 1)?.at;
     let mut changed = Writer::default();
     changed.copy(&plain, 0, at);
     changed.write(times.0, bits.0);

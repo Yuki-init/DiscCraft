@@ -372,6 +372,18 @@ impl DiscCraftApp {
                 Err(error) => self.status = error,
             }
         }
+        // M6.1144: on, as Encore's beep at the end of a job.
+        let mut sound = crate::workspace::load_sound_at_end();
+        let toggled = field(ui, "", |ui| {
+            ui.check(
+                &mut sound,
+                tl!("Play a sound when a build or a disc is done"),
+            )
+            .changed()
+        });
+        if toggled && let Err(error) = crate::workspace::save_sound_at_end(sound) {
+            self.status = error;
+        }
         // M9.65: off until the user turns it on; Help ▸ Check for Updates… asks at any time.
         let mut at_start = crate::workspace::load_check_updates_at_start();
         let toggled = field(ui, "", |ui| {
@@ -766,7 +778,7 @@ impl DiscCraftApp {
         note(
             ui,
             tl!(
-                "A build and Transcode Now convert several titles at once, one for every processor core. Each takes memory of its own: choose fewer to leave more for other applications."
+                "A build and Transcode Now convert several titles at once, as many as the processor and the free memory take. Each takes memory of its own: choose fewer to leave more for other applications."
             ),
         );
         if let Some(most) = chosen {

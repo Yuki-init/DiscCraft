@@ -80,6 +80,7 @@ impl DiscCraftApp {
             Selection::ChapterPlaylist(id) => {
                 project.chapter_playlist(id).map(|list| list.name.clone())
             }
+            Selection::Folder(id) => project.folders.get(&id).map(|folder| folder.name.clone()),
             Selection::None => None,
         }
     }

@@ -3,6 +3,7 @@
 //! 左の「スライド」にスライドをタイルで並べ、右の「スライドショーオプション」でオーディオとスライドの
 //! デュレーション、スライドの追加を扱う。下端に全体のデュレーションを出す。
 
+use crate::accessible::{Accessible as _, Item};
 use crate::app::DiscCraftApp;
 use crate::i18n::{tl, tlf};
 use crate::timeline_view::ticks_to_seconds;
@@ -89,6 +90,9 @@ impl DiscCraftApp {
         let mut remove = None;
         let mut focus = None;
         let mut places = Vec::with_capacity(tiles.len());
+        let mut ids = Vec::with_capacity(tiles.len());
+        // M6.1186: the tile that has the keyboard, which the slide keys go from.
+        let mut keyboard = None;
         ui.horizontal_wrapped(|ui| {
             for (index, (name, in_point, texture)) in tiles.iter().enumerate() {
                 let response = slide_tile(
@@ -98,9 +102,19 @@ impl DiscCraftApp {
                     in_point,
                     texture.as_ref(),
                     focused == Some(index),
-                );
+                )
+                .item(|| {
+                    let number = tlf!("Slide {n}", n = index.saturating_add(1));
+                    let kind = crate::accessible::joined(&number, in_point);
+                    Item::entry(name, &kind, focused == Some(index))
+                });
                 places.push(response.rect);
-                if response.clicked() || response.secondary_clicked() {
+                ids.push(response.id);
+                if response.has_focus() {
+                    keyboard = Some(index);
+                    crate::panel_keys::hold_arrows(&response);
+                }
+                if response.clicked() || crate::widgets::asks_menu(&response) {
                     focus = Some(index);
                 }
                 crate::widgets::context_menu(ui, &response, tl!("Slideshow"), |ui| {
@@ -110,10 +124,33 @@ impl DiscCraftApp {
                 });
             }
         });
-        // M6.1002: the arrows, Home, End, Page Up and Page Down choose a slide, and the viewer scrolls to it.
-        if let Some(index) = self.slide_by_key(ui.ctx(), &places, focused) {
+        // M6.1187: the tiles are one stop of Tab, on the chosen slide.
+        let stop = crate::list_keys::Stop {
+            list: egui::Id::unique("disccraft slide tiles").with(id),
+            rows: &ids,
+            focused: keyboard,
+            chosen: focused,
+        };
+        let arrows = egui::EventFilter {
+            horizontal_arrows: true,
+            vertical_arrows: true,
+            ..Default::default()
+        };
+        if crate::list_keys::one_stop(ui.ctx(), &stop, arrows) {
+            keyboard = None;
+        }
+        // M6.1002: the arrows, Home, End, Page Up and Page Down choose a slide, and the viewer scrolls to it. M6.1186:
+        // also from the tile that has the keyboard, which goes along.
+        if let Some(index) =
+            self.slide_by_key(ui.ctx(), &places, keyboard.or(focused), keyboard.is_some())
+        {
             if let Some(place) = places.get(index) {
                 ui.scroll_to_rect(*place, None);
+            }
+            if keyboard.is_some()
+                && let Some(tile) = ids.get(index)
+            {
+                crate::panel_keys::give_arrows(ui.ctx(), *tile);
             }
             focus = Some(index);
         }
@@ -125,7 +162,7 @@ impl DiscCraftApp {
         }
         // Delete で選んだスライドを外す（入力欄にフォーカスがないとき）。
         if let Some(index) = focused
-            && !ui.ctx().egui_wants_keyboard_input()
+            && (keyboard.is_some() || !ui.ctx().egui_wants_keyboard_input())
             && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
         {
             remove = Some(index);
@@ -305,10 +342,8 @@ impl DiscCraftApp {
                         Some(seconds) => ui.label(self.duration_text_at(seconds, probe.fps)),
                         None => ui.label(""),
                     };
-                    if crate::icons::icon_button(ui, crate::icons::Icon::Close, false)
-                        .tip(tl!("Remove"))
-                        .clicked()
-                    {
+                    let close = crate::icons::Icon::Close;
+                    if crate::icons::icon_button(ui, close, tl!("Remove"), false).clicked() {
                         remove = Some(index);
                     }
                     ui.end_row();

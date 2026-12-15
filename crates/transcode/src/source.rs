@@ -5,7 +5,7 @@ use filmcraft_codecs::MpegSource;
 use filmcraft_codecs::{openers, reader_openers};
 use filmcraft_frame::{AudioBuffer, VideoFrame};
 use filmcraft_media::reader::{FileReader, open_reader};
-use filmcraft_media::{FrameRequest, MediaInfo, MediaSource, SharedReader};
+use filmcraft_media::{FrameRequest, MediaInfo, MediaKind, MediaSource, SharedReader};
 use filmcraft_time::{FrameRate, Tick};
 
 use crate::file_start::CutStart;
@@ -36,6 +36,9 @@ pub(crate) struct Source {
     with_the_sound: Option<Tick>,
     /// M6.1071: where two pictures are shown at the same time, for a conversion ([`Source::with_same_times`]).
     same_times: Option<Arc<SameTimes>>,
+    /// M6.1123: the brightest light of a film that has more than most, and its pictures as they are coded
+    /// ([`crate::bright_film`]).
+    bright: Option<(f32, Arc<dyn MediaSource>)>,
 }
 
 /// How an MPEG source's video is really timed where FilmCraft times it otherwise.
@@ -53,9 +56,16 @@ struct Timing {
     lead: Tick,
     /// M6.814: the stream does not say the times of all of its film's pictures ([`pulldown::film_between_times`]).
     film_between: bool,
+    /// M6.1184: and says times of some that are not theirs ([`pulldown::says_a_time_too_soon`]).
+    too_soon: bool,
     /// M6.1019: the timeline is that of clips joined by copying ([`Timeline::of_joined`]), or M6.1086 of pictures that are
     /// out of order ([`crate::lost_pictures::in_order`]).
     joined_apart: bool,
+    /// M6.1191: the media reader takes the video to be longer than the timeline ([`is_counted_over`]).
+    counted_over: bool,
+    /// M6.1199: the video is as long as the fields of its pictures, which it was not before ([`by_its_fields`],
+    /// [`es_timing`]).
+    by_its_fields: bool,
 }
 
 /// A time this near (in 256ths of a frame) to a frame shows that frame alone when frames are blended.
@@ -153,9 +163,22 @@ impl Source {
                     cut: None,
                     with_the_sound: None,
                     same_times: None,
+                    bright: None,
                 }),
                 None => Err(error),
             },
+        }
+    }
+
+    /// This source with what `media` reads, for the tests.
+    #[cfg(test)]
+    pub(crate) fn with_media(self, media: Arc<dyn MediaSource>) -> Self {
+        Self {
+            media,
+            timing: None,
+            shown: None,
+            cut: None,
+            ..self
         }
     }
 
@@ -190,6 +213,13 @@ impl Source {
         })
     }
 
+    /// M6.1191: whether the media reader takes its video to be longer than its pictures are shown ([`is_counted_over`]).
+    pub(crate) fn was_counted_over(&self) -> bool {
+        self.timing
+            .as_ref()
+            .is_some_and(|timing| timing.counted_over)
+    }
+
     /// M6.1071: the same file for a conversion, which has to come out the same each time: of two pictures that the file
     /// shows at the same time always the same one ([`SameTimes`]). The whole of a Matroska file is gone through for it once.
     pub(crate) fn with_same_times(mut self) -> Self {
@@ -200,13 +230,15 @@ impl Source {
     }
 
     /// How much later than the source's start FilmCraft's is (M6.769, [`Timing::lead`]), 0 for most sources.
-    fn lead(&self) -> Tick {
+    pub(crate) fn lead(&self) -> Tick {
         self.timing.as_ref().map_or(Tick(0), |timing| timing.lead)
     }
 
-    /// Return whether the source has the audio stream it reads.
+    /// Return whether the source has the audio stream it reads. M6.1152: a video of which no sound can be had is silent.
     pub(crate) fn has_audio(&self) -> bool {
-        self.media.info().audio_streams.len() > self.stream
+        let info = self.media.info();
+        info.audio_streams.len() > self.stream
+            && (info.video.is_none() || !crate::undecoded::nothing_decodes(&self.path))
     }
 
     /// The channels of the sound stream it reads, as the file says (0 without one).
@@ -248,7 +280,10 @@ impl Source {
                         info: timing.info.clone(),
                         lead: timing.lead,
                         film_between: timing.film_between,
+                        too_soon: timing.too_soon,
                         joined_apart: timing.joined_apart,
+                        counted_over: timing.counted_over,
+                        by_its_fields: timing.by_its_fields,
                     }));
                 }
             }
@@ -264,6 +299,12 @@ impl Source {
             let film = timing.timeline.as_ref().and_then(Timeline::as_film);
             (film.is_some(), timing.film_between)
         })
+    }
+
+    /// M6.1184: whether the film of an MPEG stream is shown otherwise than by the times it says, for some that are not
+    /// its pictures' own ([`pulldown::says_a_time_too_soon`]).
+    pub(crate) fn says_times_too_soon(&self) -> bool {
+        self.timing.as_ref().is_some_and(|timing| timing.too_soon)
     }
 
     /// The time (100 ns units) the picture the file shows at `time` really has ([`Source::on_a_disc_of`]).
@@ -283,11 +324,16 @@ impl Source {
     /// of a source that looks that little later by itself, its file's times being rounded ([`Shown::asked`],
     /// [`CutStart::asked`]): a picture was shown for a field up to 2.3 ms before its time.
     pub(crate) fn field_slack(&self) -> i64 {
+        crate::stream_fields::SLACK - self.looks_later()
+    }
+
+    /// How much later than it is asked to the source looks for its pictures by itself.
+    pub(crate) fn looks_later(&self) -> i64 {
         let of_its_own = self.shown.is_some() || self.cut.is_some_and(|cut| cut.looks_later());
         if of_its_own {
-            0
-        } else {
             crate::stream_fields::SLACK
+        } else {
+            0
         }
     }
 
@@ -295,6 +341,26 @@ impl Source {
     /// not evenly spaced ([`Timeline::shown_at`]); `None` for others.
     pub(crate) fn shown_at(&self, time: Tick) -> Option<(usize, Tick, Tick)> {
         self.timing.as_ref()?.timeline.as_ref()?.shown_at(time)
+    }
+
+    /// Whether it is a film of more light than most ([`crate::bright_film`]).
+    pub(crate) fn is_bright(&self) -> bool {
+        self.bright.is_some()
+    }
+
+    /// M6.1123: of a film whose pictures are made BT.709's here for its brightest light ([`crate::bright_film`]), that light
+    /// (cd/m²) and the picture at `time` as it is coded, for what decodes the file itself.
+    pub(crate) fn coded_picture(
+        &self,
+        time: Tick,
+    ) -> Result<Option<(f32, Arc<VideoFrame>)>, TranscodeError> {
+        let Some((nits, media)) = &self.bright else {
+            return Ok(None);
+        };
+        let frame = media
+            .video_frame(FrameRequest::full(time))
+            .map_err(|error| TranscodeError::Decode(error.to_string()))?;
+        Ok(Some((*nits, frame)))
     }
 
     /// Request one decoded video frame at `time`.
@@ -354,11 +420,16 @@ impl Source {
         Some(((frame.width, frame.height), self.own_aspect(&frame)))
     }
 
+    /// Whether it is a photo: one picture for all of its length.
+    pub(crate) fn is_photo(&self) -> bool {
+        self.info().kind == MediaKind::Still
+    }
+
     /// Where `time` falls between two of the video's frames (Encore's frame blending, M6.327): the time of the
     /// frame after it and how near it is to that one, in 256ths. `None` when it is (within an eighth of a frame)
-    /// on a frame, past the last, or the frames are not evenly spaced (soft pulldown).
+    /// on a frame, past the last, or the frames are not evenly spaced (soft pulldown). M6.1114: nor of a photo, which has one.
     pub(crate) fn between(&self, time: Tick) -> Option<(Tick, u32)> {
-        if self.has_uneven_video_timing() {
+        if self.has_uneven_video_timing() || self.is_photo() {
             return None;
         }
         // M6.769: the frames are `lead` later than FilmCraft spaces them; before the first, it alone is shown.
@@ -526,8 +597,12 @@ impl Source {
         std::panic::catch_unwind(|| {
             let mut source = Self::open_as_read(path)?;
             source.media = crate::mirrored::as_shown(path, to_the_last_picture(path, source.media));
+            if let Some(nits) = crate::bright_film::brightest(&*source.media) {
+                let shown = crate::bright_film::as_shown(Arc::clone(&source.media), nits);
+                source.bright = Some((nits, std::mem::replace(&mut source.media, shown)));
+            }
             source.media = crate::listed::listed(path, source.media);
-            source.media = crate::mono_pairs::joined(path, source.media);
+            source.media = crate::mono_tracks::joined(path, source.media);
             Ok(source)
         })
         .map(|opened| opened.map_err(|error| with_the_name(path, error)))
@@ -551,7 +626,8 @@ impl Source {
             .and_then(|name| name.to_str())
             .unwrap_or("input");
 
-        let reader: SharedReader = Arc::new(reader);
+        // (M6.1151: a transport stream of several programmes is read as the one with the largest picture.)
+        let reader = crate::programmes::of_one(path, Arc::new(reader));
         let head = filmcraft_media::reader::read_range(&*reader, 0, 4096)
             .map_err(|error| io_error(path, error))?;
         // M6.1074: an FLV file is read as the MP4 file of its samples.
@@ -639,6 +715,7 @@ impl Source {
             cut: CutStart::of(path),
             with_the_sound,
             same_times: None,
+            bright: None,
         };
         validate_duration(source.info().duration)?;
         let bytes = std::fs::metadata(path).map_or(0, |file| file.len());
@@ -655,8 +732,12 @@ fn opened_mpeg(
 ) -> Result<(Arc<dyn MediaSource>, Option<Timing>), TranscodeError> {
     let mpeg = match MpegSource::open_reader(name, reader) {
         Ok(mpeg) => Arc::new(mpeg),
-        // M6.774: H.264 without an IDR picture (a recording cut out of a broadcast), read from its I pictures.
         Err(error) => {
+            // M6.1115: sound alone, all of it DTS.
+            if let Some(sound) = crate::listed::alone(name, path) {
+                return Ok((sound, None));
+            }
+            // M6.774: H.264 without an IDR picture (a recording cut out of a broadcast), read from its I pictures.
             let ((media, presented), file) = crate::open_gops::open(name, path)
                 .ok_or_else(|| TranscodeError::Decode(error.to_string()))?;
             let timing = container_timing(media.info(), &file, &presented, true);
@@ -664,6 +745,13 @@ fn opened_mpeg(
         }
     };
     let media: Arc<dyn MediaSource> = mpeg.clone();
+    // (That of a Blu-ray's clip is listed, but no time long.)
+    if media.info().video.is_none()
+        && media.info().duration <= Tick(0)
+        && let Some(sound) = crate::listed::alone(name, path)
+    {
+        return Ok((sound, None));
+    }
     let Some(file) = mpeg.file() else {
         let timing = es_timing(&*media, path);
         return Ok((media, timing));
@@ -693,9 +781,12 @@ fn opened_mpeg(
     let (media, presented) = placed
         .or_else(|| crate::field_pairs::read_as_frames(&media, file, &presented, path))
         .unwrap_or((media, presented));
-    let sounds = crate::ts_audio::misplayed(path, file, presented.first().copied().flatten());
+    let first = presented.first().copied().flatten();
+    let sounds = crate::ts_audio::misplayed(&media, path, file, first);
     let media = crate::placed_sound::steadied(media, sounds);
     let timing = container_timing(media.info(), file, &presented, is_placed);
+    // M6.1199: MPEG-2 as long as its pictures are shown.
+    let timing = timing.map(|timing| by_its_fields(timing, file, path));
     Ok((media, timing))
 }
 
@@ -811,6 +902,31 @@ pub fn seconds_with_the_sound_after(path: &Path) -> Option<f64> {
     before
 }
 
+/// M6.1199: whether the MPEG-2 video of the program, transport or elementary stream `path` is as long as the fields of
+/// its pictures, which it was not before ([`by_its_fields`], [`es_timing`]): a field more or less at its end, or an
+/// open GOP's leading pictures at its head. Its length is measured again, and what was made of it is made again. The
+/// answer is remembered.
+#[must_use]
+pub fn is_counted_by_its_fields(path: &Path) -> bool {
+    const FACT: &str = "counted by its fields";
+    let is_stream = crate::ts_probe::looks_like_ps(path) || crate::ts_probe::looks_like_ts(path);
+    if !is_stream && !crate::mpeg2_groups::is_elementary(path) {
+        return false;
+    }
+    if let Some(known) = crate::media_cache::fact(FACT, path) {
+        return known == "1";
+    }
+    let Ok(source) = Source::open(path) else {
+        return false;
+    };
+    let counted = source
+        .timing
+        .as_ref()
+        .is_some_and(|timing| timing.by_its_fields);
+    crate::media_cache::remember(FACT, path, if counted { "1" } else { "0" });
+    counted
+}
+
 /// [`crate::file_start::pictures_end`], remembered.
 fn last_picture_end(path: &Path) -> Option<Tick> {
     const FACT: &str = "pictures end";
@@ -919,7 +1035,8 @@ impl MediaSource for PictureLength {
 
 /// The real timeline of an MPEG-2 video elementary stream and its media info with the real length, when its frames are
 /// spaced unevenly (soft pulldown): its pictures are shown one frame apart (M6.580), and timed by the fields they
-/// present (their repeat_first_field flags).
+/// present (their repeat_first_field flags). M6.1199: and when it starts with an open GOP, whose leading B pictures are
+/// left out ([`pulldown::leading_fields`]): its pictures are that much later, the first one shown from the start.
 fn es_timing(media: &dyn MediaSource, path: &Path) -> Option<Timing> {
     let info = media.info();
     let video = info.video.as_ref()?;
@@ -928,19 +1045,139 @@ fn es_timing(media: &dyn MediaSource, path: &Path) -> Option<Timing> {
     }
     let rate = video.frame_rate;
     let pictures = pulldown::scan_elementary_stream(path).ok()??;
-    let timeline = Timeline::from_fields(&pulldown::presented_fields(&pictures), rate)?;
-    if !timeline.is_uneven(rate) {
+    let fields = pulldown::presented_fields(&pictures);
+    let timeline = Timeline::from_fields(&fields, rate)?;
+    let leading = pulldown::leading_fields(&pictures);
+    let uneven = timeline.is_uneven(rate);
+    if !uneven && leading == 0 {
         return None;
     }
+    let lead = pulldown::field_tick(rate, i64::from(leading));
+    let all = fields.iter().fold(u64::from(leading), |all, fields| {
+        all.saturating_add(u64::from(*fields))
+    });
+    let hair = if all % 2 == 1 {
+        ON_ITS_LAST_FIELD
+    } else {
+        Tick(0)
+    };
+    let more = lead.0.saturating_add(hair.0);
     let mut info = info.clone();
-    info.duration = info.duration.max(timeline.duration());
+    let timeline = uneven.then(|| {
+        let end = Tick(timeline.duration().0.saturating_add(more));
+        timeline.later_by(lead).lasting_to(end)
+    });
+    info.duration = match &timeline {
+        Some(timeline) => info.duration.max(timeline.duration()),
+        None => Tick(info.duration.0.saturating_add(more)),
+    };
     Some(Timing {
-        timeline: Some(timeline),
+        timeline,
         info,
-        lead: Tick(0),
+        lead,
         film_between: false,
+        too_soon: false,
         joined_apart: false,
+        counted_over: false,
+        by_its_fields: leading > 0 || hair.0 > 0,
     })
+}
+
+/// M6.1199: a microsecond, what video whose pictures are shown for an odd number of fields is given more: so long, its
+/// length in frames is the frame of its last field when it is rounded, as a conversion counts its frames (half a frame
+/// up) and a disc shows the stream as it is, also where the product of the seconds and the frame rate comes out a hair
+/// under the half (for one in five odd numbers of fields of 29.97 a second).
+const ON_ITS_LAST_FIELD: Tick = Tick(TICKS_PER_SECOND / 1_000_000);
+
+/// M6.1199: `timing` of the MPEG-2 video of the program or transport stream `path` (`file` its index), as long as the
+/// fields its pictures are shown for, as a DVD that takes the file as it is counts them, where its timeline ends less
+/// than a frame from there. A timeline from the pictures' times gives the last one as long as the one before it (the
+/// time of the next is not in the file): of film, whose pictures are shown for three and two fields in turn, a field
+/// short or long. A VOB of 1143 fields was 571 frames converted and 572 as it was, so a clip behind it moved when it
+/// was converted.
+fn by_its_fields(mut timing: Timing, file: &craft_media::mpegts::File, path: &Path) -> Timing {
+    let Some(video) = timing.info.video.as_ref() else {
+        return timing;
+    };
+    let (is_mpeg, rate) = (video.codec.contains("MPEG"), video.frame_rate);
+    if !is_mpeg || timing.joined_apart || timing.counted_over {
+        return timing;
+    }
+    let Some(timeline) = timing.timeline.take() else {
+        return timing;
+    };
+    let before = timeline.duration();
+    let is_ts = matches!(file.format, craft_media::mpegts::Format::Ts { .. });
+    let end = (!is_ts)
+        .then(|| end_of_its_fields(path))
+        .flatten()
+        .or_else(|| end_of_its_last_picture(&timeline, file, path, rate));
+    let near = |end: &Tick| end.0.abs_diff(before.0) <= rate.tick_of(1).0.unsigned_abs();
+    let Some(end) = end.filter(near).filter(|end| *end != before) else {
+        timing.timeline = Some(timeline);
+        return timing;
+    };
+    timing.timeline = Some(timeline.lasting_to(end));
+    if timing.info.duration <= before {
+        timing.info.duration = end;
+    }
+    timing.by_its_fields = true;
+    timing
+}
+
+/// M6.1199: where the fields of all pictures of the MPEG-2 of the program or elementary stream `path` end
+/// ([`crate::mpeg2_groups`], from its first shown field).
+fn end_of_its_fields(path: &Path) -> Option<Tick> {
+    let groups = crate::mpeg2_groups::groups(path)?;
+    let field = i128::from(groups.gops.frame) * i128::from(TICKS_PER_SECOND) / 54_000_000;
+    (field > 0).then_some(())?;
+    on_its_last_field(i128::from(groups.fields), field)
+}
+
+/// The most access units read back from the end of a stream for its last GOP.
+const LAST_UNITS: usize = 64;
+
+/// M6.1199: where the last picture of the MPEG-2 of the transport stream `path` (whose GOPs [`crate::mpeg2_groups`]
+/// does not read; `file` its index, `timeline` its pictures' times, `rate` its frames a second) ends, shown for its own
+/// fields, which it says: of the pictures of the last GOP, read back from the end, the one shown last (whose
+/// temporal_reference is the highest), on whole fields from the start.
+fn end_of_its_last_picture(
+    timeline: &Timeline,
+    file: &craft_media::mpegts::File,
+    path: &Path,
+    rate: FrameRate,
+) -> Option<Tick> {
+    use craft_media::mpegts::{Codec, Kind};
+    let is_mpeg = |codec: &Codec| matches!(codec, Codec::Mpeg1Video | Codec::Mpeg2Video);
+    let stream = file.find(Kind::Video, is_mpeg)?;
+    let count = file.streams.get(stream)?.units.len();
+    let source = craft_media::ReadSeekSource::new(std::fs::File::open(path).ok()?).ok()?;
+    let mut last: Option<pulldown::Picture> = None;
+    for unit in (count.saturating_sub(LAST_UNITS)..count).rev() {
+        let picture = pulldown::picture_in(&file.read_unit(&source, stream, unit).ok()?)?;
+        if last.is_none_or(|last| picture.temporal_reference > last.temporal_reference) {
+            last = Some(picture);
+        }
+        if picture.gop {
+            break;
+        }
+    }
+    let field = i128::from(rate.tick_of(1).0) / 2;
+    (field > 0).then_some(())?;
+    // (Its time is a 90 kHz one, up to half of one off the field's.)
+    let start = i128::from(timeline.last_start()?.0).saturating_add(field / 2) / field;
+    on_its_last_field(start.saturating_add(i128::from(last?.fields)), field)
+}
+
+/// M6.1199: the end of `fields` fields of `field` ticks, [`ON_ITS_LAST_FIELD`] later when they are an odd number.
+fn on_its_last_field(fields: i128, field: i128) -> Option<Tick> {
+    let end = i64::try_from(fields.checked_mul(field)?).ok()?;
+    let hair = if fields % 2 == 1 {
+        ON_ITS_LAST_FIELD.0
+    } else {
+        0
+    };
+    Some(Tick(end.saturating_add(hair)))
 }
 
 /// The real timeline of the video of a program or transport stream, and its media info (`info`) with the real length:
@@ -961,9 +1198,10 @@ fn container_timing(
             .get(file.find(craft_media::mpegts::Kind::Video, |_| true)?)?;
         let mut stamped: Vec<i64> = stream.units.iter().filter_map(|unit| unit.pts).collect();
         stamped.sort_unstable();
-        pulldown::film_between_times(presented, &stamped, video.frame_rate)
+        let film = pulldown::film_between_times(presented, &stamped, video.frame_rate)?;
+        Some((film, pulldown::says_a_time_too_soon(presented, &stamped)))
     });
-    let film = film.flatten();
+    let (film, too_soon) = film.flatten().unzip();
     let film_between = film.is_some();
     let presented = film.as_deref().unwrap_or(presented);
     // M6.1086: (in a file with a gap, each was put a frame after the one before it, so all the rest were late.)
@@ -1016,7 +1254,11 @@ fn container_timing(
     if let Some(video) = info.video.as_mut() {
         video.frame_rate = rate;
     }
+    let counted_over = timeline.as_ref().is_some_and(|timeline| {
+        is_counted_over(timeline, (info.duration, presented.len()), video.frame_rate)
+    });
     info.duration = match &timeline {
+        Some(timeline) if counted_over => timeline.duration(),
         Some(timeline) => info.duration.max(timeline.duration()),
         None => Tick(info.duration.0.saturating_add(lead.0)),
     };
@@ -1025,8 +1267,22 @@ fn container_timing(
         info,
         lead,
         film_between,
+        too_soon: too_soon.unwrap_or(false),
         joined_apart: joined_apart.is_some_and(|apart| apart || ordered.is_some()),
+        counted_over,
+        by_its_fields: false,
     })
+}
+
+/// M6.1191: whether the media reader took video of `pictures` that is `long` to be longer than `timeline` (by more than half
+/// a frame): it counts a frame of `rate` for each picture where the stream does not say the times of all, also of clips joined
+/// by copying that start on the last picture of the one before or less than a frame after it. Then the video is as long as
+/// its pictures are shown.
+fn is_counted_over(timeline: &Timeline, (long, pictures): (Tick, usize), rate: FrameRate) -> bool {
+    let frame = rate.tick_of(1).0;
+    let counted = rate.tick_of(i64::try_from(pictures).unwrap_or(i64::MAX)).0;
+    long.0.saturating_sub(counted).saturating_abs() <= frame / 2
+        && long.0.saturating_sub(timeline.duration().0) > frame / 2
 }
 
 /// The most a file's first shown picture is waited for, 90 kHz: more is a broken clock.

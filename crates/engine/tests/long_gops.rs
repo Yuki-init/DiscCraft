@@ -101,16 +101,17 @@ fn problems(session: &mut Session) -> Vec<(String, String)> {
 #[test]
 fn a_video_with_a_long_gop_is_cut_on_any_frame_until_that_gop_is_left_out() {
     let dir = TempDir::new("engine-long-gops").unwrap();
-    // The GOPs start on frames 0, 15, 30, 45, 60 and 75; the last is of 25 frames.
-    let (mut session, _, timeline) = title(&dir, &[15, 15, 15, 15, 15, 25]);
+    // The GOPs start on frames 0, 15, 30, 45, 60 and 75; the last is of 40 frames: too much of the video to be converted
+    // alone (M6.1122).
+    let (mut session, _, timeline) = title(&dir, &[15, 15, 15, 15, 15, 40]);
     let (state, reason) = status(&mut session);
     assert_eq!(state, "untranscoded");
     assert_eq!(
         (&reason["code"], &reason["frames"], &reason["most"]),
-        (&json!("longGop"), &json!(25), &json!(18))
+        (&json!("longGop"), &json!(40), &json!(18))
     );
     assert_eq!(reason["timecode"], "00;00;02;15");
-    let told = "has a GOP of 25 frames at frame 75, more than the 18 a DVD allows, and is converted for it";
+    let told = "has a GOP of 40 frames at frame 75, more than the 18 a DVD allows, and is converted for it";
     let mut found = problems(&mut session);
     found.retain(|(code, _)| code == "longGop");
     assert_eq!(found.len(), 1);
@@ -123,7 +124,7 @@ fn a_video_with_a_long_gop_is_cut_on_any_frame_until_that_gop_is_left_out() {
         )
         .unwrap();
     assert_eq!(chapter["timecode"], "00;00;01;20");
-    assert_eq!(trim(&mut session, &timeline, "out", 95), (0, Some(95)));
+    assert_eq!(trim(&mut session, &timeline, "out", 110), (0, Some(110)));
     assert_eq!(status(&mut session).1["code"], "longGop");
     // Without it the file goes on the disc as it is: the cut goes to the nearest GOP, and the next one too.
     assert_eq!(trim(&mut session, &timeline, "out", 72), (0, Some(75)));
@@ -137,16 +138,47 @@ fn a_video_with_a_long_gop_is_cut_on_any_frame_until_that_gop_is_left_out() {
         .unwrap();
     assert_eq!(chapter["timecode"], "00;00;00;15");
     // Taken in again (the clip starts on frame 15 of the file), it is converted again.
-    assert_eq!(trim(&mut session, &timeline, "out", 78), (15, Some(93)));
+    assert_eq!(trim(&mut session, &timeline, "out", 93), (15, Some(108)));
     assert_eq!(status(&mut session).0, "untranscoded");
     // Cut on a frame inside a GOP meanwhile, it stays so without the long one: the build would refuse the cut.
-    assert_eq!(trim(&mut session, &timeline, "in", 5), (20, Some(93)));
+    assert_eq!(trim(&mut session, &timeline, "in", 5), (20, Some(108)));
     assert_eq!(trim(&mut session, &timeline, "out", 38), (20, Some(58)));
     let (state, reason) = status(&mut session);
     assert_eq!(
         (state.as_str(), &reason["code"]),
         ("untranscoded", &json!("cut"))
     );
+    let found = problems(&mut session);
+    let told = |code: &str| found.iter().any(|problem| problem.0 == code);
+    assert!(!told("trimNotAtGop") && !told("longGop"), "{found:?}");
+}
+
+/// M6.1122: a GOP that is too long among many others is converted alone. The rest goes on the disc as it is: it is cut, and
+/// has its chapters, at its GOPs, and on any frame of the one that is converted.
+#[test]
+fn a_long_gop_among_others_is_converted_alone() {
+    let dir = TempDir::new("engine-one-long-gop").unwrap();
+    // The GOPs start on frames 0, 15, 30, 45, 70, 85, 100 and 115.
+    let (mut session, _, timeline) = title(&dir, &[15, 15, 15, 25, 15, 15, 15, 15]);
+    assert_eq!(status(&mut session), ("unneeded".to_owned(), Value::Null));
+    let mut chapter = |frame: i64| {
+        let set = session.execute(
+            "timeline.addChapter",
+            &json!({"timeline": timeline, "time": frame * FRAME}),
+        );
+        set.unwrap()["timecode"].clone()
+    };
+    assert_eq!(chapter(20), "00;00;00;15");
+    assert_eq!(chapter(52), "00;00;01;22");
+    assert_eq!(chapter(69), "00;00;02;09");
+    assert_eq!(chapter(75), "00;00;02;10");
+    assert_eq!(status(&mut session), ("unneeded".to_owned(), Value::Null));
+    assert_eq!(trim(&mut session, &timeline, "in", 17), (15, None));
+    // (The clip starts on frame 15 of the file.) As much of the clip as that is too much for it: the whole is converted.
+    assert_eq!(trim(&mut session, &timeline, "out", 46), (15, Some(61)));
+    assert_eq!(status(&mut session).0, "untranscoded");
+    assert_eq!(trim(&mut session, &timeline, "out", 37), (15, Some(52)));
+    assert_eq!(status(&mut session), ("unneeded".to_owned(), Value::Null));
     let found = problems(&mut session);
     let told = |code: &str| found.iter().any(|problem| problem.0 == code);
     assert!(!told("trimNotAtGop") && !told("longGop"), "{found:?}");

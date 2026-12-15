@@ -229,6 +229,20 @@ fn place(
     noted.at.get()
 }
 
+/// The units of the sound stream `stream` at which the recordings start whose pictures start at the units `joints` of the
+/// video ([`recordings`]).
+pub(crate) fn joints_beside(
+    source: &ReadSeekSource<fs::File>,
+    file: &File,
+    stream: usize,
+    joints: &[usize],
+) -> Vec<usize> {
+    let video = video(file).filter(|_| !joints.is_empty());
+    video.map_or_else(Vec::new, |video| {
+        starts_beside(source, file, (video, stream), joints)
+    })
+}
+
 /// The units of stream `stream` at which the recordings after the first start, whose pictures start at the units
 /// `joints` of stream `video`. Between one's last picture in the file and the next one's first there may be sound of
 /// both: it is the next one's from where its times are the furthest from going on.
@@ -339,28 +353,29 @@ pub(crate) fn recordings(file: &mut File) -> Vec<usize> {
 
 /// M6.783: gives the pictures of the program stream `file` (MPEG-1 or MPEG-2 video) that do not say when they are shown
 /// their times: a packet says when the first picture that starts in it is shown only (2.7.5), and small pictures share
-/// one. `joints` are the units the recordings after the first start at.
-pub(crate) fn fill_in(file: &mut File, joints: &[usize]) {
+/// one. `joints` are the units the recordings after the first start at. The answer is whether there are such pictures.
+pub(crate) fn fill_in(file: &mut File, joints: &[usize]) -> bool {
     if !matches!(file.format, Format::Ps { .. }) {
-        return;
+        return false;
     }
     let Some(stream) = video(file).and_then(|video| file.streams.get_mut(video)) else {
-        return;
+        return false;
     };
     let mut rest = &mut stream.units[..];
+    let mut are_some = false;
     for from in joints.iter().rev() {
         let (before, recording) = rest.split_at_mut((*from).min(rest.len()));
-        fill_in_recording(recording);
+        are_some |= fill_in_recording(recording);
         rest = before;
     }
-    fill_in_recording(rest);
+    fill_in_recording(rest) || are_some
 }
 
 /// [`fill_in`] for the units of one recording.
-fn fill_in_recording(units: &mut [Unit]) {
+fn fill_in_recording(units: &mut [Unit]) -> bool {
     let is_short = |unit: &Unit| unit.pts.is_none() && unit.picture.is_some();
     if !units.iter().any(is_short) {
-        return;
+        return false;
     }
     let pictures: Vec<(Option<PictureInfo>, Option<i64>)> =
         units.iter().map(|unit| (unit.picture, unit.pts)).collect();
@@ -369,6 +384,7 @@ fn fill_in_recording(units: &mut [Unit]) {
             (unit.pts, unit.dts) = (shown, decoded);
         }
     }
+    true
 }
 
 /// When the pictures of a recording (in decoding order, with the times stated, 90 kHz) are shown and decoded. In the

@@ -3,21 +3,27 @@
 //! read or write a file outside them is refused before it runs.
 //!
 //! The roots are craft-libs' `craft_mcp::roots::Roots` (paths made absolute, `..` and links resolved, compared
-//! folder by folder; Windows device names, streams and other shares refused). Each command parameter that names a
-//! file is listed in [`RULES`] with the access it needs, and is handed on as the path the check resolved, so a path
-//! relative to the server's folder means the same file to the window behind `--bridge`. Beyond the parameters:
+//! folder by folder; Windows device names, streams and other shares refused). One check ([`PathGuard`]) sees every file
+//! a command uses (M6.1132):
 //!
-//! - `file.open` reads the project first and refuses it when a file it refers to lies outside the read roots;
-//! - `file.save` without a path writes the open project's own file, which must lie inside the write roots;
-//! - the commands that may take subtitles out of a video into `<project>.subtitles` ([`SUBTITLE_WRITERS`]) need
-//!   that folder inside the write roots once the project is saved (before that they go to the temporary folder);
+//! - those its parameters name: each such parameter is in [`RULES`] with the access it needs, and is handed on as the
+//!   path the check resolved, so a path relative to the server's folder means the same file to the window behind
+//!   `--bridge`;
+//! - those it uses without naming them ([`disccraft_engine::files::unnamed_files`]): what is made beside a project or a
+//!   disc image, what a project or an image script refers to, and what the links in a folder lead to;
+//! - those read together with one it names ([`disccraft_engine::files::read_along`]): a VobSub's pictures, what an SVG
+//!   drawing links to, the media of an EffectCraft project.
+//!
+//! A command that uses no file is in [`NO_FILES`]. One in none of the three lists is not run, and a test finds it. Of a
+//! file the command can do without (the transcodes beside a project that may only be read), it is told so. Besides:
+//!
 //! - `asset.setPath` is refused with `others`: the files it finds by itself are named by no parameter;
 //! - `flowchart.link` runs another command with that command's parameters, which are checked the same way.
 //!
-//! What lies outside: the program's own files (settings, caches, the temporary folder), and the files a Craft
-//! document refers to inside itself (an EffectCraft project's media), which that app opens.
+//! What lies outside: the program's own files (settings, caches, the temporary folder).
 
 use craft_mcp::roots::{Access, Roots, display_path};
+use disccraft_engine::files::{self, FileUse, OpenProject};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -151,14 +157,244 @@ const NOT_PATHS: &[(&str, &str)] = &[
     ("preview.streams", "audio"),
 ];
 
-/// The commands that may take subtitles out of a video file into `<project>.subtitles` beside the project.
-const SUBTITLE_WRITERS: &[&str] = &[
-    "timeline.import",
-    "timeline.create",
-    "timeline.importSourceSubtitles",
-    "timeline.importBluray",
-    "menu.importBluray",
+/// The commands that read and write no files but the program's own and those the project has already (its assets, whose
+/// files were checked when they were imported or the project was opened). One that begins to use another file belongs in
+/// [`RULES`] when a parameter names it, else in `disccraft_engine::files`.
+const NO_FILES: &[&str] = &[
+    "asset.compositions",
+    "asset.fitsBluray",
+    "asset.frame",
+    "asset.getMetadata",
+    "asset.list",
+    "asset.pending",
+    "asset.pixelAspect",
+    "asset.probe",
+    "asset.setBlurayTranscode",
+    "asset.setComposition",
+    "asset.setIgnoreAlpha",
+    "asset.setPixelAspect",
+    "asset.setRendering",
+    "asset.setTranscode",
+    "asset.thumbnail",
+    "button.createSubpicture",
+    "button.pasteSubpicture",
+    "button.setAutoActivate",
+    "button.setHighlightGroup",
+    "button.setKind",
+    "button.setLabel",
+    "button.setLabelFormat",
+    "button.setLabelOffset",
+    "button.setLink",
+    "button.setName",
+    "button.setNameOptions",
+    "button.setOverride",
+    "button.setRect",
+    "button.setRects",
+    "button.setRoutes",
+    "button.setStreams",
+    "button.setTextSubpicture",
+    "button.setThumbnailArea",
+    "button.setThumbnailOffset",
+    "button.setTransition",
+    "chapterplaylist.addChapter",
+    "chapterplaylist.create",
+    "chapterplaylist.list",
+    "chapterplaylist.moveEntry",
+    "chapterplaylist.removeEntry",
+    "chapterplaylist.setEndAction",
+    "chapterplaylist.setOrder",
+    "chapterplaylist.setOverride",
+    "chapterplaylist.setParentalLevel",
+    "chapterplaylist.setUserOps",
+    "colorset.apply",
+    "colorset.delete",
+    "colorset.save",
+    "disc.matchSourceFrameRate",
+    "disc.setAspect",
+    "disc.setAudio",
+    "disc.setAudioLanguage",
+    "disc.setBlurayCodec",
+    "disc.setBlurayRejectAudioTail",
+    "disc.setBlurayRequireFlacLpcm",
+    "disc.setBluraySourceVideoOnly",
+    "disc.setBlurayVideo",
+    "disc.setCapacity",
+    "disc.setDescription",
+    "disc.setKind",
+    "disc.setLayerBreak",
+    "disc.setMenuOptions",
+    "disc.setName",
+    "disc.setParentalLevel",
+    "disc.setRegions",
+    "disc.setStandard",
+    "disc.setSubtitle",
+    "disc.setUserOps",
+    "disc.usage",
+    "edit.redo",
+    "edit.undo",
+    "file.new",
+    "flowchart.arrange",
+    "flowchart.moveNode",
+    "library.chapterIndex",
+    "library.list",
+    "library.newMenu",
+    "library.place",
+    "library.setBackground",
+    "menu.addButton",
+    "menu.addGuide",
+    "menu.addImage",
+    "menu.addPage",
+    "menu.addShape",
+    "menu.addText",
+    "menu.alignButtons",
+    "menu.applyStyle",
+    "menu.arrangeButtons",
+    "menu.clearGuides",
+    "menu.convertToButton",
+    "menu.convertToObject",
+    "menu.create",
+    "menu.distributeButtons",
+    "menu.fillChapterIndex",
+    "menu.fillChapterIndexPages",
+    "menu.list",
+    "menu.moveGraphic",
+    "menu.moveGuide",
+    "menu.orient",
+    "menu.pasteButtons",
+    "menu.placeLayers",
+    "menu.placeText",
+    "menu.removeButton",
+    "menu.removeButtons",
+    "menu.removeGraphic",
+    "menu.removeGuide",
+    "menu.removeText",
+    "menu.reorderButtons",
+    "menu.replaceColorSet",
+    "menu.setAngle",
+    "menu.setAnimateButtons",
+    "menu.setAspect",
+    "menu.setAudio",
+    "menu.setAutoRoute",
+    "menu.setBackground",
+    "menu.setButtonOffset",
+    "menu.setColorSet",
+    "menu.setColors",
+    "menu.setDefaultButton",
+    "menu.setDuration",
+    "menu.setEffects",
+    "menu.setEndAction",
+    "menu.setGraphic",
+    "menu.setLabelFont",
+    "menu.setLayer",
+    "menu.setLoopPoint",
+    "menu.setLoops",
+    "menu.setOverride",
+    "menu.setPopup",
+    "menu.setPopupBackground",
+    "menu.setRichHighlights",
+    "menu.setShadow",
+    "menu.setText",
+    "menu.setUserOps",
+    "menu.styleOf",
+    "menu.threadText",
+    "menu.unthreadText",
+    "menucolorset.delete",
+    "menucolorset.save",
+    "nav.setFirstPlay",
+    "nav.setFirstPlayOverride",
+    "nav.setTitleRemote",
+    "playlist.addItem",
+    "playlist.create",
+    "playlist.list",
+    "playlist.moveItem",
+    "playlist.removeItem",
+    "playlist.setEndAction",
+    "preview.chapter",
+    "preview.close",
+    "preview.key",
+    "preview.state",
+    "preview.streams",
+    "project.check",
+    "project.createFolder",
+    "project.duplicate",
+    "project.inspect",
+    "project.moveToFolder",
+    "project.remove",
+    "project.removeFolder",
+    "project.rename",
+    "project.renameFolder",
+    "project.setDescription",
+    "slideshow.addAudioClip",
+    "slideshow.addSlide",
+    "slideshow.create",
+    "slideshow.list",
+    "slideshow.removeAudioClip",
+    "slideshow.removeSlide",
+    "slideshow.setAudio",
+    "slideshow.setAudioOptions",
+    "slideshow.setDefaultDuration",
+    "slideshow.setEndAction",
+    "slideshow.setManualAdvance",
+    "slideshow.setMenuRemote",
+    "slideshow.setOverride",
+    "slideshow.setParentalLevel",
+    "slideshow.setRandomPanZoom",
+    "slideshow.setSlideDuration",
+    "slideshow.setSlideEffect",
+    "slideshow.setSlideScale",
+    "slideshow.setSlideSubtitle",
+    "slideshow.setSlideText",
+    "slideshow.setSlideTransition",
+    "slideshow.setSubtitleColors",
+    "slideshow.setTransition",
+    "slideshow.setUserOps",
+    "subtitle.addCue",
+    "subtitle.cues",
+    "subtitle.removeCue",
+    "subtitle.setCue",
+    "timeline.addAudioClip",
+    "timeline.addAudioTrack",
+    "timeline.addChapter",
+    "timeline.addSubtitleTrack",
+    "timeline.appendVideo",
+    "timeline.clips",
+    "timeline.importSourceChapters",
+    "timeline.list",
+    "timeline.moveAudio",
+    "timeline.moveChapter",
+    "timeline.moveVideo",
+    "timeline.removeAudioClip",
+    "timeline.removeAudioTrack",
+    "timeline.removeChapter",
+    "timeline.removeSubtitleTrack",
+    "timeline.removeVideo",
+    "timeline.renameChapter",
+    "timeline.setAspect",
+    "timeline.setAudioStream",
+    "timeline.setEndAction",
+    "timeline.setMenuRemote",
+    "timeline.setOverride",
+    "timeline.setParentalAlternative",
+    "timeline.setParentalChapter",
+    "timeline.setParentalLevel",
+    "timeline.setPopupMenu",
+    "timeline.setPosterFrame",
+    "timeline.setSubtitleColors",
+    "timeline.setSubtitleGroup",
+    "timeline.setTrackLanguage",
+    "timeline.setUserOps",
+    "timeline.trimAudio",
+    "timeline.trimVideo",
 ];
+
+/// Whether it is known which files `command` uses.
+fn is_known(command: &str) -> bool {
+    // (The command it runs is checked in its place.)
+    command == "flowchart.link"
+        || NO_FILES.contains(&command)
+        || RULES.iter().any(|rule| rule.command == command)
+        || files::has_unnamed_files(command)
+}
 
 /// The read and write roots, and the checks of commands against them.
 #[derive(Clone, Debug)]
@@ -194,67 +430,92 @@ impl PathGuard {
         self.roots.describe()
     }
 
-    /// `params` of `command` with each path checked and replaced by the path the check resolved; `project` gives
-    /// the open project's file when a check needs it (asked at most once).
+    /// `params` of `command` with each path checked and replaced by the path the check resolved, and told to do without
+    /// the files it can do without and may not use; `project` is asked when a check needs it.
     ///
     /// # Errors
-    /// Why the command may not run: a path outside the roots, a project that refers to one, or the project's own
-    /// file or subtitle folder outside the write roots.
+    /// Why the command may not run: a file it would use lies outside the roots, or what it uses is not known.
     pub(crate) fn check(
         &self,
         command: &str,
         params: &Value,
-        project: &mut dyn FnMut() -> Result<Option<PathBuf>, String>,
+        project: &mut dyn OpenProject,
     ) -> Result<Value, String> {
-        let mut project_path = Lazy::new(project);
-        self.check_command(command, params, &mut project_path, true)
+        self.check_command(command, params, project, true)
     }
 
     fn check_command(
         &self,
         command: &str,
         params: &Value,
-        project: &mut Lazy<'_>,
+        project: &mut dyn OpenProject,
         outer: bool,
     ) -> Result<Value, String> {
         let mut params = params.clone();
         if command == "flowchart.link" && outer {
             return self.check_link(params, project);
         }
-        for rule in RULES.iter().filter(|rule| rule.command == command) {
-            if let Some(value) = params.get_mut(rule.key) {
-                self.check_value(rule, value)?;
-            }
-        }
-        if command == "file.open"
-            && let Some(path) = params.get("path").and_then(Value::as_str)
-        {
-            self.check_references(Path::new(path))?;
+        if !is_known(command) {
+            return Err(if disccraft_engine::find_command(command).is_none() {
+                format!("unknown command: {command}")
+            } else {
+                format!("{command} is not run: which files it uses is not known here")
+            });
         }
         if command == "asset.setPath" && params.get("others").and_then(Value::as_bool) == Some(true)
         {
             return Err("asset.setPath looks for no other files here (\"others\"): they may lie outside the read roots. Set each asset's path".to_owned());
         }
-        if command == "file.save"
-            && params.get("path").is_none_or(Value::is_null)
-            && let Some(own) = project.get()?
-        {
-            self.check_path(&own, Access::Write, "the project's file")?;
+        for rule in RULES.iter().filter(|rule| rule.command == command) {
+            if let Some(value) = params.get_mut(rule.key) {
+                self.check_value(rule, value)?;
+            }
         }
-        if SUBTITLE_WRITERS.contains(&command)
-            && let Some(own) = project.get()?
-        {
-            let folder = disccraft_engine::subtitle_folder_of(&own);
-            self.check_path(&folder, Access::Write, "the folder subtitles taken out of videos go to")
-                .map_err(|error| {
-                    format!("{error}. {command} may take subtitles out into it; save the project inside a write root first (file.saveAs)")
-                })?;
+        for used in files::unnamed_files(command, &params, project)? {
+            let Err(error) = self.check_use(&used) else {
+                continue;
+            };
+            let Some(parameter) = used.without else {
+                return Err(error);
+            };
+            // (No parameters at all: `null`.)
+            if params.is_null() {
+                params = Value::Object(serde_json::Map::new());
+            }
+            if let Some(fields) = params.as_object_mut() {
+                fields.insert(parameter.to_owned(), Value::Bool(false));
+            }
         }
         Ok(params)
     }
 
+    /// A file or folder a command uses without naming it, and what the links in the folder lead to.
+    fn check_use(&self, used: &FileUse) -> Result<(), String> {
+        let access = if used.write {
+            Access::Write
+        } else {
+            Access::Read
+        };
+        let told = |error: String| format!("{error}. {}", used.hint);
+        let _ = self
+            .check_path(&used.path, access, used.what)
+            .map_err(told)?;
+        if !used.contents {
+            return Ok(());
+        }
+        files::each_link(&used.path, &mut |link| {
+            let what = format!("{} holds a link, {}", used.what, link.display());
+            self.check_path(link, access, &what).map(|_| ())
+        })
+        .map_err(told)
+    }
+
     /// `flowchart.link`: the link command it runs, with that command's parameters checked.
-    fn check_link(&self, mut params: Value, project: &mut Lazy<'_>) -> Result<Value, String> {
+    fn check_link(
+        &self,
+        mut params: Value,
+        project: &mut dyn OpenProject,
+    ) -> Result<Value, String> {
         let Some(inner) = params
             .get("command")
             .and_then(Value::as_str)
@@ -311,6 +572,14 @@ impl PathGuard {
     fn replace(&self, value: &mut Value, access: Access, what: &str) -> Result<(), String> {
         if let Value::String(text) = value {
             let resolved = self.check_path(Path::new(text.as_str()), access, what)?;
+            if access == Access::Read {
+                let along = format!("{what}: a file read with {}", resolved.display());
+                for file in files::read_along(&resolved)? {
+                    let _ = self
+                        .check_path(&file, access, &along)
+                        .map_err(|error| format!("{error}. Give its folder as a read root too"))?;
+                }
+            }
             *text = resolved.to_string_lossy().into_owned();
         }
         Ok(())
@@ -321,49 +590,17 @@ impl PathGuard {
         self.roots
             .check(path, access)
             .map(|resolved| display_path(&resolved))
-            .map_err(|error| format!("{what}: {error}"))
-    }
-
-    /// The files the project at `path` refers to must lie inside the read roots. A project that cannot be read is
-    /// left for `file.open` to report.
-    fn check_references(&self, path: &Path) -> Result<(), String> {
-        let Ok(project) = disccraft_project::load(path) else {
-            return Ok(());
-        };
-        for reference in project.file_references() {
-            self.check_path(
-                Path::new(reference),
-                Access::Read,
-                "a file the project refers to",
-            )
-            .map_err(|error| {
-                format!(
-                    "{error}. Give its folder as {READ_ROOT_OPTION} too, or open another project"
-                )
-            })?;
-        }
-        Ok(())
+            .map_err(|error| format!("{what}: {error}{}", leads_to(path)))
     }
 }
 
-/// The open project's file, asked for when first needed.
-struct Lazy<'a> {
-    ask: &'a mut dyn FnMut() -> Result<Option<PathBuf>, String>,
-    known: Option<Option<PathBuf>>,
-}
-
-impl<'a> Lazy<'a> {
-    fn new(ask: &'a mut dyn FnMut() -> Result<Option<PathBuf>, String>) -> Self {
-        Self { ask, known: None }
-    }
-
-    fn get(&mut self) -> Result<Option<PathBuf>, String> {
-        if let Some(known) = &self.known {
-            return Ok(known.clone());
+/// Where `path` leads, for the message of a refusal: one that looks as if it were inside a root may be a link.
+fn leads_to(path: &Path) -> String {
+    match (std::path::absolute(path), path.canonicalize()) {
+        (Ok(named), Ok(real)) if display_path(&real) != display_path(&named) => {
+            format!("; it leads to {}", display_path(&real).display())
         }
-        let found = (self.ask)()?;
-        self.known = Some(found.clone());
-        Ok(found)
+        _ => String::new(),
     }
 }
 
@@ -377,7 +614,9 @@ mod tests {
     )]
 
     use super::*;
+    use disccraft_project::Project;
     use serde_json::json;
+    use std::rc::Rc;
 
     /// The parameter names in a command's description (`{"path": string, "cache"?: string}` → path, cache).
     fn keys(params: &str) -> Vec<&str> {
@@ -447,12 +686,34 @@ mod tests {
                 rule.key
             );
         }
-        for command in SUBTITLE_WRITERS {
+    }
+
+    /// M6.1132: it is known of every command which files it uses: those its parameters name, those it uses besides, or
+    /// none. (A new command fails here until it is put in its list; until then the tools do not run it.)
+    #[test]
+    fn it_is_known_which_files_every_command_uses() {
+        let unknown: Vec<&str> = disccraft_engine::commands()
+            .iter()
+            .map(|spec| spec.id)
+            .filter(|id| !is_known(id))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "add these to RULES, to UNNAMED in disccraft_engine::files or, when they use no file, to NO_FILES: \
+             {unknown:?}"
+        );
+        for command in NO_FILES {
             assert!(
                 disccraft_engine::find_command(command).is_some(),
-                "{command}"
+                "{command} is not a command"
+            );
+            assert!(
+                !RULES.iter().any(|rule| rule.command == *command)
+                    && !files::has_unnamed_files(command),
+                "{command} uses files"
             );
         }
+        assert!(!is_known("menu.createFromNowhere"));
     }
 
     /// A scratch folder with `read` and `write` inside it, and a file outside both.
@@ -503,8 +764,52 @@ mod tests {
         }
     }
 
-    fn no_project() -> Result<Option<PathBuf>, String> {
-        Ok(None)
+    /// The project the checked commands run on.
+    #[derive(Default)]
+    struct Open {
+        file: Option<PathBuf>,
+        unsaved_cache: Option<PathBuf>,
+        project: Project,
+    }
+
+    impl Open {
+        fn at(file: PathBuf) -> Self {
+            Self {
+                file: Some(file),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl OpenProject for Open {
+        fn file(&mut self) -> Result<Option<PathBuf>, String> {
+            Ok(self.file.clone())
+        }
+
+        fn unsaved_cache(&mut self) -> Result<Option<PathBuf>, String> {
+            Ok(self.unsaved_cache.clone())
+        }
+
+        fn project(&mut self) -> Result<Rc<Project>, String> {
+            Ok(Rc::new(self.project.clone()))
+        }
+    }
+
+    /// A project nothing is to be asked of.
+    struct Never;
+
+    impl OpenProject for Never {
+        fn file(&mut self) -> Result<Option<PathBuf>, String> {
+            panic!("asked for the file")
+        }
+
+        fn unsaved_cache(&mut self) -> Result<Option<PathBuf>, String> {
+            panic!("asked for the cache")
+        }
+
+        fn project(&mut self) -> Result<Rc<Project>, String> {
+            panic!("asked for the project")
+        }
     }
 
     #[test]
@@ -532,7 +837,11 @@ mod tests {
         let inside = folders.read.join("clip.mpg");
         std::fs::write(&inside, b"x").unwrap();
         let checked = guard
-            .check("asset.import", &json!({ "path": inside }), &mut no_project)
+            .check(
+                "asset.import",
+                &json!({ "path": inside }),
+                &mut Open::default(),
+            )
             .unwrap();
         assert_eq!(checked["path"], json!(inside.to_string_lossy()));
         for (command, params) in [
@@ -574,7 +883,7 @@ mod tests {
             ),
         ] {
             assert!(
-                guard.check(command, &params, &mut no_project).is_err(),
+                guard.check(command, &params, &mut Open::default()).is_err(),
                 "{command} {params}"
             );
         }
@@ -599,7 +908,7 @@ mod tests {
             ),
         ] {
             assert!(
-                guard.check(command, &params, &mut no_project).is_ok(),
+                guard.check(command, &params, &mut Open::default()).is_ok(),
                 "{command} {params}"
             );
         }
@@ -614,13 +923,114 @@ mod tests {
             .check(
                 "button.setSubpicture",
                 &json!({ "menu": 1, "button": 0, "path": relative }),
-                &mut no_project,
+                &mut Open::default(),
             )
             .unwrap();
         assert_eq!(
             checked["path"],
             json!(folders.read.join("x.png").to_string_lossy())
         );
+    }
+
+    /// M6.1132: the other ways to write a path outside the roots lead out of them too, and Windows' own ways to write one
+    /// inside lead in.
+    #[test]
+    fn no_way_to_write_a_path_leads_out_of_the_roots() {
+        let folders = Folders::new("forms");
+        let guard = folders.guard();
+        let inside = folders.read.join("clip.mpg");
+        for file in [&inside, &folders.outside.join("clip.mpg")] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let (read, write, outside) = (
+            text(&folders.read),
+            text(&folders.write),
+            text(&folders.outside),
+        );
+        let allowed = |key: &str, path: &str| {
+            let command = if key == "read" {
+                "asset.import"
+            } else {
+                "file.saveAs"
+            };
+            let checked = guard.check(command, &json!({ "path": path }), &mut Open::default());
+            println!("{key} {path}: {checked:?}");
+            checked.is_ok()
+        };
+        let mut out = vec![
+            ("read", format!("{read}/../outside/clip.mpg")),
+            ("read", format!("{read}/none/../../outside/clip.mpg")),
+            ("read", format!("{read}/./.././outside/clip.mpg")),
+            ("read", format!("file://{read}/clip.mpg")),
+            ("write", format!("{write}/new/../../outside/p.dcproj")),
+            ("write", format!("{write}/../new/p.dcproj")),
+            ("write", "p.dcproj".to_owned()),
+        ];
+        if cfg!(windows) {
+            let share = format!(r"\\localhost\{}", outside.replacen(':', "$", 1));
+            out.extend([
+                ("read", format!(r"\\?\{outside}\clip.mpg")),
+                ("read", format!(r"\\.\{outside}\clip.mpg")),
+                ("read", format!(r"{share}\clip.mpg")),
+                ("read", format!("{}/clip.mpg", share.replace('\\', "/"))),
+                ("read", format!(r"\\?\UNC{}\clip.mpg", &share[1..])),
+                ("read", format!(r"{read}\clip.mpg:hidden")),
+                ("read", format!(r"{read}\clip.mpg::$DATA")),
+                ("read", format!(r"{read}\NUL")),
+                ("read", format!(r"{read}\..\outside.\clip.mpg")),
+                ("read", r"C:clip.mpg".to_owned()),
+                ("read", r"\clip.mpg".to_owned()),
+                ("write", format!(r"{write}\p.dcproj:hidden")),
+                ("write", format!(r"{write}\.. \outside\p.dcproj")),
+                ("write", format!(r"{write}\CON.dcproj")),
+            ]);
+        }
+        let passed: Vec<_> = out
+            .iter()
+            .filter(|(key, path)| allowed(key, path))
+            .collect();
+        assert!(passed.is_empty(), "{passed:?}");
+        let mut within = vec![
+            ("read", format!("{read}/clip.mpg")),
+            ("read", format!("{read}/../read/clip.mpg")),
+            ("write", format!("{write}/new/p.dcproj")),
+        ];
+        if cfg!(windows) {
+            within.extend([
+                ("read", format!(r"\\?\{read}\clip.mpg")),
+                ("read", format!(r"{}\CLIP.MPG", read.to_uppercase())),
+                ("read", format!("{}/clip.mpg", read.replace('\\', "/"))),
+            ]);
+        }
+        let refused: Vec<_> = within
+            .iter()
+            .filter(|(key, path)| !allowed(key, path))
+            .collect();
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+
+    /// M6.1132: a link that leads to nothing (yet) is no way out either: what is written there would be made where it
+    /// leads.
+    #[test]
+    fn a_link_to_nothing_is_no_place_to_write() {
+        let folders = Folders::new("dangling");
+        let guard = folders.guard();
+        let link = folders.write.join("later");
+        let target = folders.outside.join("later");
+        // (Windows makes a junction to a folder that is there only.)
+        std::fs::create_dir(&target).unwrap();
+        disccraft_test_support::link_folder(&target, &link).unwrap();
+        std::fs::remove_dir(&target).unwrap();
+        for path in [link.clone(), link.join("p.dcproj")] {
+            let checked = guard.check(
+                "file.saveAs",
+                &json!({ "path": path }),
+                &mut Open::default(),
+            );
+            println!("{checked:?}");
+            assert!(checked.is_err(), "{}", path.display());
+        }
     }
 
     /// M6.885: the files found beside the one given are not checked one by one, so they are not looked for.
@@ -631,7 +1041,7 @@ mod tests {
         let path = folders.read.join("x.png");
         let check = |others: bool| {
             let params = json!({ "asset": 1, "path": path, "others": others });
-            guard.check("asset.setPath", &params, &mut no_project)
+            guard.check("asset.setPath", &params, &mut Open::default())
         };
         assert!(check(false).is_ok());
         assert!(check(true).unwrap_err().contains("others"));
@@ -641,15 +1051,14 @@ mod tests {
     fn saving_without_a_path_writes_the_projects_own_file() {
         let folders = Folders::new("save");
         let guard = folders.guard();
-        let mut outside = || Ok(Some(folders.read.join("p.dcproj")));
+        let mut outside = Open::at(folders.read.join("p.dcproj"));
         assert!(guard.check("file.save", &json!({}), &mut outside).is_err());
-        let mut inside = || Ok(Some(folders.write.join("p.dcproj")));
+        let mut inside = Open::at(folders.write.join("p.dcproj"));
         assert!(guard.check("file.save", &json!({}), &mut inside).is_ok());
         // Not asked when the command does not need it.
-        let mut never = || -> Result<Option<PathBuf>, String> { panic!("asked") };
         assert!(
             guard
-                .check("timeline.addChapter", &json!({}), &mut never)
+                .check("timeline.addChapter", &json!({}), &mut Never)
                 .is_ok()
         );
     }
@@ -658,7 +1067,7 @@ mod tests {
     fn taking_subtitles_out_needs_the_subtitle_folder_writable() {
         let folders = Folders::new("subtitles");
         let guard = folders.guard();
-        let mut read_only = || Ok(Some(folders.read.join("p.dcproj")));
+        let mut read_only = Open::at(folders.read.join("p.dcproj"));
         let refused = guard
             .check(
                 "timeline.importSourceSubtitles",
@@ -667,7 +1076,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(refused.contains("file.saveAs"), "{refused}");
-        let mut saved = || Ok(Some(folders.write.join("p.dcproj")));
+        let mut saved = Open::at(folders.write.join("p.dcproj"));
         assert!(
             guard
                 .check(
@@ -682,7 +1091,7 @@ mod tests {
                 .check(
                     "timeline.importSourceSubtitles",
                     &json!({ "timeline": 1 }),
-                    &mut no_project
+                    &mut Open::default()
                 )
                 .is_ok()
         );
@@ -699,7 +1108,7 @@ mod tests {
         let file = folders.read.join("p.dcproj");
         disccraft_project::save(&project, &file).unwrap();
         let refused = guard
-            .check("file.open", &json!({ "path": file }), &mut no_project)
+            .check("file.open", &json!({ "path": file }), &mut Open::default())
             .unwrap_err();
         assert!(refused.contains("secret.mpg"), "{refused}");
 
@@ -708,7 +1117,7 @@ mod tests {
         disccraft_project::save(&project, &file).unwrap();
         assert!(
             guard
-                .check("file.open", &json!({ "path": file }), &mut no_project)
+                .check("file.open", &json!({ "path": file }), &mut Open::default())
                 .is_ok()
         );
     }

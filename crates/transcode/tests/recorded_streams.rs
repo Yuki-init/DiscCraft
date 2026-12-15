@@ -101,8 +101,9 @@ fn a_recording_of_a_later_program_opens_as_that_one() {
         .arg(&both)
         .status();
     assert!(made.is_ok_and(|status| status.success()));
+    // (M6.1151: where both are there, the one with the larger picture.)
     let probe = disccraft_transcode::probe_video(&both).unwrap();
-    assert_eq!((probe.width, probe.height), (352, 288));
+    assert_eq!((probe.width, probe.height), (720, 576));
 
     // What a recorder stores of the second one: its streams and their table, and the list of both programs.
     let first_program = [4096, 256, 257];

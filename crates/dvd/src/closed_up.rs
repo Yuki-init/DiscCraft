@@ -34,6 +34,8 @@ pub(crate) struct Shown {
     pub(crate) starts_a_group: bool,
     /// Its number in the order those of its group are shown in (`temporal_reference`), if it is known.
     pub(crate) number: Option<u16>,
+    /// It is a B picture: a decoder shows it as soon as it is decoded, an I or P picture when the next one is decoded.
+    pub(crate) bidirectional: bool,
 }
 
 /// How the pictures of a file are moved when they go on the disc one after the other.
@@ -141,6 +143,135 @@ pub(crate) fn even(
         evened = evened.saturating_add(even(group, frames.saturating_mul(way)));
     }
     Some(())
+}
+
+/// A picture of a file in the order they are shown ([`in_shown_order`]).
+#[derive(Debug, Clone, Copy)]
+struct InOrder {
+    /// The number of its group of pictures, and its place in the order those of the group are shown in.
+    group: usize,
+    place: usize,
+    /// How much later the file shows it than when one follows the other (90 kHz), if the file says when.
+    off: Option<i64>,
+}
+
+/// The pictures of a file (`pictures`, in decoding order, the first shown at `start`) in the order a decoder shows them, and
+/// how many fields each group is shown for. That is the order of their numbers, but where packets were lost: the B pictures
+/// that were to be shown before a lost I or P picture are shown before the one decoded before them.
+fn in_shown_order(
+    pictures: &[Shown],
+    start: i64,
+    standard: VideoStandard,
+) -> (Vec<InOrder>, Vec<i64>) {
+    let mut fields_before = 0_i64;
+    let (mut order, mut lengths) = (Vec::with_capacity(pictures.len()), Vec::new());
+    for (number, group) in pictures
+        .chunk_by(|_, next| !next.starts_a_group)
+        .enumerate()
+    {
+        lengths.push(group.iter().map(|picture| picture.fields).sum());
+        let shown = as_decoders_show(group.iter().map(|picture| picture.bidirectional));
+        let group = shown.into_iter().filter_map(|at| group.get(at));
+        for (place, Shown { time, fields, .. }) in group.enumerate() {
+            let counted = fields_before.saturating_mul(frame_90k(standard)) / 2;
+            let off = time.map(|time| time.saturating_sub(start).saturating_sub(counted));
+            order.push(InOrder {
+                group: number,
+                place,
+                off,
+            });
+            fields_before = fields_before.saturating_add(*fields);
+        }
+    }
+    (order, lengths)
+}
+
+/// The pictures of a group of pictures (in decoding order, whether each is a B picture) in the order a decoder shows them: a
+/// B picture as soon as it is decoded, an I or P picture when the next one is (the last one: at the end).
+pub(crate) fn as_decoders_show(bidirectional: impl Iterator<Item = bool>) -> Vec<usize> {
+    let (mut order, mut waiting) = (Vec::new(), None);
+    for (at, is_b) in bidirectional.enumerate() {
+        if is_b {
+            order.push(at);
+        } else {
+            order.extend(waiting.replace(at));
+        }
+    }
+    order.extend(waiting);
+    order
+}
+
+/// M6.1190: where the file has no pictures for a frame or more in the middle of a group of `pictures` (in decoding order, the
+/// first shown at `start`) on a disc of `standard` (packets were lost), each picture before such a place, to be shown for as
+/// many frames more: for each group (its number) the places of those pictures in the order a decoder shows the group's
+/// ([`as_decoders_show`]), and how many. As many as the picture after the place and most of the next ones that say when
+/// they are shown agree on (eight, or those up to the end), and as leave the group shown for `longest` frames at most: the
+/// rest is made up for between the groups ([`even`]).
+pub(crate) fn within_groups(
+    pictures: &[Shown],
+    start: i64,
+    standard: VideoStandard,
+    longest: usize,
+) -> Vec<(usize, Vec<(usize, usize)>)> {
+    let (order, lengths) = in_shown_order(pictures, start, standard);
+    let frame = frame_90k(standard);
+    let longest = i64::try_from(longest).unwrap_or(0);
+    let mut holds: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+    // What is made up for so far (90 kHz), and in the group (frames); when the pictures before are shown, as the file says.
+    let (mut added, mut in_group, mut before) = (0_i64, 0_i64, None);
+    for (at, picture) in order.iter().enumerate() {
+        if picture.place == 0 {
+            (in_group, before) = (0, None);
+        }
+        let Some(off) = picture.off.map(|off| off.saturating_sub(added)) else {
+            continue;
+        };
+        let length = lengths.get(picture.group).copied().unwrap_or(i64::MAX);
+        let room = longest
+            .saturating_sub(length.saturating_add(1) / 2)
+            .saturating_sub(in_group);
+        // As much as this one is later than the one before, and most of those from it on are.
+        let frames = before
+            .and_then(|before| {
+                let most = agreed(order.get(at..)?, added.saturating_add(before))?;
+                Some(off.saturating_sub(before).min(most))
+            })
+            .filter(|later| *later >= frame.saturating_sub(NEAR))
+            .map_or(0, |later| {
+                (later.saturating_add(frame / 2) / frame).min(room).max(0)
+            });
+        if let (Some(place), Ok(count)) = (picture.place.checked_sub(1), usize::try_from(frames))
+            && count > 0
+        {
+            match holds.last_mut() {
+                Some((group, places)) if *group == picture.group => places.push((place, count)),
+                _ => holds.push((picture.group, vec![(place, count)])),
+            }
+        }
+        added = added.saturating_add(frames.saturating_mul(frame));
+        in_group = in_group.saturating_add(frames);
+        // (One a frame or more beside the others and not made up for, early or late, says nothing of those after it.)
+        let is_beside = before.is_some_and(|before: i64| {
+            off.saturating_sub(before).saturating_abs() >= frame.saturating_sub(NEAR)
+        });
+        if frames > 0 || !is_beside {
+            before = Some(off.saturating_sub(frames.saturating_mul(frame)));
+        }
+    }
+    holds
+}
+
+/// How much later than `than` most of the first [`AGREEING`] pictures of `ahead` that say when they are shown are (90 kHz):
+/// the lower middle one. (Where an I or P picture was lost, a decoder shows the next one after the B pictures behind it, some
+/// frames late; and one picture's time may be wrong.) `None` when none says.
+fn agreed(ahead: &[InOrder], than: i64) -> Option<i64> {
+    let ahead = ahead
+        .iter()
+        .filter_map(|picture| picture.off)
+        .take(AGREEING);
+    let mut later: Vec<i64> = ahead.map(|off| off.saturating_sub(than)).collect();
+    later.sort_unstable();
+    later.get(later.len().checked_sub(1)? / 2).copied()
 }
 
 impl ClosedUp {
@@ -266,6 +397,7 @@ mod tests {
                     fields: 2,
                     starts_a_group: at % 12 == 0,
                     number: u16::try_from(shown % 12).ok(),
+                    bidirectional: at % 3 != 0,
                 });
             }
         }
@@ -329,6 +461,50 @@ mod tests {
         // Nothing is asked for pictures of which too few say when they are shown.
         let few = recordings(&[(0, 5)], 3600);
         assert_eq!(super::even(&few, 0, Pal, &mut |_, _| 1), None);
+    }
+
+    /// M6.1190: where pictures are missing in the middle of a group (packets were lost), the one shown before them is shown
+    /// for as many frames more, as far as the group may be long; not where they are missing between two groups, nor where the
+    /// times waver, or one of them is wrong.
+    #[test]
+    fn pictures_missing_in_a_group_are_made_up_for_in_it() {
+        let all = recordings(&[(0, 120)], 3600);
+        let without = |lost: &[(usize, u16)]| -> Vec<Shown> {
+            let all = all.iter().enumerate();
+            let kept = all.filter(|(at, one)| !lost.contains(&(at / 12, one.number.unwrap_or(0))));
+            kept.map(|(_, one)| *one).collect()
+        };
+        let within = |pictures: &[Shown], longest| super::within_groups(pictures, 0, Pal, longest);
+        assert_eq!(within(&all, 15), []);
+        let three = without(&[(5, 6), (5, 7), (5, 8)]);
+        assert_eq!(within(&three, 15), [(5, vec![(5, 3)])]);
+        assert_eq!(within(&three, 10), [(5, vec![(5, 1)])]);
+        // (A decoder shows the B pictures that were to be shown before a lost P picture before the one decoded before them.)
+        let two = without(&[(3, 3), (3, 8), (7, 4)]);
+        assert_eq!(
+            within(&two, 15),
+            [(3, vec![(2, 1), (3, 1)]), (7, vec![(3, 1)])]
+        );
+        // Between two groups.
+        assert_eq!(within(&without(&[(6, 0), (6, 1)]), 15), []);
+        // The last P picture lost: those to be shown before it are shown before the one before it, which is late then.
+        assert_eq!(within(&without(&[(5, 11)]), 15), [(5, vec![(7, 1)])]);
+        let wavering: Vec<_> = all
+            .iter()
+            .enumerate()
+            .map(|(at, picture)| {
+                let off = if at % 5 < 2 { 360 } else { -90 };
+                let time = picture.time.map(|time| time + off);
+                Shown { time, ..*picture }
+            })
+            .collect();
+        assert_eq!(within(&wavering, 15), []);
+        let mut wrong = all.clone();
+        if let Some(picture) = wrong.get_mut(100) {
+            picture.time = Some(400_000);
+        }
+        assert_eq!(within(&wrong, 15), []);
+        assert_eq!(within(&[], 15), []);
     }
 
     #[test]
@@ -413,6 +589,7 @@ mod tests {
                     fields: if at % 2 == 0 { 3 } else { 2 },
                     starts_a_group: at % 12 == 0,
                     number: u16::try_from(at % 12).ok(),
+                    bidirectional: false,
                 }
             })
         };

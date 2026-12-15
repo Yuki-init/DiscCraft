@@ -13,9 +13,14 @@ name: Release builds
 # Packages (VERSION is the tag without its "v"):
 #   disccraft-VERSION-windows-x64.msi / -portable.zip, windows-arm64 the same
 #   disccraft-VERSION-macos-universal.dmg, disccraft-cli-VERSION-macos-universal.zip
-#   disccraft-VERSION-linux-{x86_64,aarch64}.{tar.gz,deb,rpm,pkg.tar.zst,AppImage,AppImage.zsync,flatpak}
+#   disccraft-VERSION-{x86_64,aarch64}.{AppImage,AppImage.zsync}
+#   disccraft-VERSION-linux-{x86_64,aarch64}.{tar.gz,deb,rpm,pkg.tar.zst,flatpak}, and the same AppImage and .zsync under
+#   that name, which DiscCraft's updater and the AppImages up to 0.1.0-alpha.28 look for
 #   disccraft-VERSION-linux-riscv64.{tar.gz,deb,rpm}
+#   disccraft-VERSION-appimage-runtime-source.tar.gz (the source of the program the AppImages start with, which has
+#   LGPL-2.1 code in it; packaging/linux/appimage-runtime.sh)
 #   SHA256SUMS.txt (the checksums of all of them, added last)
+# Each has THIRD-PARTY-LICENSES.txt beside NOTICE: the licenses of the crates in its programs (`cargo xtask licenses`).
 on:
   workflow_dispatch:
     inputs:
@@ -39,13 +44,11 @@ env:
   # The tools the packages are made with, pinned.
   NFPM_VERSION: "2.49.0"
   APPIMAGETOOL_VERSION: "1.9.1"
-  APPIMAGE_RUNTIME_VERSION: "20251108"
-  # M6.578: the SHA-256 of those two releases' files (from their release pages, checked against a download); a
-  # version change needs new ones, or the job stops.
+  # M6.578: the SHA-256 of that release's files (from its release page, checked against a download); a version change
+  # needs new ones, or the job stops. (The AppImage runtime is pinned in packaging/linux/appimage-runtime.sh, with its
+  # source.)
   APPIMAGETOOL_SHA256_x86_64: "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
   APPIMAGETOOL_SHA256_aarch64: "f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
-  APPIMAGE_RUNTIME_SHA256_x86_64: "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
-  APPIMAGE_RUNTIME_SHA256_aarch64: "00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444"
   WIX_VERSION: "5.0.2"
   # The craft-fonts faces ui-egui's build script embeds (M9.66; NOTICE lists them), from the checkout each build job
   # makes below at the revision craft-libs' own builds use. A missing checkout fails the build. DiscCraft's own
@@ -55,8 +58,41 @@ env:
   DISCCRAFT_FONTS_REQUIRED: "1"
 
 jobs:
+  # M9.166: the licenses of the crates in the programs, for each system the packages are made for. First, as no package goes
+  # out without them: a crate with no license text stops the run here.
+  third-party-licenses:
+    name: third-party-licenses
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Collect
+        run: |
+          collect() { cargo xtask licenses "${@:2}" --out "licenses/$1/THIRD-PARTY-LICENSES.txt"; }
+          collect windows-x64 --target x86_64-pc-windows-msvc
+          collect windows-arm64 --target aarch64-pc-windows-msvc
+          collect macos-universal --target aarch64-apple-darwin --target x86_64-apple-darwin
+          collect linux-x86_64 --target x86_64-unknown-linux-gnu
+          collect linux-aarch64 --target aarch64-unknown-linux-gnu
+          collect linux-riscv64 --target riscv64gc-unknown-linux-gnu
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: third-party-licenses
+          path: licenses/
+          retention-days: 7
+
   windows:
     name: windows-${{ matrix.arch }}
+    needs: third-party-licenses
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
@@ -118,9 +154,16 @@ jobs:
           dotnet tool install --tool-path $tools wix --version $env:WIX_VERSION
           $tools >> $env:GITHUB_PATH
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: licenses
+
       - name: Package
         shell: pwsh
-        run: ./packaging/windows/package.ps1 -Version $env:VERSION -Arch ${{ matrix.arch }} -BinDir target/release -Out dist
+        run: |
+          ./packaging/windows/package.ps1 -Version $env:VERSION -Arch ${{ matrix.arch }} -BinDir target/release `
+            -Licenses licenses/windows-${{ matrix.arch }}/THIRD-PARTY-LICENSES.txt -Out dist
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -137,6 +180,7 @@ jobs:
 
   macos:
     name: macos-universal
+    needs: third-party-licenses
     runs-on: macos-latest
     timeout-minutes: 150
     steps:
@@ -177,8 +221,15 @@ jobs:
           done
           bin/disccraft-cli commands > /dev/null
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: licenses
+
       - name: Package
-        run: VERSION="$VERSION" BIN_DIR=bin OUT=dist bash packaging/macos/package.sh
+        run: |
+          VERSION="$VERSION" BIN_DIR=bin LICENSES=licenses/macos-universal/THIRD-PARTY-LICENSES.txt OUT=dist \
+            bash packaging/macos/package.sh
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -192,8 +243,37 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" dist/* --clobber --repo "${{ github.repository }}"
 
+  # M6.1140: the source of the AppImage runtime, which the LGPL-2.1 asks to be beside the AppImages. Before they are made:
+  # no AppImage goes out when its source or NOTICE is another runtime's.
+  appimage-runtime-source:
+    name: appimage-runtime-source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Package
+        run: |
+          version="${TAG#v}"
+          VERSION="${version:-test}" bash packaging/linux/appimage-runtime.sh source dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: appimage-runtime-source
+          path: dist/*
+          retention-days: 7
+
+      - name: Add to the release
+        if: inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "${{ github.repository }}"
+
   linux:
     name: linux-${{ matrix.arch }}
+    needs: [third-party-licenses, appimage-runtime-source]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
@@ -231,7 +311,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libxkbcommon-dev \
             libwayland-dev libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev libfontconfig1-dev \
-            libfreetype-dev zsync
+            libfreetype-dev libxkbcommon-x11-0 zsync
           tools="$RUNNER_TEMP/tools"
           mkdir -p "$tools"
           cd "$tools"
@@ -241,15 +321,13 @@ jobs:
           curl -fsSLO "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/checksums.txt"
           grep " $nfpm\$" checksums.txt | sha256sum -c -
           tar -xzf "$nfpm" nfpm
-          # appimagetool and the AppImage runtime it puts in front of the image, checked against the pinned SHA-256.
+          # appimagetool, checked against the pinned SHA-256, and the AppImage runtime it puts in front of the image.
           curl -fsSL -o appimagetool \
             "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${{ matrix.arch }}.AppImage"
-          curl -fsSL -o runtime \
-            "https://github.com/AppImage/type2-runtime/releases/download/${APPIMAGE_RUNTIME_VERSION}/runtime-${{ matrix.arch }}"
           tool_sum="APPIMAGETOOL_SHA256_${{ matrix.arch }}"
-          runtime_sum="APPIMAGE_RUNTIME_SHA256_${{ matrix.arch }}"
-          test -n "${!tool_sum}" && test -n "${!runtime_sum}"
-          printf '%s  appimagetool\n%s  runtime\n' "${!tool_sum}" "${!runtime_sum}" | sha256sum -c -
+          test -n "${!tool_sum}"
+          printf '%s  appimagetool\n' "${!tool_sum}" | sha256sum -c -
+          bash "$GITHUB_WORKSPACE/packaging/linux/appimage-runtime.sh" program ${{ matrix.arch }} runtime
           chmod +x nfpm appimagetool
           echo "$tools" >> "$GITHUB_PATH"
           echo "APPIMAGETOOL=$tools/appimagetool" >> "$GITHUB_ENV"
@@ -265,9 +343,15 @@ jobs:
           cargo build --release --locked -p disccraft -p disccraft-cli
           target/release/disccraft-cli commands > /dev/null
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: licenses
+
       - name: Package
         run: |
           VERSION="$VERSION" ARCH=${{ matrix.arch }} BIN_DIR=target/release OUT=dist \
+            LICENSES=licenses/linux-${{ matrix.arch }}/THIRD-PARTY-LICENSES.txt \
             FORMATS="tar deb rpm arch appimage" bash packaging/linux/package.sh
           mkdir stage
           mv dist/*-stage.tar.gz stage/
@@ -285,11 +369,17 @@ jobs:
           path: stage/*
           retention-days: 1
 
+      # The AppImage without "linux" in its name goes last: of two names of one AppImage, the AppImage catalog tests the
+      # one uploaded last.
       - name: Add to the release
         if: inputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" dist/* --clobber --repo "${{ github.repository }}"
+        run: |
+          image="dist/disccraft-$VERSION-${{ matrix.arch }}.AppImage"
+          mapfile -t others < <(printf '%s\n' dist/* | grep -vxF "$image")
+          gh release upload "$TAG" "${others[@]}" --clobber --repo "${{ github.repository }}"
+          gh release upload "$TAG" "$image" --clobber --repo "${{ github.repository }}"
 
   flatpak:
     name: flatpak-${{ matrix.arch }}
@@ -336,6 +426,7 @@ jobs:
 
   linux-riscv64:
     name: linux-riscv64
+    needs: third-party-licenses
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -376,7 +467,7 @@ jobs:
             libc6-dev-riscv64-cross qemu-user binutils \
             libasound2-dev:riscv64 libxkbcommon-dev:riscv64 libwayland-dev:riscv64 libx11-dev:riscv64 \
             libxcb1-dev:riscv64 libxcursor-dev:riscv64 libxrandr-dev:riscv64 libxi-dev:riscv64 \
-            libfontconfig1-dev:riscv64 libfreetype-dev:riscv64
+            libfontconfig1-dev:riscv64 libfreetype-dev:riscv64 libxkbcommon-x11-0:riscv64
           tools="$RUNNER_TEMP/tools"
           mkdir -p "$tools"
           cd "$tools"
@@ -399,9 +490,15 @@ jobs:
           # The command line starts under emulation.
           qemu-riscv64 -L /usr/riscv64-linux-gnu target/riscv64gc-unknown-linux-gnu/release/disccraft-cli commands > /dev/null
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: licenses
+
       - name: Package
         run: |
           VERSION="$VERSION" ARCH=riscv64 BIN_DIR=target/riscv64gc-unknown-linux-gnu/release OUT=dist \
+            LICENSES=licenses/linux-riscv64/THIRD-PARTY-LICENSES.txt \
             FORMATS="tar deb rpm" bash packaging/linux/package.sh
           rm dist/*-stage.tar.gz
 
@@ -421,7 +518,7 @@ jobs:
   # download against when it finds the release without GitHub's API.
   checksums:
     name: checksums
-    needs: [windows, macos, linux, flatpak, linux-riscv64]
+    needs: [windows, macos, appimage-runtime-source, linux, flatpak, linux-riscv64]
     if: inputs.tag != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30

@@ -176,6 +176,10 @@
 	The flowchart is not implemented yet (M6.9). Showing the link list instead.	フローチャートはまだ実装されていません (M6.9)。代わりにリンクリストを表示しています。
 	Language: {name}	言語: {name}
 	Language: {name} (could not save: {error})	言語: {name} (保存できませんでした: {error})
+	Preferences reset to their defaults (Ctrl+Shift held at start)	起動のときに Ctrl+Shift が押されていたので、環境設定を初期値に戻しました
+	Ctrl and Shift were held down as DiscCraft started.	DiscCraft の起動のときに Ctrl と Shift が押されていました。
+	Reset the preferences to their defaults?	環境設定を初期値に戻しますか？
+	Don't Reset	リセットしない
 	Check updated	チェック結果を更新しました
 	Number	番号
 	Timeline: {name} → end action: {target}	タイムライン: {name} → 終了時の動作: {target}
@@ -253,6 +257,7 @@
 	Name and Location	名前と場所
 	Project Settings	プロジェクト設定
 	Transcode settings:	トランスコード設定:
+	Recent Folders	最近使ったフォルダー
 	No recent folders	最近使ったフォルダーはありません
 	Aspect ratio:	縦横比:
 	Disc capacity:	ディスク容量:
@@ -616,6 +621,7 @@
 	File Path	ファイルパス
 	Bitrate	ビットレート
 	Slide	スライド
+	Slide {n}	スライド {n}
 	Match slideshow setting	スライドショーの設定に合わせる
 	In point:	イン点:
 	Out point:	アウト点:
@@ -939,6 +945,7 @@
 	No files DiscCraft can import were dropped	DiscCraft で読み込めるファイルはドロップされませんでした
 	{name}: DiscCraft cannot decode {kind} sound	{name}: {kind} の音は、DiscCraft ではデコードできません
 	{name}: DTS sound goes on the disc as it is, so it cannot be on one track with other sound	{name}: DTS の音はそのままディスクに入るので、ほかの音と同じトラックには置けません
+	“{name}” holds {count} programs: the one with the largest picture is used	「{name}」には番組が {count} つあります。絵がいちばん大きい番組を使います
 	The video's {kinds} sound was left out: DiscCraft cannot decode it	ビデオの {kinds} の音は、DiscCraft ではデコードできないので入れませんでした
 	The video's {kinds} sound goes on the disc as it is; DiscCraft does not play it	ビデオの {kinds} の音は、そのままディスクに入ります。DiscCraft では再生しません
 	The clip's sound was left out: DTS and other sound cannot be on one track	クリップの音を入れませんでした。DTS とほかの音は、1 つのトラックに置けません
@@ -1015,10 +1022,15 @@
 	A layer lies outside the frame.	レイヤーがフレームの外にあります。
 	There is no timeline or slideshow to put on the disc.	ディスクに入れるタイムラインもスライドショーもありません。
 	Chapter {n} is past the end of the video.	チャプター {n} がビデオの終わりより後にあります。
+	Audio track {n} goes on past the end of the video, and Reject audio truncation is on.	オーディオトラック {n} がビデオの終わりより後まで続いていますが、「音声を途中で切らない」がオンになっています。
 	Chapters {a} and {b} fall in the same GOP of the video, which goes on the disc as it is.	チャプター {a} と {b} が、そのままディスクに入るビデオの同じ GOP に入っています。
+	Chapters {a} and {b} fall in the same GOP of the video, which goes on the disc as it is: one starts at the GOP beside it.	チャプター {a} と {b} が、そのままディスクに入るビデオの同じ GOP に入っています。片方は隣の GOP から始まります。
+	Chapters {a} and {b} are less than half a second apart.	チャプター {a} と {b} の間が 0.5 秒もありません。
 	Clip {n} is trimmed inside a GOP of its video, which goes on the disc as it is.	クリップ {n} が、そのままディスクに入るビデオの GOP の途中でトリムされています。
 	The video is converted for the DVD: it has a GOP of {n} frames, and a DVD takes {most} at the most.	ビデオを DVD のために変換します。{n} フレームの GOP があり、DVD の GOP は {most} フレームまでです。
 	The video goes on the disc as it is, with a GOP of {n} frames at {time}: a Blu-ray's has {most} at the most. A quality preset converts it.	ビデオはそのままディスクに入り、{time} に {n} フレームの GOP があります。Blu-ray の GOP は {most} フレームまでです。品質プリセットを選ぶと変換します。
+	“{file}” has {n} pictures a second, and {format} shows {shown}: some are left out, and movement is not smooth. All of them are shown by {fits}.	「{file}」は 1 秒 {n} コマで、{format} が映すのは {shown} コマです。コマが抜けて、動きがなめらかになりません。{fits} なら全部のコマを映します。
+	“{file}” has {n} pictures a second, and {format} shows {shown}: some are left out, and movement is not smooth.	「{file}」は 1 秒 {n} コマで、{format} が映すのは {shown} コマです。コマが抜けて、動きがなめらかになりません。
 	The layer break is past the end of the video.	レイヤーブレークがビデオの終わりより後にあります。
 	The file cannot be read: {message}	ファイルを読めません: {message}
 	DiscCraft cannot decode its {kind} sound.	{kind} の音は、DiscCraft ではデコードできません。
@@ -1131,7 +1143,7 @@
 	Installed RAM:	搭載メモリー:
 	Transcodes at a time:	同時にトランスコードする数:
 	Automatic ({n})	自動 ({n})
-	A build and Transcode Now convert several titles at once, one for every processor core. Each takes memory of its own: choose fewer to leave more for other applications.	ビルドと「今すぐトランスコード」は、プロセッサーのコア 1 つに 1 つずつ、いくつものタイトルを同時に変換します。それぞれがメモリーを使うので、ほかのアプリケーションにメモリーを残すには少なくしてください。
+	A build and Transcode Now convert several titles at once, as many as the processor and the free memory take. Each takes memory of its own: choose fewer to leave more for other applications.	ビルドと「今すぐトランスコード」は、プロセッサーと空いているメモリーに合わせて、いくつものタイトルを同時に変換します。それぞれがメモリーを使うので、ほかのアプリケーションにメモリーを残すには少なくしてください。
 	Progress	進行状況
 	Nothing is being transcoded	トランスコード中の項目はありません
 	No media is being read	読み取り中のメディアはありません
@@ -1219,6 +1231,7 @@
 	Subtitles of the video left out: {tracks}. DiscCraft cannot read them	ビデオの字幕 {tracks} を入れませんでした。DiscCraft では読めない形式です
 	Subtitles of the video left out: {tracks}. They are empty or damaged	ビデオの字幕 {tracks} を入れませんでした。中身が空か、壊れています
 	{n} subtitle tracks of the video left out: a timeline has at most 32	ビデオの字幕を {n} 本、入れませんでした。1 つのタイムラインの字幕トラックは 32 本までです
+	Characters of the video's subtitles that have no text: {n}. Each is written as 〓	ビデオの字幕に、文字として読めないものが {n} 個あります。代わりに「〓」を入れました
 	text	テキスト
 	The subtitles in the video are on the timeline already	ビデオ内の字幕はもうタイムラインにあります
 	Added {n} subtitle tracks from the video	ビデオから {n} 個の字幕トラックを追加しました
@@ -1385,6 +1398,7 @@
 	Pictures are missing in the middle (lost packets or a pause)	途中のビデオが抜けています (パケットの欠けか中断)
 	The pictures start more than a second after the sound, or at a place a disc cannot start at	ビデオがオーディオより 1 秒を超えて遅れて始まるか、ディスクの先頭にできない所から始まります
 	Shown turned (a phone held upright): turned as it is transcoded	回して表示するビデオ (縦に持って撮ったスマートフォンなど): トランスコードで回します
+	Other colors than a Blu-ray video's (HDR, BT.2020, full range and so on): converted as it is transcoded	Blu-ray のビデオと違う色です (HDR、BT.2020、フルレンジなど): トランスコードで変換します
 	Shown mirrored (a phone's front camera): mirrored as it is transcoded	左右を反転して表示するビデオ (スマートフォンの前面カメラなど): トランスコードで反転します
 	A GOP of {n} frames at {time}: a DVD takes up to {most}	{time} に {n} フレームの GOP があります (DVD は {most} フレームまで)
 	Another shape (4:3 or 16:9) than its timeline's: black bars keep it	タイムラインと縦横比 (4:3 か 16:9) が違います: 黒い帯を付けて形を保ちます
@@ -2100,3 +2114,28 @@ xmp:tiff	Copyright	著作権
 	“{name}” cannot be opened: {reason}	「{name}」を開けません: {reason}
 	Not Enough Free Space	空き容量が足りません
 	The build needs about {needed}, and there is {free} free where it writes ({folder}). It would stop when the drive is full.	ビルドには約 {needed} 必要ですが、書き込み先（{folder}）の空きは {free} です。ドライブがいっぱいになると、途中で止まります。
+	The disc cannot be built until this is put right:	次の問題を直すまで、ディスクをビルドできません:
+	Left off the disc, as nothing leads there and it would stop the build: {names}	どこからも行けず、ビルドが止まる原因になるため、ディスクに入れないもの: {names}
+	{names} and {n} more	{names} ほか {n} 件
+	and {n} more	ほか {n} 件
+	Orphaned, and it would stop the build: it is left off the disc.	孤立していて、ビルドが止まる原因になるため、ディスクには入りません。
+	The build is done.	ビルドが終わりました。
+	Open Folder	フォルダーを開く
+	Play a sound when a build or a disc is done	ビルドやディスクの書き込みが終わったら音で知らせる
+	Motion (not rendered)	モーション (レンダリング前)
+	Rendering	レンダリング中
+	Rendering {percent}%	レンダリング中 {percent}%
+	A motion menu stands still here until it is rendered	モーションメニューは、レンダリングするまで、ここでは止まったままです
+	The disc cannot be built as it is: {names}	このままではディスクをビルドできません: {names}
+	The drive the build writes to is full. Make room on it, or choose a Location on another drive.	ビルドの書き込み先のドライブがいっぱいです。空きを増やすか、「場所」にほかのドライブを選んでください。
+	DiscCraft may not write there, or may not read a file it needs. Choose another Location, or allow it in the folder.	そこへの書き込みか、必要なファイルの読み取りが許可されていません。別の「場所」を選ぶか、フォルダーのアクセス許可を変えてください。
+	Another program has a file of the build open, a player that plays the disc built before for example. Close it and build again.	前にビルドしたディスクを再生しているプレーヤーなど、ほかのプログラムがビルドのファイルを開いています。そのプログラムを閉じて、もう一度ビルドしてください。
+	A file or folder the build needs is not there any more: it was moved, renamed or deleted, or its drive is not connected.	ビルドに必要なファイルかフォルダーが見つかりません。移動、名前の変更、削除をしたか、ドライブがつながっていません。
+	The path of a file is too long for the system. Choose a Location with a shorter path.	ファイルのパスが長すぎます。パスの短い「場所」を選んでください。
+	The video and the sound of “{name}” together are more than a DVD plays in time. Lower the video's bit rate in Transcode Settings, or use fewer or smaller audio tracks.	「{name}」は、ビデオと音声を合わせると、DVD で再生が間に合う量を超えます。「トランスコード設定」でビデオのビットレートを下げるか、オーディオトラックを減らすか、小さくしてください。
+	A folder has the name chosen for the image: choose another file name.	イメージに選んだ名前のフォルダーがあります。別のファイル名を選んでください。
+	A file has the name chosen for the folder: choose another folder.	フォルダーに選んだ名前のファイルがあります。別のフォルダーを選んでください。
+	A name in the Location ends with a dot or a space, which Windows does not keep: choose another name.	「場所」に、ピリオドか空白で終わる名前があります。Windows ではその文字が残らないため、別の名前を選んでください。
+	A DDP image is made for a DVD only: build a Blu-ray folder or a Blu-ray image.	DDP イメージを作れるのは DVD だけです。Blu-ray はフォルダーかイメージでビルドしてください。
+	A name in the ROM content is too long for a disc: shorten it.	ROM コンテンツに、ディスクに入れるには長すぎる名前があります。短くしてください。
+	DiscCraft met an error of its own. Please report it with the log files (Help ▸ Reveal Log Files…).	DiscCraft の内部でエラーが起きました。ログファイルを添えて報告してください (ヘルプ ▸ ログファイルを表示…)。

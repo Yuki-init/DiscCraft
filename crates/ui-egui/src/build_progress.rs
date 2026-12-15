@@ -27,8 +27,13 @@ const WINDOW_TITLE: &str = "DiscCraft";
 pub(crate) struct ProgressWatch {
     /// A build or a writing ran at the last frame (its end lights the taskbar button).
     busy: bool,
+    /// The sound of the last job's end: well or not (M6.1144; none yet, or it is off).
+    pub(crate) sounded: Option<bool>,
     /// What the computer was last asked to stay awake for.
     pub(crate) awake: Awake,
+    /// M6.1054: whether the window's thread was last asked to come before DiscCraft's others, and whether all of them after
+    /// the other programs'.
+    pub(crate) gives_way: (bool, bool),
     /// What the taskbar button was last told.
     told: Option<Told>,
     /// The writing's step being timed: which, when it was first seen and how far it was then.
@@ -101,6 +106,26 @@ impl DiscCraftApp {
         }
     }
 
+    /// M6.1054: while a build or a transcode runs, which uses all of the processor, its threads come after the window's, and
+    /// all of them after the other programs': not while a disc is written, which must not wait for those, nor while something
+    /// plays, as a picture cannot be decoded while a conversion that waits for another program holds the decoder's memory.
+    /// Called on the window's thread.
+    pub(crate) fn give_way(&mut self) {
+        let converting = self.build_job.is_running() || self.transcode_job.is_running();
+        let previewing = self.preview_playback.is_some() && !self.preview_paused;
+        let last = converting && !self.disc.is_writing() && !self.is_playing() && !previewing;
+        let was = std::mem::replace(&mut self.progress_watch.gives_way, (converting, last));
+        if was == (converting, last) || !crate::sandbox::allows("change DiscCraft's priority") {
+            return;
+        }
+        if was.0 != converting {
+            disccraft_platform::raise_this_thread(converting);
+        }
+        if was.1 != last {
+            let _ = disccraft_platform::give_way(last);
+        }
+    }
+
     /// While the dialog is up, the keys go nowhere (the menus' shortcuts, the Monitor's, typing in a field below):
     /// called before anything reads them.
     pub(crate) fn hold_keys(&self, ctx: &Context) {
@@ -129,6 +154,7 @@ impl DiscCraftApp {
         let running = self.job_running();
         self.update_taskbar(ctx, running);
         self.keep_awake(false);
+        self.give_way();
         if !running {
             self.progress_watch.clock = None;
             return;
@@ -234,6 +260,12 @@ impl DiscCraftApp {
         seconds_left(now.duration_since(since).as_secs_f64(), from, fraction)
     }
 
+    /// A job's result has come (M6.1144): it ran until now, seen by a frame or not. One that failed at once, before the
+    /// frame after its start, ended without its sound and the taskbar button's light.
+    pub(crate) fn job_ran(&mut self) {
+        self.progress_watch.busy = true;
+    }
+
     /// Tells the taskbar button how far the job is, when that changed; when a job has just ended, lights the button
     /// unless the window is in front.
     pub(crate) fn update_taskbar(&mut self, ctx: &Context, running: bool) {
@@ -266,6 +298,12 @@ impl DiscCraftApp {
         }
         let ended = self.progress_watch.busy && !running;
         self.progress_watch.busy = running;
+        // M6.1144: heard whether the window is in front or not. A job the user stopped ends without.
+        let well =
+            self.build_done.is_some() || matches!(self.disc.prompt, Some(WriterPrompt::NextCopy));
+        if ended && (well || failed) {
+            self.sound_the_end(!failed);
+        }
         let in_front = ctx.input(|input| input.viewport().focused) == Some(true);
         if ended && !in_front && crate::sandbox::allows("light the taskbar button") {
             let _ = taskbar::flash(WINDOW_TITLE);

@@ -12,12 +12,15 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(test)]
+mod appimage_runtime;
 mod assets;
 mod cargo_json;
 mod coverage;
 mod design;
 mod icons;
 mod layers;
+mod licenses;
 mod line_ends;
 mod manual;
 mod manual_coverage;
@@ -45,6 +48,7 @@ fn main() {
         Some("layers") => layers::run(&root),
         Some("assets") => assets::run(&root),
         Some("line-ends") => line_ends::run(&root),
+        Some("licenses") => licenses::run(&root, args.get(1..).unwrap_or_default()),
         Some("design") => design::run(
             &root,
             args.get(1).is_some_and(|arg| arg == "--write-baseline"),
@@ -64,7 +68,7 @@ fn main() {
 }
 
 fn usage() -> String {
-    "usage: cargo xtask <fmt|clippy|test|layers|assets|line-ends|design [--write-baseline]|icons|manual [--lang ja] [--pdf] [--release <tag>] [--comparisons <tag>]|ci|sweep [--dry-run]|coverage [--deep] [--all]>"
+    "usage: cargo xtask <fmt|clippy|test|layers|assets|line-ends|licenses [--target <triple>]... [--out <file>]|design [--write-baseline]|icons|manual [--lang ja] [--pdf] [--release <tag>] [--comparisons <tag>]|ci|sweep [--dry-run]|coverage [--deep] [--all]>"
         .to_string()
 }
 
@@ -172,6 +176,10 @@ fn run_ci(root: &Path) -> Result<()> {
     // M15.1: the user manual's links between chapters and its pictures.
     println!("==> manual");
     manual::check_all(root)?;
+
+    // M9.166: every crate in the programs has a license text for the packages' THIRD-PARTY-LICENSES.txt.
+    println!("==> licenses");
+    licenses::run(root, &[])?;
 
     // Old build products are deleted once they take too much room (M6.354).
     let limit_gb = std::env::var("DISCCRAFT_SWEEP_GB")

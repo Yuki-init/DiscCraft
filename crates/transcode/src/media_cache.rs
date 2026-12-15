@@ -287,8 +287,11 @@ impl IndexFiles {
         if std::fs::create_dir_all(&self.dir).is_err() || index.len() as u64 > INDEX_BYTES {
             return;
         }
-        let part = file.with_extension(format!("idx.{}.part", std::process::id()));
-        if std::fs::write(&part, index).is_err() || std::fs::rename(&part, &file).is_err() {
+        // M6.1183: two threads keeping the same index at once write a part each.
+        let part = disccraft_project::part_of(&file);
+        if std::fs::write(&part, index).is_err()
+            || disccraft_project::finish_file(&part, &file).is_err()
+        {
             let _ = std::fs::remove_file(&part);
             return;
         }
@@ -389,24 +392,52 @@ fn cache_dir() -> Option<PathBuf> {
 }
 
 fn fact_key(kind: &str, path: &Path) -> Option<String> {
+    let file = FileKey::of(path)?;
+    // M6.1151: what was remembered of the programme that was taken before is not true of the one that is.
+    let which = match crate::programmes::was_another(&file, path) {
+        true => "largest picture: ",
+        false => "",
+    };
+    Some(format!("{which}{kind}\t{}", file.text()?))
+}
+
+fn key_of_the_file(kind: &str, path: &Path) -> Option<String> {
     Some(format!("{kind}\t{}", FileKey::of(path)?.text()?))
 }
 
 /// The fact `kind` remembered of the file `path` as it is now.
 pub(crate) fn fact(kind: &str, path: &Path) -> Option<String> {
-    let key = fact_key(kind, path)?;
+    known(&fact_key(kind, path)?)
+}
+
+/// [`fact`] about the file as a whole (M6.1151: which of its programmes is taken), not about the programme that is.
+pub(crate) fn fact_of_the_file(kind: &str, path: &Path) -> Option<String> {
+    known(&key_of_the_file(kind, path)?)
+}
+
+fn known(key: &str) -> Option<String> {
     let facts = FACTS.lock().ok()?;
-    facts.values.get(&key).cloned()
+    facts.values.get(key).cloned()
 }
 
 /// Remembers the fact `kind` of the file `path` (a value without tabs or line breaks).
 pub(crate) fn remember(kind: &str, path: &Path, value: &str) {
+    if let Some(key) = fact_key(kind, path) {
+        keep(key, value);
+    }
+}
+
+/// [`remember`] for [`fact_of_the_file`].
+pub(crate) fn remember_of_the_file(kind: &str, path: &Path, value: &str) {
+    if let Some(key) = key_of_the_file(kind, path) {
+        keep(key, value);
+    }
+}
+
+fn keep(key: String, value: &str) {
     if value.contains(['\t', '\n', '\r']) {
         return;
     }
-    let Some(key) = fact_key(kind, path) else {
-        return;
-    };
     let Ok(mut facts) = FACTS.lock() else {
         return;
     };

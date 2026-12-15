@@ -142,15 +142,9 @@ pub fn fields_were_misread(input: &Path) -> bool {
     misread
 }
 
-/// The first [`PART`] of the file `path`.
+/// The first [`PART`] of the file `path` (M6.1151: with one programme's packets, for a transport stream of several).
 pub(crate) fn head_of(path: &Path) -> Option<Vec<u8>> {
-    let mut head = Vec::new();
-    let _ = std::fs::File::open(path)
-        .ok()?
-        .take(PART)
-        .read_to_end(&mut head)
-        .ok()?;
-    Some(head)
+    crate::programmes::head_of(path, PART)
 }
 
 /// How the frames of the video at `path` are scanned by the MPEG-2, H.264 or DV headers found anywhere in the first and
@@ -159,8 +153,7 @@ pub(crate) fn head_of(path: &Path) -> Option<Vec<u8>> {
 fn anywhere_at_the_ends(path: &Path) -> Option<Found> {
     let mut file = std::fs::File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
-    let mut head = Vec::new();
-    let _ = (&mut file).take(PART).read_to_end(&mut head).ok()?;
+    let head = head_of(path)?;
     // DV before the others: its compressed bytes can hold anything, start codes too. In a MOV the sample
     // description may be at the end (M6.413).
     if crate::dv_source::is_dv(&head) || crate::dv_source::names_dv(&head) {

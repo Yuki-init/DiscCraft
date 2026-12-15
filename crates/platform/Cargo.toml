@@ -22,12 +22,16 @@ windows = { version = "0.62", features = [
     "Win32_Media_MediaFoundation",
     "Win32_Storage_Imapi",
     "Win32_System_Com",
+    # M6.1144: the system's sound when a long job ends (`MessageBeep`).
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     # M12.51: NVIDIA's encoder interface (nvEncodeAPI64.dll) and CUDA (nvcuda.dll), loaded when used.
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Variant",
+    # M6.1194: Ctrl and Shift held while DiscCraft starts reset the preferences (`GetAsyncKeyState`).
+    "Win32_UI_Input_KeyboardAndMouse",
     # M6.505: a long job's progress on the taskbar button, and its flash when the job ends.
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

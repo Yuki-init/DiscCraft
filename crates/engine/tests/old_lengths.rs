@@ -291,3 +291,102 @@ fn what_is_behind_a_paused_recording_moves_along() {
     now.0 = vec![0, 100, 300, 320];
     assert_eq!(places(&old.project), now);
 }
+
+/// M6.1160: files that are counted otherwise since 0.1.0-alpha.28 (a recording cut in the middle of a GOP was some frames
+/// shorter, H.264 coded in field pictures twice as long). The timeline itself tells how long such a clip was: the next
+/// clip's sound and chapter are where it ended then.
+#[test]
+fn what_is_behind_a_clip_counted_otherwise_goes_to_its_end() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("old-lengths-told").unwrap();
+    let make = |name: &str, args: &str| {
+        let file = dir.path().join(name);
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=720x480:rate=30000/1001:duration=2.002")
+            .args(["-f", "lavfi", "-i"])
+            .arg("sine=sample_rate=48000:duration=2.002")
+            .args(args.split_whitespace())
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        file
+    };
+    let stream = make(
+        "recording.ts",
+        "-c:v libx264 -pix_fmt yuv420p -bf 2 -c:a ac3",
+    );
+    let movie = make("movie.mp4", "-c:v libx264 -pix_fmt yuv420p -bf 2 -c:a aac");
+
+    let frame = Session::new().project.settings.frame_rate().tick_of(1).0;
+    let places = |project: &disccraft_project::Project| {
+        let found = project.timelines.values().next().unwrap();
+        let chapters: Vec<i64> = found.chapters.iter().map(|at| at.time.0 / frame).collect();
+        let sound: Vec<(u32, Option<u32>)> = found.audio[0]
+            .clips()
+            .iter()
+            .map(|(_, clip)| (clip.start, clip.trim_end))
+            .collect();
+        (chapters, sound)
+    };
+    // Three clips of `file`, in a project made when each was `then` frames long, with these chapters and sounds.
+    let opened = |file: &std::path::Path, chapters: &[i64], sounds: [u32; 2]| {
+        let mut session = Session::new();
+        let path = json!({"path": file.to_string_lossy()});
+        let asset = run(&mut session, "asset.import", &path)["asset"].clone();
+        let timeline =
+            run(&mut session, "timeline.create", &json!({"asset": asset}))["timeline"].clone();
+        for _ in 0..2 {
+            let append = json!({"timeline": timeline, "asset": asset});
+            let _ = run(&mut session, "timeline.appendVideo", &append);
+        }
+        assert_eq!(places(&session.project).0, [0, 60, 120]);
+        let old = session.project.timelines.values_mut().next().unwrap();
+        let chapter = old.chapters[0].clone();
+        old.chapters = chapters
+            .iter()
+            .map(|at| {
+                let mut chapter = chapter.clone();
+                chapter.time.0 = at * frame;
+                chapter
+            })
+            .collect();
+        for (clip, start) in old.audio[0].more.iter_mut().zip(sounds) {
+            clip.start = start;
+        }
+        session.project.ends_with_pictures = false;
+        let project = dir.path().join("old.dcproj");
+        disccraft_project::save(&session.project, &project).unwrap();
+        places(&Session::open(&project).unwrap().project)
+    };
+    let in_step = [(0, Some(60)), (60, Some(60)), (120, Some(60))];
+    let untouched = |sounds: [u32; 2]| vec![(0, None), (sounds[0], None), (sounds[1], None)];
+
+    // Two frames shorter: what is behind moves along, also a chapter in a clip; what is in the first one stays.
+    let (chapters, sound) = opened(&stream, &[0, 30, 58, 88, 116], [58, 116]);
+    assert_eq!(chapters, [0, 30, 60, 90, 120]);
+    assert_eq!(sound[..2], in_step[..2]);
+    assert_eq!(sound[2].0, 120);
+    // Without the chapters that tell it, a stream's sound is enough; another file's was moved by hand.
+    let (_, sound) = opened(&stream, &[0], [58, 116]);
+    assert_eq!((sound[1].0, sound[2].0), (60, 120));
+    let (_, sound) = opened(&movie, &[0], [58, 116]);
+    assert_eq!(sound, untouched([58, 116]));
+    // So was one whose chapter is where its picture is.
+    let (chapters, sound) = opened(&stream, &[0, 60, 120], [57, 117]);
+    assert_eq!(chapters, [0, 60, 120]);
+    assert_eq!(sound, untouched([57, 117]));
+    // Twice as long, shown at half the speed: the chapters in the clips are at the pictures they were put at.
+    let (chapters, sound) = opened(&stream, &[0, 80, 118, 218, 236], [118, 236]);
+    assert_eq!(chapters, [0, 40, 60, 110, 120]);
+    assert_eq!(sound[..2], in_step[..2]);
+    assert_eq!(sound[2].0, 120);
+    // A project of today is opened as it is.
+    let (chapters, sound) = opened(&stream, &[0, 60, 120], [60, 120]);
+    assert_eq!(chapters, [0, 60, 120]);
+    assert_eq!(sound, untouched([60, 120]));
+}

@@ -10,6 +10,7 @@ use crate::app::DiscCraftApp;
 use craft_ui::dialog::{DialogHost, StackDialog};
 use craft_update::stack_dialogs::{CheckChoice, UpdateCheckDialog};
 use craft_update::updater::{Action, Status, Updater};
+use disccraft_project::version;
 use egui::Ui;
 
 /// DiscCraft as craft-update knows it: the repository its releases come from, the stem of their file names
@@ -28,15 +29,6 @@ pub const UPDATE_APP: craft_update::App = craft_update::App {
     )
 };
 
-/// The version releases are compared with: the release the published executables were built for (`v0.1.0-alpha.17`
-/// is 0.1.0-alpha.17), else the package version.
-pub(crate) fn running_version() -> String {
-    match crate::help::release_tag() {
-        Some(tag) => tag.trim().trim_start_matches(['v', 'V']).to_owned(),
-        None => env!("CARGO_PKG_VERSION").to_owned(),
-    }
-}
-
 /// The updater, its dialogs, and what was asked of them.
 pub(crate) struct Updates {
     updater: Updater,
@@ -53,7 +45,7 @@ pub(crate) struct Updates {
 impl Updates {
     /// The updater; it asks GitHub at start when `startup_check`, else only when the user checks.
     pub(crate) fn new(startup_check: bool) -> Self {
-        let mut updater = Updater::new(&UPDATE_APP, running_version()).with_translator(translate);
+        let mut updater = Updater::new(&UPDATE_APP, version::number()).with_translator(translate);
         if !startup_check {
             // What the last update came to (installed, or why not) shows at the first start after it even when this
             // start asks GitHub nothing.
@@ -174,7 +166,7 @@ fn sync_check_dialog(updates: &mut Updates) {
     if let Some(dialog) = updates.dialogs.get_mut::<UpdateCheckDialog>() {
         dialog.set_status(status);
     } else {
-        let mut dialog = UpdateCheckDialog::new(running_version());
+        let mut dialog = UpdateCheckDialog::new(version::number());
         dialog.set_status(status);
         let _ = updates.dialogs.open(dialog);
     }
@@ -182,15 +174,23 @@ fn sync_check_dialog(updates: &mut Updates) {
 
 #[cfg(test)]
 mod tests {
-    use super::{UPDATE_APP, Updates, result_window_open, running_version};
+    use super::{UPDATE_APP, Updates, result_window_open, version};
     use craft_update::updater::Status;
 
-    /// The releases' file names are found for every platform DiscCraft is published for, and nothing else.
+    /// The releases' file names are found for every platform DiscCraft is published for, and nothing else. (M6.1094: the
+    /// AppImage is there under two names. craft-update knows only the one with `linux`, also in the copies people have.)
     #[test]
     fn the_release_files_are_found_for_each_platform() {
         use craft_update::{Arch, Asset, Os, PackageKind, Platform, Release, pick_asset};
         let names = [
+            "disccraft-0.1.0-alpha.17-aarch64.AppImage",
+            "disccraft-0.1.0-alpha.17-aarch64.AppImage.zsync",
+            "disccraft-0.1.0-alpha.17-x86_64.AppImage",
+            "disccraft-0.1.0-alpha.17-x86_64.AppImage.zsync",
+            "disccraft-0.1.0-alpha.17-linux-aarch64.AppImage",
+            "disccraft-0.1.0-alpha.17-linux-aarch64.AppImage.zsync",
             "disccraft-0.1.0-alpha.17-linux-x86_64.AppImage",
+            "disccraft-0.1.0-alpha.17-linux-x86_64.AppImage.zsync",
             "disccraft-0.1.0-alpha.17-linux-x86_64.deb",
             "disccraft-0.1.0-alpha.17-linux-x86_64.flatpak",
             "disccraft-0.1.0-alpha.17-macos-universal.dmg",
@@ -230,6 +230,14 @@ mod tests {
             Some("disccraft-0.1.0-alpha.17-linux-x86_64.AppImage")
         );
         assert_eq!(
+            picked(Os::Linux, Arch::Arm64, PackageKind::AppImage),
+            Some("disccraft-0.1.0-alpha.17-linux-aarch64.AppImage")
+        );
+        assert_eq!(
+            picked(Os::Linux, Arch::X64, PackageKind::Deb),
+            Some("disccraft-0.1.0-alpha.17-linux-x86_64.deb")
+        );
+        assert_eq!(
             picked(Os::MacOs, Arch::Arm64, PackageKind::Dmg),
             Some("disccraft-0.1.0-alpha.17-macos-universal.dmg")
         );
@@ -240,7 +248,7 @@ mod tests {
     #[test]
     fn versions_compare_as_the_releases_are_numbered() {
         use craft_update::{is_newer, parse_version};
-        let running = parse_version(&running_version());
+        let running = parse_version(version::number());
         assert!(running.is_some());
         let alpha17 = parse_version("v0.1.0-alpha.17");
         let alpha18 = parse_version("v0.1.0-alpha.18");

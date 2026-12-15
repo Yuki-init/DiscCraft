@@ -29,20 +29,52 @@ pub(crate) fn as_shown(path: &Path, media: Arc<dyn MediaSource>) -> Arc<dyn Medi
         media,
         info,
         mirror,
-        made: Mutex::default(),
+        made: LastMade::default(),
     })
 }
 
-/// A reader's picture and the same one mirrored.
+/// A reader's picture and the one made of it.
 type Made = (Arc<VideoFrame>, Arc<VideoFrame>);
+
+/// The last two pictures made of a reader's: one that is asked for again (shown for several of a disc's frames) is the same
+/// one.
+#[derive(Default)]
+pub(crate) struct LastMade(Mutex<[Option<Made>; 2]>);
+
+impl LastMade {
+    /// The picture that `make` makes of `frame`.
+    pub(crate) fn of(
+        &self,
+        frame: Arc<VideoFrame>,
+        make: impl FnOnce(&VideoFrame) -> VideoFrame,
+    ) -> Arc<VideoFrame> {
+        let last = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = |last: &[Option<Made>; 2]| {
+            let mut last = last.iter().flatten();
+            let known = last.find(|(coded, _)| Arc::ptr_eq(coded, &frame));
+            known.map(|(_, made)| Arc::clone(made))
+        };
+        if let Some(made) = known(&last()) {
+            return made;
+        }
+        // Nothing is held meanwhile: the rows are shared out on the pool of threads, and one that waits for the others' may
+        // take up another conversion's picture of this video. It waited for itself (M6.1106).
+        let made = Arc::new(make(&frame));
+        let mut last = last();
+        last.swap(0, 1);
+        if let Some(slot) = last.first_mut() {
+            *slot = Some((frame, Arc::clone(&made)));
+        }
+        made
+    }
+}
 
 /// A source whose pictures are shown mirrored.
 struct Mirrored {
     media: Arc<dyn MediaSource>,
     info: MediaInfo,
     mirror: Mirror,
-    /// The last two pictures: one that is asked for again (shown for several of a disc's frames) is the same one.
-    made: Mutex<[Option<Made>; 2]>,
+    made: LastMade,
 }
 
 impl MediaSource for Mirrored {
@@ -52,24 +84,7 @@ impl MediaSource for Mirrored {
 
     fn video_frame(&self, request: FrameRequest) -> Result<Arc<VideoFrame>, MediaError> {
         let frame = self.media.video_frame(request)?;
-        let made = || self.made.lock().unwrap_or_else(PoisonError::into_inner);
-        let known = |made: &[Option<Made>; 2]| {
-            let mut made = made.iter().flatten();
-            let known = made.find(|(coded, _)| Arc::ptr_eq(coded, &frame));
-            known.map(|(_, mirrored)| Arc::clone(mirrored))
-        };
-        if let Some(mirrored) = known(&made()) {
-            return Ok(mirrored);
-        }
-        // Nothing is held meanwhile: the rows are shared out on the pool of threads, and one that waits for the others' may
-        // take up another conversion's picture of this video. It waited for itself (M6.1106).
-        let mirrored = Arc::new(mirrored(&frame, self.mirror));
-        let mut made = made();
-        made.swap(0, 1);
-        if let Some(slot) = made.first_mut() {
-            *slot = Some((frame, Arc::clone(&mirrored)));
-        }
-        Ok(mirrored)
+        Ok(self.made.of(frame, |frame| mirrored(frame, self.mirror)))
     }
 
     fn audio(
@@ -299,7 +314,7 @@ mod tests {
             info: info.clone(),
             media: Arc::new(Plain(info)),
             mirror: Mirror::Across,
-            made: Mutex::default(),
+            made: LastMade::default(),
         });
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build();
         let pool = Arc::new(pool.unwrap());

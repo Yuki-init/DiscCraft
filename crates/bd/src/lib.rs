@@ -10,6 +10,7 @@
     clippy::unreachable
 )]
 
+mod at_a_time;
 mod at_pictures;
 mod chapter_gops;
 mod clip;
@@ -17,9 +18,12 @@ mod clip_joins;
 mod hd;
 mod menus;
 mod nav;
+mod one_rate;
 mod over_room;
+mod own_times;
 mod pages;
 mod pieces;
+mod shown_again;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -193,11 +197,7 @@ pub fn transcode_now(
     }
     let titles = load_title_streams_for_hd(&wanted, cache_dir, progress)
         .map_err(|error| BdError::Prepare(error.to_string()))?;
-    for title in &titles {
-        let rates = hd::title_rates(&wanted, title, hd_budget.as_ref());
-        let _ = hd::hd_title(&wanted, title, cache_dir, rates, progress)?;
-    }
-    Ok(())
+    hd::encode_titles(&wanted, &titles, cache_dir, hd_budget.as_ref(), progress)
 }
 
 /// File ▸ Render ▸ Slideshow on a Blu-ray: transcodes the slideshows (`only`: one of them) into `cache_dir` as a
@@ -228,10 +228,7 @@ pub fn render_slideshows(
     let count = wanted.slideshows.len();
     let titles = load_title_streams_for_hd(&wanted, cache_dir, progress)
         .map_err(|error| BdError::Prepare(error.to_string()))?;
-    for title in &titles {
-        let rates = hd::title_rates(&wanted, title, hd_budget.as_ref());
-        let _ = hd::hd_title(&wanted, title, cache_dir, rates, progress)?;
-    }
+    hd::encode_titles(&wanted, &titles, cache_dir, hd_budget.as_ref(), progress)?;
     Ok(count)
 }
 
@@ -543,8 +540,9 @@ fn prepare_directories(out_dir: &Path) -> Result<Directories, BdError> {
     })
 }
 
+/// M6.1189: again while another program reads a file of the last build for a moment ([`disccraft_project::retried`]).
 fn remove_existing(path: &Path) -> Result<(), BdError> {
-    match std::fs::remove_dir_all(path) {
+    match disccraft_project::retried(path, || std::fs::remove_dir_all(path)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(io_error(path, error)),
@@ -1444,7 +1442,10 @@ fn build_menu_navs(project: &Project, start: u16) -> Result<Vec<MenuNav>, BdErro
             .iter()
             .map(|button| button.link.clone())
             .collect();
-        let motion = menu.is_motion().then(|| menu_motion(menu));
+        let motion = menu
+            .is_motion()
+            .then(|| menu_motion(project, menu))
+            .transpose()?;
         // Only a menu that is shown for a time (a timed still, or a motion menu that plays so many times) moves on
         // by itself.
         let timed = match motion {
@@ -1483,18 +1484,20 @@ fn build_menu_navs(project: &Project, start: u16) -> Result<Vec<MenuNav>, BdErro
     Ok(navs)
 }
 
-/// How a motion menu plays (Encore's ループ回数 and ループポイント, as on DVD): so many times then the end action, or
-/// forever (a count without an end action loops forever too). Once without an end action holds the last picture.
-fn menu_motion(menu: &Menu) -> MenuMotion {
-    let plays = match (menu.effective_loops(), menu.end_action == Link::NotSet) {
-        (MenuLoops::Once, _) => Some(1),
-        (MenuLoops::Times(times), false) => Some(times),
-        _ => None,
-    };
-    MenuMotion {
-        plays,
-        loop_mark: menu.effective_loop_point().is_some(),
-    }
+/// How a motion menu's playlist plays (Encore's ループ回数 and ループポイント, as on DVD): so many times then the end action,
+/// or forever (a count without an end action loops forever too). Once without an end action holds the last picture.
+/// M6.1180: a short loop is in it several times in a row, and it plays the fewer times.
+fn menu_motion(project: &Project, menu: &Menu) -> Result<MenuMotion, BdError> {
+    let clip = disccraft_dvd::clip_plays(project, menu)
+        .map_err(|error| BdError::Prepare(error.to_string()))?;
+    Ok(MenuMotion {
+        plays: match clip.loops {
+            MenuLoops::Once => Some(1),
+            MenuLoops::Times(times) => Some(times),
+            MenuLoops::Forever => None,
+        },
+        loop_mark: clip.from_mark || menu.effective_loop_point().is_some(),
+    })
 }
 
 /// How a chapter playlist plays its entries (`count` play items): in order, or (Encore's random / shuffle) that
@@ -1654,8 +1657,7 @@ const MOST_AT_ONCE: usize = 4;
 /// Runs `work` on every item, several at once (one for every eight cores, up to [`MOST_AT_ONCE`]: an encode uses
 /// cores of its own), and returns the results in the items' order (M6.381).
 fn side_by_side<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let workers = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZero::get)
+    let workers = disccraft_transcode::threads()
         .div_euclid(8)
         .clamp(1, MOST_AT_ONCE)
         .min(items.len());
@@ -1780,8 +1782,11 @@ fn add_total(output: &mut BuildOutput, size: u64) -> Result<(), BdError> {
     Ok(())
 }
 
+/// Writes `bytes` to `path`: M6.1189, again while another program reads the file there for a moment (the certificate
+/// folder's, which a build does not remove first).
 fn write_bytes(path: &Path, bytes: &[u8]) -> Result<u64, BdError> {
-    std::fs::write(path, bytes).map_err(|error| io_error(path, error))?;
+    disccraft_project::retried(path, || std::fs::write(path, bytes))
+        .map_err(|error| io_error(path, error))?;
     u64::try_from(bytes.len()).map_err(|_| invalid("file size overflow"))
 }
 
@@ -1823,6 +1828,33 @@ pub(crate) fn frame_rate(standard: VideoStandard) -> u8 {
 mod tests {
     use super::{frame_rate, invalid, u16_from_usize, video_format};
     use disccraft_project::VideoStandard;
+
+    /// M6.1189: the last build's BDMV folder, a file of which another program reads for a moment when the next build
+    /// starts, is removed once it lets go, and the certificate folder's `id.bdmv` read so is written. Before, the build
+    /// stopped: "used by another process".
+    #[cfg(windows)]
+    #[test]
+    fn the_last_builds_files_held_for_a_moment_are_replaced()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use disccraft_test_support::held::{hold, share};
+        use std::time::Duration;
+        let dir = disccraft_test_support::TempDir::new("bdmv-held")?;
+        let stream = dir.join("BDMV").join("STREAM");
+        std::fs::create_dir_all(&stream)?;
+        let clip = stream.join("00001.m2ts");
+        std::fs::write(&clip, b"last build")?;
+        let held = hold(&clip, share::READ_WRITE, Duration::from_millis(300))?;
+        let _ = super::prepare_directories(&dir)?;
+        assert!(!clip.exists() && stream.is_dir());
+        held.release();
+        let id = dir.join("CERTIFICATE").join("id.bdmv");
+        std::fs::write(&id, b"last build")?;
+        let held = hold(&id, share::READ, Duration::from_millis(300))?;
+        assert_eq!(super::write_bytes(&id, b"this build")?, 10);
+        assert_eq!(std::fs::read(&id)?, b"this build");
+        held.release();
+        Ok(())
+    }
 
     /// M6.528: a pop-up's Resume button closes the pop-up (Set_PopupOff) over the playing title, after its audio and
     /// subtitle choice; its other buttons keep the navigation's commands.

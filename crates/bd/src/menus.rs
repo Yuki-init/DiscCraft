@@ -138,8 +138,9 @@ pub(crate) fn write_menu_clip(
 }
 
 /// Write a motion menu clip (a video background, menu audio or motion buttons): one play of the menu with its
-/// audio, the IG display set at its start and again at its loop point (for a player that starts playing there),
-/// and a playlist with a mark at the loop point. The menu's movie object plays it again (`nav::MenuMotion`).
+/// audio (M6.1180: several of a short loop), the IG display set at its start and again at its loop point (for a player
+/// that starts playing there), and a playlist with a mark at the loop point. The menu's movie object plays it again
+/// (`nav::MenuMotion`).
 fn write_motion_menu_clip(
     project: &Project,
     menu_clip: &MenuClip<'_>,
@@ -218,7 +219,12 @@ fn write_motion_menu_clip(
             STILL_MODE_NONE
         },
         still_time: 0,
-        loop_mark: loop_mark(menu, loop_pts.map(clip::to_45k).transpose()?, in_time),
+        loop_mark: loop_mark(
+            menu,
+            motion.loop_start.is_some(),
+            loop_pts.map(clip::to_45k).transpose()?,
+            in_time,
+        ),
         uo_mask: menu_uo_mask(project, menu),
     };
     let playlist_bytes = write_menu_playlist(dirs, menu_clip.number, streams, &play)?;
@@ -226,7 +232,7 @@ fn write_motion_menu_clip(
     add_bytes(add_bytes(m2ts_bytes, clpi_bytes)?, playlist_bytes)
 }
 
-/// An HD Blu-ray disc's motion menu: one play as H.264 of the disc's HD format (each frame drawn at the HD size),
+/// An HD Blu-ray disc's motion menu: its plays as H.264 of the disc's HD format (each frame drawn at the HD size),
 /// laid out as the SD one: the IG display set at its start and again at the IDR picture at or before its loop point,
 /// its audio, and a playlist with a mark there.
 fn write_hd_motion_menu_clip(
@@ -351,7 +357,12 @@ fn write_hd_motion_menu_clip(
             STILL_MODE_NONE
         },
         still_time: 0,
-        loop_mark: loop_mark(menu, loop_90k.map(to_45k).transpose()?, in_time),
+        loop_mark: loop_mark(
+            menu,
+            motion.loop_start.is_some(),
+            loop_90k.map(to_45k).transpose()?,
+            in_time,
+        ),
         uo_mask: menu_uo_mask(project, menu),
     };
     let playlist_bytes = write_menu_playlist(dirs, menu_clip.number, streams, &play)?;
@@ -361,9 +372,10 @@ fn write_hd_motion_menu_clip(
 
 /// The playlist mark a motion menu's later plays start from (45 kHz): the picture found for its loop point, or with none
 /// after the first one the menu's start (M6.804: the menu's movie object goes to the second mark of every menu with a
-/// loop point, and a loop point in the first half second of a standard-definition menu left it without one).
-fn loop_mark(menu: &Menu, found: Option<u32>, start: u32) -> Option<u32> {
-    menu.effective_loop_point().map(|_| found.unwrap_or(start))
+/// loop point, and a loop point in the first half second of a standard-definition menu left it without one). M6.1180: also
+/// where those of a number of plays start that are in the clip several times in a row (`later`: it starts within it).
+fn loop_mark(menu: &Menu, later: bool, found: Option<u32>, start: u32) -> Option<u32> {
+    (later || menu.effective_loop_point().is_some()).then(|| found.unwrap_or(start))
 }
 
 /// Where a motion menu's later plays start (27 MHz), the picture at its loop point being at `target`: the GOP start

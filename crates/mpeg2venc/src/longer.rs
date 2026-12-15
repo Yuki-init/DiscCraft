@@ -219,3 +219,140 @@ pub fn without_last(gop: &[&[u8]], next_is_closed: bool) -> Option<Vec<(usize, V
     }
     Some(changed)
 }
+
+/// A picture of a group of pictures in which some are shown for longer ([`hold_within`]), with the headers before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupPicture {
+    /// Which picture of the group it is (decoding order), numbered anew; `None` for one that repeats another.
+    pub own: Option<usize>,
+    /// Its number in the order the group's are shown in.
+    pub number: u16,
+    /// Its bytes.
+    pub data: Vec<u8>,
+}
+
+/// M6.1190: the group of pictures `gop` (all of it, decoding order, each picture with the headers before it), in which the
+/// pictures of `holds` are shown for longer: (the place of one in the order a decoder shows them, from 0; how many frames
+/// more). Packets lost in the middle of a group leave its other pictures early on a disc, where one follows the other.
+///
+/// An I or P picture is repeated by P pictures of no motion (ISO/IEC 13818-2 7.6.6: exactly its samples), decoded before
+/// the next I or P picture: the B pictures between the two refer to the last of them, which has the same samples. A B
+/// picture, which no other refers to, is decoded again right after itself, without its user data (captions would be said
+/// twice). Every picture is numbered in the order a decoder shows them (`temporal_reference`; where an I or P picture was
+/// lost, the numbers did not say it), and the fields go on in turn: one put in is shown for two fields, from the one after
+/// the last field of the picture before it. `sequence` is a unit of the stream with a sequence header.
+///
+/// `None` when it cannot be done: the pictures are fields, an I or P picture held is the last one of the group (what is
+/// shown after it in the next group might refer to it: [`hold_end`] is for it), or more than 1024 would be numbered.
+#[must_use]
+pub fn hold_within(
+    gop: &[&[u8]],
+    sequence: &[u8],
+    holds: &[(usize, usize)],
+) -> Option<Vec<GroupPicture>> {
+    let found = all_headers(gop)?;
+    let stream = headers(sequence)?;
+    let extension = sequence.get(stream.sequence_extension?..)?;
+    let size = macroblocks(sequence.get(stream.sequence?..)?, extension)?;
+    // (Each picture of a progressive sequence is one frame shown once, unless it says otherwise.)
+    let is_progressive = extension.get(1)? & 0x08 != 0;
+    let shown = as_decoders_show(&found);
+    // How many frames more each picture (decoding order) is shown for, and the number each is shown as.
+    let mut more = vec![0_usize; found.len()];
+    for (at, count) in holds {
+        let slot = more.get_mut(*shown.get(*at)?)?;
+        *slot = slot.checked_add(*count)?;
+    }
+    let mut numbers = vec![0_u16; found.len()];
+    let mut next = 0_u16;
+    for at in &shown {
+        *numbers.get_mut(*at)? = next;
+        let held = u16::try_from(*more.get(*at)?).ok()?;
+        next = next.checked_add(1)?.checked_add(held)?;
+    }
+    if next > 0x400 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(gop.len().saturating_add(more.iter().sum()));
+    // The pictures that repeat an I or P picture, decoded before the next one.
+    let mut waiting: Vec<GroupPicture> = Vec::new();
+    for (at, (one, unit)) in found.iter().zip(gop).enumerate() {
+        if one.kind != TYPE_B {
+            out.append(&mut waiting);
+        }
+        let number = *numbers.get(at)?;
+        let mut data = unit.to_vec();
+        renumber(&mut data, one, number)?;
+        out.push(GroupPicture {
+            own: Some(at),
+            number,
+            data,
+        });
+        let top = next_starts_with_top(one) && !is_progressive;
+        let bare = (one.kind == TYPE_B)
+            .then(|| without_user_data(unit))
+            .flatten();
+        for after in 1..=*more.get(at)? {
+            let number = number.checked_add(u16::try_from(after).ok()?)?;
+            match &bare {
+                Some(bare) => {
+                    let (mut copy, found) = (bare.clone(), headers(bare)?);
+                    renumber(&mut copy, &found, number)?;
+                    set_flags(&mut copy, &found, (top, false))?;
+                    out.push(GroupPicture {
+                        own: None,
+                        number,
+                        data: copy,
+                    });
+                }
+                None if one.kind == TYPE_B => return None,
+                None => {
+                    let flags = (top, false, one.progressive_frame);
+                    waiting.push(GroupPicture {
+                        own: None,
+                        number,
+                        data: repeat_picture(number, one.vbv_delay, flags, size),
+                    });
+                }
+            }
+        }
+    }
+    waiting.is_empty().then_some(out)
+}
+
+/// The pictures of a group (`found`, decoding order) in the order a decoder shows them: a B picture as soon as it is decoded,
+/// an I or P picture when the next one is decoded (the last one: at the end). That is the order of their numbers, but where
+/// an I or P picture was lost: the B pictures that were to be shown before it are shown before the one decoded before them.
+fn as_decoders_show(found: &[Headers]) -> Vec<usize> {
+    let (mut order, mut waiting) = (Vec::with_capacity(found.len()), None);
+    for (at, one) in found.iter().enumerate() {
+        if one.kind == TYPE_B {
+            order.push(at);
+        } else {
+            order.extend(waiting.replace(at));
+        }
+    }
+    order.extend(waiting);
+    order
+}
+
+/// The picture in `unit` without the user data before it (captions), nor a sequence end after it.
+fn without_user_data(unit: &[u8]) -> Option<Vec<u8>> {
+    const USER_DATA: u8 = 0xB2;
+    const SEQUENCE_END: u8 = 0xB7;
+    let mut out = Vec::with_capacity(unit.len());
+    let (mut kept, mut at) = (0_usize, 0_usize);
+    while let Some((start, code)) = next_start_code(unit, at) {
+        let body = start.checked_add(4)?;
+        match code {
+            USER_DATA | SEQUENCE_END => {
+                out.extend_from_slice(unit.get(kept..start)?);
+                kept = next_start_code(unit, body).map_or(unit.len(), |(end, _)| end);
+                at = kept;
+            }
+            _ => at = body,
+        }
+    }
+    out.extend_from_slice(unit.get(kept..)?);
+    Some(out)
+}

@@ -85,9 +85,14 @@ pub(crate) struct Disc {
     pub(crate) playlists: Vec<(u32, Result<Outline, String>)>,
 }
 
+/// The `BDMV` folder a disc at `path` is read from ([`open_disc`]), which may be above `path` (M6.1132).
+pub(crate) fn bluray_folder(path: &str) -> Option<PathBuf> {
+    find_disc(path).ok().map(|(bdmv, _)| bdmv)
+}
+
 /// The disc at `path`: a drive (`F:`), a folder holding `BDMV`, the `BDMV` or `PLAYLIST` folder, or one `.mpls`
-/// file (then only that playlist).
-pub(crate) fn open_disc(path: &str) -> Result<Disc, String> {
+/// file (then only that playlist): its `BDMV` folder, and that file.
+fn find_disc(path: &str) -> Result<(PathBuf, Option<PathBuf>), String> {
     let trimmed = path.trim();
     let mut root = PathBuf::from(trimmed);
     // `F:` alone is the current folder on drive F; the disc is its root.
@@ -121,6 +126,12 @@ pub(crate) fn open_disc(path: &str) -> Result<Disc, String> {
                 )
             })?,
     };
+    Ok((bdmv, only))
+}
+
+/// The disc at `path` ([`find_disc`]) and its playlists.
+pub(crate) fn open_disc(path: &str) -> Result<Disc, String> {
+    let (bdmv, only) = find_disc(path)?;
     let files: Vec<PathBuf> = match only {
         Some(file) => vec![file],
         None => {

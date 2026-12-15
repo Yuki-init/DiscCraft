@@ -35,6 +35,31 @@ struct Tracked {
 static TRACKED: Mutex<Vec<Tracked>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
+/// The lock of the cache file `path` while it is made (M6.368, there for a Blu-ray's HD encodes; M6.1188, for every
+/// file made of sound too): titles made side by side may use the same clip, or the same cut of the same sound, whose
+/// making the second waits for and then finds made, instead of making it again at the same time. One lock a file, for
+/// as long as the process runs (a build names a few hundred).
+#[must_use]
+pub fn making(path: &Path) -> std::sync::Arc<Mutex<()>> {
+    type Locks = std::collections::HashMap<PathBuf, std::sync::Arc<Mutex<()>>>;
+    static MAKING: Mutex<Option<Locks>> = Mutex::new(None);
+    let mut locks = MAKING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::sync::Arc::clone(
+        locks
+            .get_or_insert_with(Locks::new)
+            .entry(path.to_path_buf())
+            .or_default(),
+    )
+}
+
+/// [`making`]'s `lock`, held (a job that panicked while holding it did not leave it unusable).
+pub(crate) fn alone(lock: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The path of the cache file `name` in `cache_dir`, noting its key for the builds that track that cache.
 #[must_use]
 pub fn file(cache_dir: &Path, name: &str) -> PathBuf {

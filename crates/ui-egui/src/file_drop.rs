@@ -172,10 +172,12 @@ impl DiscCraftApp {
     pub(crate) fn import_dropped(&mut self, files: &[PathBuf], mut left_out: Vec<PathBuf>) {
         let mut imported = 0usize;
         let mut last = None;
+        let mut words = Vec::new();
         for path in files {
-            if let Some(id) = self.import_asset_id(path) {
+            if let Some((id, said)) = self.import_asset(path) {
                 imported += 1;
                 last = Some(id);
+                words.extend(said);
             } else {
                 left_out.push(path.clone());
             }
@@ -200,6 +202,9 @@ impl DiscCraftApp {
                     .to_string_lossy()
             ),
         };
+        for said in words {
+            self.status = format!("{} / {said}", self.status);
+        }
     }
 }
 
@@ -398,5 +403,17 @@ Hello
         );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// M6.1133: what is imported may be opened in its default app too (**Edit Original**), and so may a disc label: the
+    /// platform crate's list has every kind.
+    #[test]
+    fn every_kind_that_is_imported_is_opened_in_other_apps() {
+        for extension in MEDIA_EXTENSIONS
+            .iter()
+            .chain(&["designcraft", "psd", "psb"])
+        {
+            assert!(disccraft_platform::opens_kind(extension), "{extension}");
+        }
     }
 }

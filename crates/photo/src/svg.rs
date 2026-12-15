@@ -2,8 +2,8 @@
 //! lines stay sharp on a menu background, a slide or a thumbnail instead of being scaled up from a small bitmap.
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{self, fontdb, roxmltree};
@@ -79,10 +79,10 @@ pub fn render_svg_fit(path: &Path, max_width: u32, max_height: u32) -> Result<Im
 /// What `draw` made of the drawing at `path` on a thread of its own. M6.998: elements nested as deep as [`MAX_DEPTH`] need
 /// more stack than a window's thread has (running out of it ends the program), and a reader that a damaged file leads to
 /// a panic is an error.
-fn on_its_own_stack(
+fn on_its_own_stack<T: Send>(
     path: &Path,
-    draw: impl FnOnce() -> Result<Image8, PhotoError> + Send,
-) -> Result<Image8, PhotoError> {
+    draw: impl FnOnce() -> Result<T, PhotoError> + Send,
+) -> Result<T, PhotoError> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("disccraft-svg".to_owned())
@@ -103,6 +103,34 @@ fn checked_size(path: &Path, width: u32, height: u32) -> Result<(u32, u32), Phot
 
 /// Parses an SVG file. Relative image links resolve next to the file; text uses the system fonts.
 fn load(path: &Path) -> Result<usvg::Tree, PhotoError> {
+    load_with(path, usvg::ImageHrefResolver::default())
+}
+
+/// M6.1132: the picture files the SVG file at `path` links to, which are read whenever it is drawn (none for another
+/// kind of file, and for one that cannot be drawn).
+#[must_use]
+pub fn linked_pictures(path: &Path) -> Vec<PathBuf> {
+    if !is_svg(path) {
+        return Vec::new();
+    }
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let found = Mutex::new(Vec::new());
+    // What the drawing asks for while it is parsed; nothing is opened.
+    let pictures = usvg::ImageHrefResolver {
+        resolve_string: Box::new(|link, _| {
+            if let Ok(mut found) = found.lock() {
+                found.push(folder.join(link));
+            }
+            None
+        }),
+        ..usvg::ImageHrefResolver::default()
+    };
+    let _ = on_its_own_stack(path, || load_with(path, pictures).map(|_| ()));
+    found.into_inner().unwrap_or_default()
+}
+
+/// [`load`], with the pictures a drawing links to opened by `pictures`.
+fn load_with(path: &Path, pictures: usvg::ImageHrefResolver<'_>) -> Result<usvg::Tree, PhotoError> {
     let display = path.display().to_string();
     let metadata = std::fs::metadata(path).map_err(|error| PhotoError::Io {
         path: display.clone(),
@@ -119,6 +147,7 @@ fn load(path: &Path) -> Result<usvg::Tree, PhotoError> {
     let options = usvg::Options {
         resources_dir: path.parent().map(Path::to_path_buf),
         fontdb: system_fonts(),
+        image_href_resolver: pictures,
         ..usvg::Options::default()
     };
     let failed = |error: &dyn std::fmt::Display| invalid(path, &error.to_string());
@@ -426,6 +455,38 @@ mod tests {
         assert!(render_svg_fit(&ok, 100_000, 100).is_err());
         assert!(is_svg(Path::new("logo.SVG")));
         assert!(!is_svg(Path::new("logo.png")));
+        Ok(())
+    }
+
+    /// M6.1132: the pictures a drawing links to are told without opening them, as they are found when it is drawn:
+    /// beside the file, above it, or anywhere.
+    #[test]
+    fn the_pictures_a_drawing_links_to_are_told() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new("photo-svg-links")?;
+        let anywhere = dir.join("elsewhere").join("c.png");
+        let path = dir.join("links.svg");
+        let body = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="40" height="30">
+            <filter id="f"><feImage href="d.png"/></filter>
+            <image href="a.png" width="9" height="9"/><image xlink:href="../b.png" width="9" height="9"/>
+            <image href="{}" width="9" height="9"/><image href="data:image/png;base64,AAAA" width="9" height="9"/>
+            <rect width="9" height="9" fill="#f00" filter="url(#f)"/></svg>"##,
+            anywhere.display()
+        );
+        std::fs::write(&path, body)?;
+        let mut found = super::linked_pictures(&path);
+        found.sort();
+        let folder = dir.path();
+        let mut wanted = vec![
+            folder.join("a.png"),
+            folder.join("../b.png"),
+            folder.join("d.png"),
+            anywhere,
+        ];
+        wanted.sort();
+        assert_eq!(found, wanted);
+        assert!(super::linked_pictures(&dir.join("a.png")).is_empty());
+        assert!(super::linked_pictures(&dir.join("missing.svg")).is_empty());
         Ok(())
     }
 

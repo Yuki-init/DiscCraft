@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use craft_media::ReadSeekSource;
-use craft_media::mpegts::{self, File};
+use craft_media::mpegts::File;
 
 /// The most indexes kept: the files of a few titles (an index is a table of a file's access units, some tens of
 /// megabytes for a file of many hours).
@@ -35,6 +35,8 @@ struct Made {
     joints: Arc<[usize]>,
     /// Whether pictures that a recording is cut at were left out.
     is_cut: bool,
+    /// Whether the file states when each picture is shown (a DVD's says it once a packet, which may hold several).
+    says_all: bool,
 }
 /// An index being made or made (`None`: not such a stream, or unreadable).
 type Slot = Arc<OnceLock<Option<Made>>>;
@@ -103,6 +105,13 @@ pub fn joints(path: &Path) -> Arc<[usize]> {
     made(path).map_or_else(|| Arc::from([]), |(_, made)| made.joints)
 }
 
+/// M6.1124: the units of the sound stream `stream` of the index of `path` at which the recordings after the first start.
+pub(crate) fn joints_beside(path: &Path, stream: usize) -> Vec<usize> {
+    made(path).map_or_else(Vec::new, |(source, made)| {
+        crate::ts_clock::joints_beside(&source, &made.as_clocked, stream, &made.joints)
+    })
+}
+
 /// M6.776: whether `path` is a transport stream (M6.783: or a program stream) of recordings joined end to end. Before,
 /// its pictures were shown in the order of their times, one recording's between another's: what was made of such a file
 /// is made again. The answer is remembered.
@@ -137,6 +146,25 @@ pub fn is_in_pieces(path: &Path) -> bool {
     pieces
 }
 
+/// M6.1124: whether the program stream `path` holds recordings joined end to end that were read by the times the file states,
+/// one's pictures between another's, as not all of its sounds could be taken out (DTS, or LPCM of 24 bits): what was made of
+/// it is made again. The answer is remembered.
+#[must_use]
+pub fn was_read_as_clocked(path: &Path) -> bool {
+    const FACT: &str = "read as clocked";
+    if !crate::ts_probe::looks_like_ps(path) {
+        return false;
+    }
+    if let Some(known) = crate::media_cache::fact(FACT, path) {
+        return known == "1";
+    }
+    let was = made(path).is_some_and(|(_, made)| {
+        made.says_all && !made.joints.is_empty() && !crate::ts_audio::were_all_taken_out(&made.file)
+    });
+    crate::media_cache::remember(FACT, path, if was { "1" } else { "0" });
+    was
+}
+
 /// M6.783: whether the index of `path` leaves out pictures at which a recording in it is cut.
 pub(crate) fn is_cut(path: &Path) -> bool {
     made(path).is_some_and(|(_, made)| made.is_cut)
@@ -149,11 +177,11 @@ fn made(path: &Path) -> Option<(ReadSeekSource<fs::File>, Made)> {
     let made = slot
         .get_or_init(|| {
             let _ = SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut file = mpegts::open(&source).ok()?;
+            let mut file = crate::programmes::index_of(path, &source)?;
             // (Where recordings are joined is looked up first: without its last pictures, one may overlap the next one
             // by too little to tell.)
             let mut joints = crate::ts_clock::recordings(&mut file);
-            crate::ts_clock::fill_in(&mut file, &joints);
+            let says_all = !crate::ts_clock::fill_in(&mut file, &joints);
             let is_cut = crate::cut_ends::take_out(path, &source, &mut file, &mut joints);
             let as_clocked = Arc::new(file);
             let (file, joints) = match crate::ts_clock::run_on(&source, &as_clocked, &joints) {
@@ -165,6 +193,7 @@ fn made(path: &Path) -> Option<(ReadSeekSource<fs::File>, Made)> {
                 file,
                 joints: joints.into(),
                 is_cut,
+                says_all,
             })
         })
         .clone()?;

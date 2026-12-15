@@ -7,6 +7,7 @@
 //! clause 7.4, and whatever else stands between), and a frame of silence of the same form ([`silent_frame`], V1.2.1
 //! clauses 5.3 to 5.5 and annex D).
 
+use super::pieces::Pieces;
 use super::{Ac3Frame, EsError};
 use std::ops::Range;
 
@@ -192,9 +193,7 @@ fn extension_len(data: &[u8]) -> Option<usize> {
 /// names: extension substreams are passed over by their size, and anything else up to the next sync word.
 #[derive(Debug, Default)]
 pub struct Cores {
-    bytes: Vec<u8>,
-    /// Where each of the pieces in `bytes` starts, and its time until a frame has it.
-    pieces: Vec<(usize, Option<i64>)>,
+    pieces: Pieces,
 }
 
 /// The most bytes waited with for the rest of a frame (an extension substream has at most 1 MiB).
@@ -206,31 +205,10 @@ impl Cores {
     pub fn take(&mut self, piece: &[u8], time: Option<i64>) -> Vec<(Option<i64>, Vec<u8>)> {
         // A frame of which only the start came, before a piece that starts with one, has lost its rest.
         let starts = piece.starts_with(&SYNC) || piece.starts_with(&EXTENSION_SYNC);
-        if starts || self.bytes.len() > MOST_HELD {
-            self.bytes.clear();
+        if starts || self.pieces.held() > MOST_HELD {
             self.pieces.clear();
         }
-        self.pieces.push((self.bytes.len(), time));
-        self.bytes.extend_from_slice(piece);
-        let (frames, used) = whole_cores(&self.bytes);
-        let mut out = Vec::with_capacity(frames.len());
-        for range in frames {
-            let before = self
-                .pieces
-                .partition_point(|(start, _)| *start <= range.start);
-            let its = before.checked_sub(1);
-            let its = its.and_then(|piece| self.pieces.get_mut(piece));
-            let time = its.and_then(|(_, time)| time.take());
-            out.push((time, self.bytes.get(range).unwrap_or_default().to_vec()));
-        }
-        // The pieces that go on behind what is done with.
-        let gone = self.pieces.partition_point(|(start, _)| *start <= used);
-        let _ = self.pieces.drain(..gone.saturating_sub(1));
-        for (start, _) in &mut self.pieces {
-            *start = start.saturating_sub(used);
-        }
-        let _ = self.bytes.drain(..used.min(self.bytes.len()));
-        out
+        self.pieces.take(piece, time, whole_cores)
     }
 }
 

@@ -35,11 +35,15 @@ mod reduced;
 mod still;
 mod svg;
 pub mod taps;
+mod wide_colours;
 mod write;
 
 pub use reduced::{LARGE_PICTURE, ReducedPicture, reduced_picture, small_picture};
-pub use still::{OwnStill, Turn, is_flat_picture, is_turned_png, own_still};
-pub use svg::{is_svg, render_svg_fill, render_svg_fit};
+pub use still::{
+    OwnStill, Turn, is_flat_picture, is_heif_of_other_light, is_turned_png, own_still,
+};
+pub use svg::{is_svg, linked_pictures, render_svg_fill, render_svg_fit};
+pub use wide_colours::{WideColours, brighter_light};
 pub use write::{
     MaskedGroup, PsdAdditions, PsdAntialias, PsdButtonAddition, PsdCaps, PsdCharStyle, PsdLayer,
     PsdScript, PsdShadow, PsdText, PsdTextAlign, SetPlace, page_group_name, write_layered_psd,
@@ -818,7 +822,7 @@ fn load_shared(path: &Path) -> Result<std::sync::Arc<doc_cache::Loaded>, PhotoEr
             std::thread::sleep(delay);
         }
         let imported = photocraft_io::import(name, &bytes);
-        note_read(started.elapsed());
+        note_read(path, started.elapsed());
         let imported = imported.map_err(|error| PhotoError::Io {
             path: path.display().to_string(),
             message: error.to_string(),
@@ -919,10 +923,10 @@ fn ahead() -> std::sync::MutexGuard<'static, Ahead> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// M6.694: starts reading the document at `path` on a thread of its own, unless it is read (and the file is as it
-/// was) or being read: PhotoCraft's reader takes seconds on a busy machine (photocraft#19880), and the window should
-/// not wait for it. What is read is kept as [`load_image`] and the others keep it (M6.693). [`MOST_READERS`] are read at
-/// once, the others in the order they were asked for.
+/// M6.694: starts reading the document at `path` on a thread of its own, unless it is read (and the file is as it was)
+/// or being read: a large PSD takes PhotoCraft's reader seconds on a busy machine (photocraft#19880), and the window
+/// should not wait for it. What is read is kept as [`load_image`] and the others keep it (M6.693). [`MOST_READERS`] are
+/// read at once, the others in the order they were asked for.
 pub fn prefetch(path: &Path) {
     if doc_cache::is_ready(path) {
         return;
@@ -1052,6 +1056,21 @@ pub fn slow_reads_for_tests(mark: &str, delay: std::time::Duration) {
     }
 }
 
+/// M6.1192, for tests: how many layered documents whose path has `mark` in it PhotoCraft has read since a test first
+/// asked for `mark` (that first ask starts the count and says 0). The reads of the other tests running beside, which
+/// [`document_reads`] counts too, are not counted.
+#[doc(hidden)]
+pub fn reads_for_tests(mark: &str) -> u64 {
+    let mut counts = test_read_counts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, count)) = counts.iter().find(|(known, _)| known == mark) {
+        return *count;
+    }
+    counts.push((mark.to_owned(), 0));
+    0
+}
+
 /// M6.775, for tests: the documents read whose path has `mark` in it are let go, as when others took their place.
 #[doc(hidden)]
 pub fn let_go_for_tests(mark: &str) {
@@ -1068,17 +1087,34 @@ fn load_document(path: &Path) -> Result<(Document, Rect), PhotoError> {
 static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static READ_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn note_read(took: std::time::Duration) {
+/// The reads the tests count, by a mark in the path ([`reads_for_tests`]).
+fn test_read_counts() -> &'static std::sync::Mutex<Vec<(String, u64)>> {
+    static COUNTS: std::sync::OnceLock<std::sync::Mutex<Vec<(String, u64)>>> =
+        std::sync::OnceLock::new();
+    COUNTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn note_read(path: &Path, took: std::time::Duration) {
     use std::sync::atomic::Ordering;
     READS.fetch_add(1, Ordering::Relaxed);
     READ_NANOS.fetch_add(
         u64::try_from(took.as_nanos()).unwrap_or(u64::MAX),
         Ordering::Relaxed,
     );
+    let text = path.to_string_lossy();
+    let mut counts = test_read_counts()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (mark, count) in counts.iter_mut() {
+        if text.contains(mark.as_str()) {
+            *count = count.saturating_add(1);
+        }
+    }
 }
 
 /// M6.693: how many layered documents PhotoCraft has read (parsed) in this process so far, and the time they took
-/// (each read starts some 30 threads of PhotoCraft's: seconds on a busy machine).
+/// (a large PSD's read takes seconds on a busy machine). All the threads' reads: a test counts its own files' with
+/// [`reads_for_tests`].
 pub fn document_reads() -> (u64, std::time::Duration) {
     use std::sync::atomic::Ordering;
     (
@@ -2078,14 +2114,32 @@ mod tests {
             assert!(started.elapsed().as_secs() < 30, "the read ends");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let (reads, _) = super::document_reads();
+        // M6.1192: this test's own reads, not the process's (the other tests read beside it: 26 for 24 once).
+        let mark = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let reads = super::reads_for_tests(&mark);
+        // Another test reading a document beside this one (here on a thread of its own) is not counted.
+        let beside = disccraft_test_support::TempDir::new("photo-read-beside").unwrap();
+        let other = beside.join("Other.psd");
+        let layer = super::PsdLayer::Raster {
+            name: "Back".to_owned(),
+            rgba: vec![100_u8; 8 * 8 * 4],
+            visible: true,
+        };
+        super::write_layered_psd(&other, 8, 8, &[layer]).unwrap();
+        let read_beside = std::thread::spawn(move || load_image(&other).is_ok());
+        assert!(read_beside.join().unwrap(), "the other document is read");
         let again = {
             let _no_wait = super::NoWait::begin(true);
             load_image(&path)
         };
         assert!(again.is_ok(), "read once done: {again:?}");
         assert_eq!(super::misses(), misses + 1, "no miss once read");
-        assert_eq!(super::document_reads().0, reads, "and not read again");
+        assert_eq!(super::reads_for_tests(&mark), reads, "and not read again");
         // A command's reads wait again inside the window's pass.
         let _no_wait = super::NoWait::begin(true);
         {

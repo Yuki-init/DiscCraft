@@ -14,7 +14,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Build",
         menu: &["File"],
         shortcut: None,
-        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "audioLanguage"?: "ja"}"#,
+        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (false: the transcodes of a saved project are kept beside the output, not beside the project), "audioLanguage"?: "ja"}"#,
         enabled: always_enabled,
         run: run_build,
         journal: false,
@@ -24,7 +24,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Transcode Now",
         menu: &["File", "Transcode"],
         shortcut: None,
-        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "asset"?: id (only the timelines that use that asset; without it, the whole project)}"#,
+        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (as build.start's), "asset"?: id (only the timelines that use that asset; without it, the whole project)}"#,
         enabled: always_enabled,
         run: run_transcode,
         journal: false,
@@ -34,7 +34,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Revert to Original",
         menu: &["File", "Transcode"],
         shortcut: None,
-        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "asset": id} → {"removed": the number of files removed}"#,
+        params: r#"{"output": "folder" | "iso" | "ddp" (DVD only), "path": string, "cache"?: string, "projectCache"?: bool (as build.start's), "asset": id} → {"removed": the number of files removed}"#,
         enabled: always_enabled,
         run: run_revert,
         journal: false,
@@ -44,7 +44,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Asset Transcode Status",
         menu: &["Assets"],
         shortcut: None,
-        params: r#"{"output"?: "folder" | "iso" | "ddp", "path"?: string}"#,
+        params: r#"{"output"?: "folder" | "iso" | "ddp", "path"?: string, "projectCache"?: bool (as build.start's)}"#,
         enabled: always_enabled,
         run: run_transcode_status,
         journal: false,
@@ -64,7 +64,7 @@ fn run_transcode_status(session: &mut Session, params: &Value) -> CommandResult 
                 path: PathBuf::from(path),
                 cache: None,
                 audio_language: None,
-                project_cache: project_cache(session),
+                project_cache: project_cache(session, params)?,
             }))
             .filter(|dir| dir.is_dir())
         }
@@ -155,12 +155,16 @@ fn status_name(status: TranscodeStatus) -> &'static str {
 }
 
 /// M6.633: the cache of the session's project when it is saved (beside its file), for the build's transcodes; `None`
-/// for a project not saved yet (its cache is beside the output).
-fn project_cache(session: &Session) -> Option<PathBuf> {
-    session
+/// for a project not saved yet (its cache is beside the output), and with `"projectCache": false` (M6.1132: an agent
+/// that may not write beside the project).
+fn project_cache(session: &Session, params: &Value) -> Result<Option<PathBuf>, String> {
+    if crate::params::opt_bool(params, "projectCache")? == Some(false) {
+        return Ok(None);
+    }
+    Ok(session
         .path
         .as_deref()
-        .map(|file| disccraft_build::project_cache_dir(file, session.project.settings.kind))
+        .map(|file| disccraft_build::project_cache_dir(file, session.project.settings.kind)))
 }
 
 /// The build a transcode command speaks of: where it writes, and so where its cache is.
@@ -175,7 +179,7 @@ fn transcode_options(session: &Session, params: &Value) -> Result<BuildOptions, 
         audio_language: opt_str(params, "audioLanguage")?
             .filter(|code| !code.trim().is_empty())
             .or_else(system_language),
-        project_cache: project_cache(session),
+        project_cache: project_cache(session, params)?,
     })
 }
 
@@ -215,7 +219,7 @@ fn run_build(session: &mut Session, params: &Value) -> CommandResult {
         path,
         cache,
         audio_language,
-        project_cache: project_cache(session),
+        project_cache: project_cache(session, params)?,
     };
 
     let report = disccraft_build::build(&session.project, &options)?;
@@ -257,7 +261,28 @@ fn run_build(session: &mut Session, params: &Value) -> CommandResult {
                 .as_ref()
                 .map_or(Value::Null, layer_break_json),
         ),
+        (
+            "leftOff",
+            Value::Array(report.left_off.iter().map(left_off_json).collect()),
+        ),
     ]))
+}
+
+/// M6.1143: an item a build leaves off the disc, as nothing leads to it and it would stop the build.
+pub(super) fn left_off_json(left: &disccraft_build::LeftOff) -> Value {
+    use disccraft_build::StopItem;
+    let (kind, id) = match left.item {
+        StopItem::Timeline(id) => ("timeline", id.0),
+        StopItem::Slideshow(id) => ("slideshow", id),
+        StopItem::Menu(id) => ("menu", id.0),
+        StopItem::Asset(id) => ("asset", id.0),
+        StopItem::Disc => ("disc", 0),
+    };
+    object(&[
+        ("kind", Value::from(kind)),
+        ("id", Value::from(id)),
+        ("name", Value::from(left.name.clone())),
+    ])
 }
 
 /// The layer break as read back from the image: the sectors, the mode, where it is and whether it is where asked.
@@ -384,7 +409,7 @@ mod tests {
                 .is_file()
         );
         assert_eq!(
-            super::project_cache(&session),
+            super::project_cache(&session, &Value::Null)?,
             Some(dir.join("later").join("Journey.cache").join("DVD"))
         );
         Ok(())
@@ -427,7 +452,7 @@ mod tests {
             &json!({ "output": "iso", "path": unsaved.join("disc.iso") }),
         )?;
         assert!(names(&unsaved)?.contains(&"disc.iso".to_string()));
-        assert_eq!(super::project_cache(&session), None);
+        assert_eq!(super::project_cache(&session, &Value::Null)?, None);
 
         session.execute("file.saveAs", &json!({ "path": dir.join("Trip.dcproj") }))?;
         let out = dir.join("out");
@@ -438,7 +463,7 @@ mod tests {
         assert_eq!(names(&out)?, ["disc.iso"]);
         // The cache the build used (empty here: this video needs no transcode).
         assert_eq!(
-            super::project_cache(&session),
+            super::project_cache(&session, &Value::Null)?,
             Some(dir.join("Trip.cache").join("DVD"))
         );
         // The status the Project panel shows reads the same cache.

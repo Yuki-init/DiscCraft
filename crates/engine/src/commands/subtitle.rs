@@ -13,8 +13,8 @@ use disccraft_menu::subtitle_file::{
     ImageScriptCue, read_image_script, read_subtitles, track_cues, write_srt, write_text_script,
 };
 use disccraft_project::{
-    Asset, AssetId, AssetKind, CueImage, ImageCueColors, MAX_SUBTITLE_CUES, SubtitleCue,
-    SubtitleTrack, Tick, TimelineId,
+    Asset, AssetId, AssetKind, CueImage, DiscSettings, ImageCueColors, MAX_SUBTITLE_CUES,
+    SubtitleCue, SubtitleTrack, Tick, TimelineId,
 };
 use serde_json::{Value, json};
 
@@ -542,9 +542,9 @@ fn colors_json(colors: ImageCueColors) -> Value {
 }
 
 /// The subtitles of the image script `params` names (`"fab"`: a FAB image script, whose pictures are in
-/// `"folder"`, else beside it).
-fn image_script_cues(
-    session: &Session,
+/// `"folder"`, else beside it). (M6.1132: `disccraft-cli mcp` looks at where the pictures are first.)
+pub(crate) fn image_script_cues(
+    settings: &DiscSettings,
     params: &Value,
 ) -> Result<(String, Vec<ImageScriptCue>), String> {
     let path = req_str(params, "path")?;
@@ -559,7 +559,7 @@ fn image_script_cues(
         Path::new(&path),
         fab,
         folder.as_deref().map(Path::new),
-        &session.project.settings,
+        settings,
     )
     .map_err(|error| error.to_string())?;
     if cues.is_empty() {
@@ -582,7 +582,7 @@ fn guessed_colors(cues: &[ImageScriptCue]) -> Result<ImageCueColors, String> {
 /// `{"cues": count, "first": the first picture, "missing": [pictures not found, the first 20], "missingCount": n,
 /// "colors": the colours guessed from the first picture found}`.
 fn run_read_image_script(session: &mut Session, params: &Value) -> CommandResult {
-    let (_, cues) = image_script_cues(session, params)?;
+    let (_, cues) = image_script_cues(&session.project.settings, params)?;
     let missing: Vec<String> = cues
         .iter()
         .filter(|cue| !cue.picture.is_file())
@@ -606,7 +606,7 @@ fn run_read_image_script(session: &mut Session, params: &Value) -> CommandResult
 /// picture must be found. `"offset"` (Encore's Relative) moves every subtitle; those that then end before zero are
 /// left out. `{"asset": id, "cues": count, "colors": {...}}`.
 fn run_import_image_script(session: &mut Session, params: &Value) -> CommandResult {
-    let (path, cues) = image_script_cues(session, params)?;
+    let (path, cues) = image_script_cues(&session.project.settings, params)?;
     if let Some(missing) = cues.iter().find(|cue| !cue.picture.is_file()) {
         return Err(format!("picture not found: {}", missing.picture.display()));
     }

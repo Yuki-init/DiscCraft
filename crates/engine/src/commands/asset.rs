@@ -14,7 +14,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Import Asset",
         menu: &["Assets"],
         shortcut: None,
-        params: r#"{"path": string}"#,
+        params: r#"{"path": string} → {"asset": id, "programs"?: [{"name", "count"}] (a transport stream of several programs: the one with the largest picture is used)}"#,
         enabled: always_enabled,
         run: run_import,
         journal: true,
@@ -344,13 +344,24 @@ const THUMBNAIL_EDGE: u32 = 128;
 const THUMBNAIL_BLOB: &str = "thumb";
 /// The same of a video whose pictures are shown mirrored (M6.959: they were remembered as they are coded).
 const MIRRORED_THUMBNAIL_BLOB: &str = "thumbm";
+/// Those two of a video of HDR or wide colours (M6.1096: they were remembered in an ordinary video's).
+const WIDE_THUMBNAIL_BLOBS: [&str; 2] = ["thumbw", "thumbmw"];
+/// Those of an HDR film of more light than most (M6.1123: its brightest parts were white).
+const BRIGHT_THUMBNAIL_BLOBS: [&str; 2] = ["thumbb", "thumbmb"];
 
 /// The name the thumbnail of the video at `path` is remembered under.
 fn thumbnail_kind(path: &Path) -> &'static str {
-    if disccraft_transcode::is_mirrored(path) {
-        MIRRORED_THUMBNAIL_BLOB
+    let [upright, mirrored] = if disccraft_transcode::is_bright_film(path) {
+        BRIGHT_THUMBNAIL_BLOBS
+    } else if disccraft_transcode::has_wide_colours(path) {
+        WIDE_THUMBNAIL_BLOBS
     } else {
-        THUMBNAIL_BLOB
+        [THUMBNAIL_BLOB, MIRRORED_THUMBNAIL_BLOB]
+    };
+    if disccraft_transcode::is_mirrored(path) {
+        mirrored
+    } else {
+        upright
     }
 }
 
@@ -480,8 +491,11 @@ fn run_thumbnail(session: &mut Session, params: &Value) -> CommandResult {
     }
     if video {
         // Made once and remembered between runs (a long file takes seconds to open). A failure is remembered
-        // too, but only as this build's: a newer build's decoder may read the file, so it tries again.
-        if let Some(blob) = disccraft_transcode::cached_blob(thumbnail_kind(path), path) {
+        // too, but only as this build's: a newer build's decoder may read the file, so it tries again. (M6.1096: one whose
+        // colours are not known yet is opened first, on a thread of its own.)
+        let known = wait(params) || disccraft_transcode::colours_known(path);
+        let kept = || disccraft_transcode::cached_blob(thumbnail_kind(path), path);
+        if let Some(blob) = known.then(kept).flatten() {
             if let Some(thumbnail) = thumbnail_from_blob(id, &blob) {
                 return Ok(thumbnail);
             }
@@ -673,7 +687,27 @@ fn run_import(session: &mut Session, params: &Value) -> CommandResult {
     crate::undecoded::refuse_file(file_path)?;
 
     let id = add_file(session, file_path)?;
-    Ok(object(&[("asset", Value::from(id.0))]))
+    let mut answer = vec![("asset", Value::from(id.0))];
+    answer.extend(programs([file_path]));
+    Ok(object(&answer))
+}
+
+/// M6.1151: the field of a command's answer that names the transport streams of several programmes among the `files` it
+/// imported, each with how many it holds (DiscCraft uses the one with the largest picture); `None` when there are none.
+pub(super) fn programs<'a>(
+    files: impl IntoIterator<Item = &'a Path>,
+) -> Option<(&'static str, Value)> {
+    let told = |file: &Path| {
+        let found = disccraft_transcode::programmes(file)?;
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let count = found.others.saturating_add(1);
+        Some(object(&[
+            ("name", Value::from(name.as_ref())),
+            ("count", Value::from(count)),
+        ]))
+    };
+    let told: Vec<Value> = files.into_iter().filter_map(told).collect();
+    (!told.is_empty()).then_some(("programs", Value::Array(told)))
 }
 
 /// Whether the file at `path` is in a container made for video and holds sound alone (M6.1044).

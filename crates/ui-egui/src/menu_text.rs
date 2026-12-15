@@ -375,7 +375,7 @@ impl DiscCraftApp {
     }
 
     /// The frame rectangle of each text of `menu` (the dragged text where it is being dragged to).
-    fn text_rects(&self, menu: &Menu) -> Vec<Rect> {
+    pub(crate) fn text_rects(&self, menu: &Menu) -> Vec<Rect> {
         menu.texts
             .iter()
             .enumerate()
@@ -973,7 +973,7 @@ impl DiscCraftApp {
                     ),
                 ];
                 for (glyph, on, key, hint) in toggles {
-                    if ui.toggle(on, glyph).tip(hint).clicked() {
+                    if glyph_toggle(ui, on, glyph, hint).clicked() {
                         change = Some(json!({ key: !on }));
                     }
                 }
@@ -984,7 +984,7 @@ impl DiscCraftApp {
                     ("Tt", TextCaps::Small, tl!("Small caps")),
                 ] {
                     let on = format.caps == caps;
-                    if ui.toggle(on, glyph).tip(hint).clicked() {
+                    if glyph_toggle(ui, on, glyph, hint).clicked() {
                         let next = if on { TextCaps::Normal } else { caps };
                         change = Some(json!({ "caps": next.as_str() }));
                     }
@@ -996,7 +996,7 @@ impl DiscCraftApp {
                     ("T₂", TextScript::Subscript, tl!("Subscript")),
                 ] {
                     let on = format.script == script;
-                    if ui.toggle(on, glyph).tip(hint).clicked() {
+                    if glyph_toggle(ui, on, glyph, hint).clicked() {
                         let next = if on { TextScript::Normal } else { script };
                         change = Some(json!({ "script": next.as_str() }));
                     }
@@ -1013,7 +1013,7 @@ impl DiscCraftApp {
                     ("⇥", TextAlign::Right, tl!("Align right")),
                     ("≡", TextAlign::Justify, tl!("Justify last left")),
                 ] {
-                    if ui.toggle(format.align == align, glyph).tip(hint).clicked()
+                    if glyph_toggle(ui, format.align == align, glyph, hint).clicked()
                         && format.align != align
                     {
                         change = Some(json!({ "align": align.as_str() }));
@@ -1078,7 +1078,7 @@ impl DiscCraftApp {
             {
                 change = Some(picked((pitch > 0).then_some(pitch)));
             }
-            let _ = crate::widgets::menu_button(ui, "▾", |ui| {
+            crate::widgets::symbol_menu(ui, "▾", tl!("Leading"), |ui| {
                 if ui.menu_check(format.line_pitch.is_none(), auto).clicked() {
                     change = Some(picked(None));
                 }
@@ -1335,7 +1335,8 @@ impl DiscCraftApp {
             egui::Sense::hover()
         };
         let (rect, response) = ui.allocate_exact_size(TOOL_BUTTON, sense);
-        let response = response.tip(crate::actions::Action::EditMenuInPhotoCraft.label());
+        let name = crate::actions::Action::EditMenuInPhotoCraft.label();
+        let response = response.named(name, (enabled, false)).tip(name);
         let visuals = ui.style().interact(&response);
         if enabled && response.hovered() {
             ui.painter().rect(
@@ -1412,7 +1413,9 @@ impl DiscCraftApp {
     pub(crate) fn tool_buttons(&mut self, ui: &mut Ui) {
         for (tool, key) in Tool::ALL {
             let (rect, response) = ui.allocate_exact_size(TOOL_BUTTON, egui::Sense::click());
-            let response = response.tip(format!("{} ({})", tool.label(), key.name()));
+            let response = response
+                .named(tool.label(), (true, self.tool == tool))
+                .tip(format!("{} ({})", tool.label(), key.name()));
             if response.clicked() {
                 self.tool = tool;
             }
@@ -1440,12 +1443,17 @@ impl DiscCraftApp {
         ui.divider();
         self.edit_in_photocraft_button(ui);
         // プレビュー（ビルド結果をモニターで開く）: Craft の共通の再生のアイコン。
-        let response = crate::icons::icon_button(ui, crate::icons::Icon::Play, false)
-            .tip(crate::actions::Action::Preview.label());
-        if response.clicked() {
+        let name = crate::actions::Action::Preview.label();
+        if crate::icons::icon_button(ui, crate::icons::Icon::Play, name, false).clicked() {
             self.run_action(ui, crate::actions::Action::Preview);
         }
     }
+}
+
+/// A toggle of the character rows: a letter or a symbol (**B**, T², ⇤), with `name` as its tip and accessible name.
+fn glyph_toggle(ui: &mut Ui, on: bool, glyph: &str, name: &str) -> egui::Response {
+    let enabled = ui.is_enabled();
+    ui.toggle(on, glyph).named(name, (enabled, on)).tip(name)
 }
 
 /// The font style list under the font (Encore's second font list: R, B, ...). Lists the family's styles when it

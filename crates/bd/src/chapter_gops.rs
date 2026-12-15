@@ -60,6 +60,7 @@ impl<'a> Piece<'a> {
 }
 
 /// How a clip of a title was encoded: what it takes to encode some of its pictures again.
+#[derive(Clone)]
 pub(crate) struct Encode {
     /// The clip's file.
     pub(crate) source: PathBuf,
@@ -280,6 +281,7 @@ pub(crate) fn pictures_again(
     let pictures = disccraft_dvd::Encoded {
         from: Tick(encode.from.0.checked_add(from.0).ok_or_else(out_of_range)?),
         frames: u32::try_from(range.end.saturating_sub(range.start)).map_err(|_| out_of_range())?,
+        held: false,
     };
     let (es, index, scan) = cached_paths(
         title.cache_dir,

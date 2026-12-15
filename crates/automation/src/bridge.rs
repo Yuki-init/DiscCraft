@@ -11,9 +11,13 @@ use crate::mcp::{command_list, roots_instructions, success};
 use crate::roots::PathGuard;
 use craft_automation::client::{ConnectError, ControlClient};
 use craft_mcp_server::{Effect, Info, Server, Tools, object, text_result, tool};
+use disccraft_engine::files::OpenProject;
+use disccraft_project::Project;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::rc::Rc;
 
 /// The environment variable that holds the application's session token (as the application reads it).
 pub const TOKEN_VAR: &str = "DISCCRAFT_CONTROL_TOKEN";
@@ -25,12 +29,14 @@ const INSTRUCTIONS: &str = "DiscCraft is a disc authoring project editor, and th
 const MAX_LINE: usize = 16 << 20;
 
 /// Who the server says it is.
-const INFO: Info = Info {
-    name: "disccraft",
-    title: "DiscCraft",
-    version: env!("CARGO_PKG_VERSION"),
-    max_line: MAX_LINE,
-};
+fn info() -> Info {
+    Info {
+        name: "disccraft",
+        title: "DiscCraft",
+        version: disccraft_project::version::text(),
+        max_line: MAX_LINE,
+    }
+}
 
 /// A connection to the running application's control channel.
 pub struct Bridge {
@@ -114,7 +120,7 @@ impl McpBridgeServer {
     #[must_use]
     pub fn new(bridge: Bridge, guard: PathGuard) -> Self {
         Self {
-            server: Server::new(INFO, BridgeTools { bridge, guard }),
+            server: Server::new(info(), BridgeTools { bridge, guard }),
         }
     }
 
@@ -166,14 +172,9 @@ impl Tools for BridgeTools {
                 };
                 let params = args.get("params").cloned().unwrap_or(Value::Null);
                 let Self { bridge, guard } = self;
-                // The window's project file, from its status, when a check needs it.
-                let mut project = || {
-                    bridge.call("status", &json!({})).map(|status| {
-                        status
-                            .get("project")
-                            .and_then(Value::as_str)
-                            .map(std::path::PathBuf::from)
-                    })
+                let mut project = WindowProject {
+                    bridge: &mut *bridge,
+                    status: None,
                 };
                 let params = match guard.check(command, &params, &mut project) {
                     Ok(params) => params,
@@ -194,6 +195,49 @@ impl Tools for BridgeTools {
             },
             _ => text_result(format!("unknown tool: {name}"), true),
         }
+    }
+}
+
+/// The project in the window, asked for over the control channel when a check needs it.
+struct WindowProject<'a> {
+    bridge: &'a mut Bridge,
+    /// The window's answer to `status`, once asked for.
+    status: Option<Value>,
+}
+
+impl WindowProject<'_> {
+    /// The path the window's status has at `key`.
+    fn path(&mut self, key: &str) -> Result<Option<PathBuf>, String> {
+        let status = match self.status.take() {
+            Some(status) => status,
+            None => self.bridge.call("status", &json!({}))?,
+        };
+        let path = status.get(key).and_then(Value::as_str).map(PathBuf::from);
+        self.status = Some(status);
+        Ok(path)
+    }
+}
+
+impl OpenProject for WindowProject<'_> {
+    fn file(&mut self) -> Result<Option<PathBuf>, String> {
+        self.path("project")
+    }
+
+    fn unsaved_cache(&mut self) -> Result<Option<PathBuf>, String> {
+        self.path("cache")
+    }
+
+    fn project(&mut self) -> Result<Rc<Project>, String> {
+        let project = self
+            .bridge
+            .call("command", &json!({ "command": "project.inspect" }))?;
+        serde_json::from_value(project)
+            .map(Rc::new)
+            .map_err(|error| {
+                format!(
+                    "the window's project could not be read, to check the files it uses: {error}"
+                )
+            })
     }
 }
 

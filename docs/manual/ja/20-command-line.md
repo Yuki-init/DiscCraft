@@ -22,8 +22,9 @@ disccraft-cli build <project.dcproj> --iso <file> [--cache <dir>] [--audio-langu
 disccraft-cli build <project.dcproj> --ddp <dir>
 disccraft-cli build-from <ディスクのフォルダー | .iso> --iso <file> | --out <dir> | --ddp <dir> [--name <名前>]
 disccraft-cli bd-chapters <D: | ディスクのフォルダー | .mpls> [--playlist 1 | --all] [--json | --ogm]
-disccraft-cli check-disc <ディスクのフォルダー | .iso | DDP のフォルダー> [--json]
+disccraft-cli check-disc <ディスクのフォルダー | .iso | DDP のフォルダー> [--streams] [--json]
 disccraft-cli disc-info [--recorder E:]
+disccraft-cli --version
 ```
 
 - `commands` はエンジンのコマンドの一覧（ID、表示名、メニューの場所、ショートカット、パラメータ）。`--json` で JSON。
@@ -39,7 +40,8 @@ disccraft-cli disc-info [--recorder E:]
   `--cache` で変換した素材の置き場所を、
   `--audio-language` で言語の付いていない音声の言語（ISO 639-1）を指定する。書き込み先のドライブの空きが、ディスクと変換の分より
   少ないときは、始める前に標準エラー出力の警告で知らせる（`warning: the build needs about 23000 MiB, …`）。必要な大きさは
-  見積もりなので、ビルドは続ける
+  見積もりなので、ビルドは続ける。1 秒のコマ数が、変換する Blu-ray の形式で映せる数より多いビデオも、合う形式と一緒に同じように知らせる
+  （[12. プロジェクトをチェックする](12-check.md#12-プロジェクトをチェックする)）
 - `build-from` は、プロジェクトなしで、前に作ったディスクから作る（ビルドパネルの **ソース** と同じ。[14.6](14-build.md#146-出力について)）: ディスクのフォルダー（`VIDEO_TS` か `BDMV` のあるフォルダー、そのフォルダー、ドライブ）から `--iso` でイメージ、`--ddp` で DVD の DDP イメージ。イメージ（`.iso`）から `--out` でディスクのフォルダー、`--ddp` で DVD の DDP イメージ。DVD か Blu-ray かはソースのとおり。`--name` でフォルダーから作るイメージのボリューム名（なければイメージのファイル名から）
 - `bd-chapters` は Blu-ray のプレイリストの一覧（長さ、チャプターの数、クリップ）と、いちばん長いメインのプレイリストのチャプター（始まりの時刻と長さ）を出す。
 
@@ -67,10 +69,16 @@ disccraft-cli disc-info [--recorder E:]
   >   ムービーオブジェクト・タイトル・プレイリスト・マーク、各プレイアイテムのクリップ情報とストリームのファイルと、IN と OUT が
   >   クリップの中にあるか、各チャプターマークがそのプレイアイテムの中にあるか、ストリームのファイルがクリップの言う長さあるか、
   >   メニューのボタン（既定のボタン、隣、絵、コマンド）
-  > - 問題はエラーか警告で、種類（`missing-file`、`truncated`、`parse`、`backup`、`reference`、`range`、`size`、`layout`）と
-  >   合わなかった数を付けて出す。たとえば
+  > - `--streams` を付けると、Blu-ray のストリームのファイルの映像も全部最後まで読み（ディスクをコピーするのと同じくらい時間が
+  >   かかる）、H.264 と MPEG-2 がプレーヤーのデコーダーの要るものを守っているかを検査する: 各ピクチャのパラメーターセットと
+  >   メッセージとスライス、再生を始められるところ、プロファイルとレベルの上限、デコーダーが持っておくピクチャの数、ストリームが
+  >   要ると言うバッファー、時刻、届いたパケットが通るバッファー。ストリームのファイルごとに、映像が何で、どのくらいの速さで届き、
+  >   バッファーがどこまで埋まるかも出す（DVD では、ほかに検査するものはない）
+  > - 問題はエラーか警告で、種類（`missing-file`、`truncated`、`parse`、`backup`、`reference`、`range`、`size`、`layout`。
+  >   `--streams` では `headers`、`level`、`buffer`、`timing`、`transport` も）と合わなかった数を付けて出す。たとえば
   >   `error   [range] BDMV/PLAYLIST/00000.mpls, mark 2: at 135000 (45 kHz), outside play item 1's IN 0 to OUT 90000`。
-  >   `--json` で同じものを JSON に（`checked` と、`severity`・`kind`・`file`・`object`・`message` を持つ `problems`）
+  >   `--json` で同じものを JSON に（`checked`、`file` と `facts` を持つ `streams`、`severity`・`kind`・`file`・`object`・`message`
+  >   を持つ `problems`）
   > - 通ったディスクは、上に挙げた構造が正しい。プレーヤーで再生できるかは別の確かめ（[13. プレビューする](13-preview.md#13-プレビューする)
   >   とプレーヤー）で、書き込んだディスクがイメージと同じに読めるかも別（[14. ビルドする](14-build.md#14-ビルドする) の `verify`）
   > - ほかのツールで作った DVD も、フォーマットの範囲で読む（表の並び、タイトルセットのメニューとその `VTS_xx_0.VOB`、
@@ -83,3 +91,6 @@ disccraft-cli disc-info [--recorder E:]
   追記できるか、閉じているか、セッションの数、トラックごとの始まりと大きさ、予約されているか、空か、次に書く位置、最後に
   書いたセクター、2 層のディスクなら 1 層目（空の DVD+R DL に前に止まった書き込みがあるかも）、書き換え型のディスクならドライブがフォーマットできる大きさ。何も書かない。書き込みに失敗したディスクに何が残ったかを調べるときに使う（Windows。`recorders` と
   `burn` は [ビルドする](14-build.md#14-ビルドする) にある）
+- `--version` は、どの版の DiscCraft かを、ウィンドウの **ヘルプ ▸ DiscCraft について** と同じに言う: リリースの版
+  （`disccraft-cli 0.1.0-alpha.29` など）か、ソースから作ったものなら `0.1.0 (development build)`。問題の報告に書く
+  （[23.4](23-troubleshooting.md#234-報告と新しい版)）。

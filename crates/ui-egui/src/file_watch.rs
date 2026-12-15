@@ -91,6 +91,9 @@ pub(crate) struct FileWatch {
     focused: bool,
     /// The last look found a file that another app has just saved, or is saving.
     settling: bool,
+    /// The assets read again since then, and their names: files saved one after the other are read as each is done, and the
+    /// status bar tells of all of them (M6.1169).
+    read_again: Vec<(AssetId, String)>,
 }
 
 impl FileWatch {
@@ -269,25 +272,41 @@ impl DiscCraftApp {
             }
             !fresh
         });
-        self.file_watch.settling = settling;
+        let went_on = std::mem::replace(&mut self.file_watch.settling, settling);
+        let read_again = &mut self.file_watch.read_again;
+        if !went_on {
+            read_again.clear();
+        }
+        for (id, _, name) in &saved {
+            if !read_again.iter().any(|(known, _)| known == id) {
+                read_again.push((*id, name.clone()));
+            }
+        }
         match saved.as_slice() {
             [] => {}
             // What there is stays on the screen until the new file is read.
             [(id, path, _)] => {
                 let id = *id;
-                self.after_reading(vec![path.clone()], move |app| app.reload_asset(id));
+                self.after_reading(vec![path.clone()], move |app| app.read_again(&[id]));
             }
-            [(_, _, name), ..] => {
-                let status = tlf!(
-                    "Files saved by another app, read again: {count} ({name} first).",
-                    count = saved.len(),
-                    name = name
-                );
-                for (id, _, _) in &saved {
-                    self.reload_asset(*id);
-                }
-                self.status = status;
+            saved => {
+                let ids: Vec<AssetId> = saved.iter().map(|(id, _, _)| *id).collect();
+                self.read_again(&ids);
             }
+        }
+    }
+
+    /// Reads the saved files of `assets` again, and tells of all that were since the first of them was found.
+    fn read_again(&mut self, assets: &[AssetId]) {
+        for asset in assets {
+            self.reload_asset(*asset);
+        }
+        if let [(_, name), _, ..] = self.file_watch.read_again.as_slice() {
+            self.status = tlf!(
+                "Files saved by another app, read again: {count} ({name} first).",
+                count = self.file_watch.read_again.len(),
+                name = name
+            );
         }
     }
 

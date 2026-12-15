@@ -7,12 +7,17 @@
 //! picture held: such a clip ends with its picture now, and what is behind it moves up to it. The MPEG-2 of a program stream
 //! was as long as its pictures make, though the recording was paused between them: such a clip is as long as the recording
 //! took now (M6.1082), and what is behind it moves along.
+//!
+//! M6.1160: other files are counted otherwise too since 0.1.0-alpha.28 (recordings cut in the middle of a GOP, joined ones,
+//! film with 3:2 pull-down, H.264 coded in field pictures). What they were is not asked of the file but of the timeline: the
+//! sound of the next clip and the chapter at its head are where that clip started then.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use disccraft_project::{Asset, AssetId, ClipTrim, Project, TimelineId, VideoStandard};
+use disccraft_project::{Asset, AssetId, ClipTrim, Project, Timeline, TimelineId, VideoStandard};
 
 use crate::Session;
+use crate::commands::ClipPlace;
 
 /// Gives each clip of `project`, when it is from before M6.827, the out point that keeps what is behind it in its
 /// place. The last clip of a track has nothing behind it and plays to the last picture of its file.
@@ -97,8 +102,69 @@ fn then_and_now(session: &mut Session, asset: AssetId, is_followed: bool) -> Opt
     Some([groups.gops.counted_in(frame).frames, now])
 }
 
+/// Whether the file at `path` is an MPEG program or transport stream (also one with a time in front of each packet).
+fn is_stream(path: &std::path::Path) -> bool {
+    use std::io::Read as _;
+    let mut head = Vec::new();
+    let read = std::fs::File::open(path).and_then(|file| file.take(1024).read_to_end(&mut head));
+    let packets = |at: usize, size: usize| {
+        (0..4_usize).all(|packet| head.get(at.saturating_add(packet * size)) == Some(&0x47))
+    };
+    read.is_ok()
+        && (disccraft_psmux::demux::is_program_stream(&head) || packets(0, 188) || packets(4, 192))
+}
+
+/// How long clip `clip` of a timeline, at frame `at` of it then, was when the project was made, as the timeline itself tells:
+/// the next clip's sound, and the chapter at its head, are where that clip started then, while its picture starts where the
+/// file ends today (M6.1160). `places` are the clips as they are today. `None` where nothing tells.
+fn told_by_the_next(
+    session: &Session,
+    timeline: &Timeline,
+    places: &[ClipPlace],
+    (clip, at): (usize, i64),
+) -> Option<i64> {
+    let (place, behind) = (places.get(clip)?, places.get(clip.saturating_add(1)..)?);
+    let next = behind.first()?;
+    let rate = session.project.settings.frame_rate();
+    let is_alike = |asset: AssetId, start: u32| asset == next.asset && start == next.trim_start;
+    let sounds: BTreeSet<i64> = timeline
+        .audio
+        .iter()
+        .flat_map(|track| track.clips())
+        .filter(|(_, sound)| is_alike(sound.asset, sound.trim_start))
+        .map(|(_, sound)| i64::from(sound.start))
+        .filter(|start| *start > at)
+        .collect();
+    // With the sound of one of them gone, or put elsewhere twice, it is not known whose the first is.
+    let alike = behind
+        .iter()
+        .filter(|place| is_alike(place.asset, place.trim_start))
+        .count();
+    let start = *sounds.first().filter(|_| sounds.len() == alike)?;
+    let gap = i64::from(timeline.video_gap(clip.saturating_add(1)));
+    let then = start.saturating_sub(gap).saturating_sub(at);
+    if then == place.frames {
+        return Some(then);
+    }
+    let has_chapter = |frame: i64| {
+        let mut chapters = timeline.chapters.iter().skip(1);
+        chapters.any(|chapter| rate.frame_at(chapter.time) == frame)
+    };
+    if then > 0 && has_chapter(start) {
+        return Some(then);
+    }
+    // Its chapter is where its picture is: the sound was moved by hand.
+    if has_chapter(at.saturating_add(place.frames).saturating_add(gap)) {
+        return Some(place.frames);
+    }
+    let file = session.project.assets.get(&place.asset)?.media_file();
+    let is_whole = timeline.video_trim(clip).end.is_none();
+    (then > 0 && is_whole && is_stream(&file)).then_some(then)
+}
+
 /// Moves what is behind the clips of `session`'s project, when it is from before M6.859, whose files' sound runs on
-/// after their picture, or whose pictures stop for a while.
+/// after their picture, or whose pictures stop for a while; and what is behind those whose files are counted otherwise since
+/// (M6.1160).
 pub(crate) fn end_with_pictures(session: &mut Session) {
     if std::mem::replace(&mut session.project.ends_with_pictures, true) {
         return;
@@ -114,23 +180,70 @@ pub(crate) fn end_with_pictures(session: &mut Session) {
         .into_iter()
         .filter_map(|(video, followed)| Some((video, then_and_now(session, video, followed)?)))
         .collect();
-    let mut held: Vec<(TimelineId, Vec<i64>)> = Vec::new();
-    for (id, timeline) in &session.project.timelines {
-        let clips = timeline.videos().into_iter().enumerate();
-        let longer = clips.map(|(clip, video)| {
+    for (id, timeline) in session.project.timelines.clone() {
+        // (Nothing is behind a single clip, and a long file takes a while to read through.)
+        let videos = timeline.videos();
+        if videos.len() < 2 && !videos.iter().any(|video| lengths.contains_key(video)) {
+            continue;
+        }
+        // A timeline with a file that cannot be read stays as it is.
+        let Ok(places) = crate::commands::clip_places(session, id) else {
+            continue;
+        };
+        let mut held = Vec::new();
+        let mut halved = Vec::new();
+        let mut at = 0_i64;
+        for (clip, place) in places.iter().enumerate() {
+            at = at.saturating_add(i64::from(timeline.video_gap(clip)));
             let trim = timeline.video_trim(clip);
-            let [before, now] = lengths.get(&video).map_or([0, 0], |ends| {
-                ends.map(|end| trim.end.map_or(end, |trim| end.min(i64::from(trim))))
+            let known = lengths.get(&place.asset).map(|ends| {
+                let [before, now] =
+                    ends.map(|end| trim.end.map_or(end, |trim| end.min(i64::from(trim))));
+                before.saturating_sub(now)
             });
-            before.saturating_sub(now)
-        });
-        let longer: Vec<i64> = longer.collect();
-        if longer.iter().any(|held| *held != 0) {
-            held.push((*id, longer));
+            let told = told_by_the_next(session, &timeline, &places, (clip, at))
+                .map(|then| then.saturating_sub(place.frames));
+            // An out point behind the end the file has today.
+            let cut = trim.end.filter(|_| clip.saturating_add(1) < places.len());
+            let cut = cut.map(|end| {
+                let wanted = i64::from(end).saturating_sub(i64::from(trim.start));
+                wanted.saturating_sub(place.frames).max(0)
+            });
+            let longer = told.or(known).or(cut).unwrap_or(0);
+            let then = place.frames.saturating_add(longer);
+            if known.is_none() && longer > place.frames / 4 {
+                halved.push((at, then, place.frames));
+            }
+            held.push(longer);
+            at = at.saturating_add(then);
+        }
+        if held.iter().all(|held| *held == 0) {
+            continue;
+        }
+        let before = session.project.clone();
+        chapters_with_their_pictures(session, id, &halved);
+        if crate::commands::close_up(session, id, &held).is_err() {
+            session.project = before;
         }
     }
-    for (timeline, held) in held {
-        // A timeline with a file that cannot be read stays as it is.
-        let _ = crate::commands::close_up(session, timeline, &held);
+}
+
+/// Puts the chapters in the clips that were far longer than their files (start and length then, and the length today) at
+/// their pictures: H.264 coded in field pictures was counted by the fields, and the monitor showed it at half its speed.
+fn chapters_with_their_pictures(session: &mut Session, id: TimelineId, clips: &[(i64, i64, i64)]) {
+    let rate = session.project.settings.frame_rate();
+    let Some(timeline) = session.project.timeline_mut(id) else {
+        return;
+    };
+    for chapter in timeline.chapters.iter_mut().skip(1) {
+        let frame = rate.frame_at(chapter.time);
+        let within = |(start, then, _): &&(i64, i64, i64)| {
+            frame > *start && frame < start.saturating_add(*then)
+        };
+        if let Some((start, then, now)) = clips.iter().find(within) {
+            let into = frame.saturating_sub(*start).saturating_mul(*now);
+            let into = into.checked_div(*then).unwrap_or(0);
+            chapter.time = rate.tick_of(start.saturating_add(into));
+        }
     }
 }

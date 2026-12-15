@@ -22,8 +22,9 @@ disccraft-cli build <project.dcproj> --iso <file> [--cache <dir>] [--audio-langu
 disccraft-cli build <project.dcproj> --ddp <dir>
 disccraft-cli build-from <disc folder | .iso> --iso <file> | --out <dir> | --ddp <dir> [--name <name>]
 disccraft-cli bd-chapters <D: | disc folder | .mpls> [--playlist 1 | --all] [--json | --ogm]
-disccraft-cli check-disc <disc folder | .iso | DDP folder> [--json]
+disccraft-cli check-disc <disc folder | .iso | DDP folder> [--streams] [--json]
 disccraft-cli disc-info [--recorder E:]
+disccraft-cli --version
 ```
 
 - `commands` lists the engine commands (ID, display name, menu location, shortcut, parameters). Use `--json` for JSON
@@ -39,7 +40,8 @@ disccraft-cli disc-info [--recorder E:]
   `--cache` to specify the location for converted assets, and `--audio-language` to specify the language (ISO 639-1) for
   audio tracks without a language tag. When a drive it writes to has less room than the disc and the conversions take, a
   warning on the standard error says so before the build starts (`warning: the build needs about 23000 MiB, …`). The need
-  is an estimate, so the build goes on.
+  is an estimate, so the build goes on. A video with more pictures a second than its Blu-ray format shows is named in the
+  same way, with the format that fits ([12. Checking the Project](12-check.md#12-checking-the-project)).
 - `build-from` makes a disc from a disc made before, without a project (as the Build panel's **Source**: [14.6](14-build.md#146-about-output)): from a disc folder (a folder holding `VIDEO_TS` or `BDMV`, that folder, or a drive) an image with `--iso` or a DVD's DDP image with `--ddp`; from an image (`.iso`) a disc folder with `--out` or a DVD's DDP image with `--ddp`. A DVD or a Blu-ray, as the source is. `--name` gives the volume name of an image made from a folder (else it is made from the image's file name)
 - `bd-chapters` lists Blu-ray playlists (length, number of chapters, clips) and the chapters of the longest main
   playlist (start times and lengths).
@@ -71,11 +73,18 @@ disccraft-cli disc-info [--recorder E:]
   >   commands' movie objects, titles, playlists and marks, each play item's clip information and stream file and its
   >   IN and OUT inside the clip, each chapter mark inside its play item, each stream file as long as its clip says,
   >   and the menus' buttons (default buttons, neighbors, pictures and commands).
+  > - `--streams` also reads the video of every stream file of a Blu-ray to its end (it takes about as long as copying
+  >   the disc) and checks H.264 and MPEG-2 against what a player's decoder needs: the parameter sets, messages and
+  >   slices of each picture and where a player can start, the profile and the level's limits, the pictures a decoder
+  >   keeps, the buffer the stream says it needs, the times, and the buffers the packets go through as they arrive. For
+  >   each stream file it prints what the video is, how fast it comes and how full the buffers get. (In a DVD it checks
+  >   nothing more.)
   > - Each problem is an error or a warning, with a kind (`missing-file`, `truncated`, `parse`, `backup`,
-  >   `reference`, `range`, `size`, `layout`) and the numbers that failed, for example
+  >   `reference`, `range`, `size`, `layout`; with `--streams` also `headers`, `level`, `buffer`, `timing`,
+  >   `transport`) and the numbers that failed, for example
   >   `error   [range] BDMV/PLAYLIST/00000.mpls, mark 2: at 135000 (45 kHz), outside play item 1's IN 0 to OUT 90000`.
-  >   `--json` prints the same as JSON (`checked`, then `problems` with `severity`, `kind`, `file`, `object` and
-  >   `message`).
+  >   `--json` prints the same as JSON (`checked`, `streams` with `file` and `facts`, then `problems` with `severity`,
+  >   `kind`, `file`, `object` and `message`).
   > - A disc that passes has the structures listed above right. Whether a player plays it is a separate check
   >   ([13. Previewing](13-preview.md#13-previewing) and a player), and so is whether a written disc reads back the
   >   same as its image (`verify`, in [14. Building](14-build.md#14-building)).
@@ -92,3 +101,6 @@ disccraft-cli disc-info [--recorder E:]
   previous interrupted write might exist on a blank DVD+R DL), and for rewritable discs, the sizes that the drive can
   format them to. Nothing is written. Use this to check what remains on a
   disc that failed to write (Windows. `recorders` and `burn` are described in [Building](14-build.md#14-building)).
+- `--version` says which DiscCraft this is, as **Help ▸ About DiscCraft** does in the window: the release
+  (`disccraft-cli 0.1.0-alpha.29`, for example), or `0.1.0 (development build)` for one built from the source. Put it in
+  a report of a problem ([23.4](23-troubleshooting.md#234-reporting-and-new-versions)).

@@ -1,4 +1,4 @@
-use crate::params::{opt_str, opt_value, req_str};
+use crate::params::{opt_bool, opt_str, opt_value, req_str};
 use crate::{CommandResult, CommandSpec, Session};
 use disccraft_project::{Capacity, DiscKind, Project, VideoStandard};
 use serde_json::Value;
@@ -32,7 +32,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Save",
         menu: &["File"],
         shortcut: Some("Ctrl+S"),
-        params: r#"{"path"?: string} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}"#,
+        params: r#"{"path"?: string, "moveCache"?: bool (false: the transcodes beside the old project file stay there)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}"#,
         enabled: always_enabled,
         run: run_save,
         journal: false,
@@ -42,7 +42,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Save As",
         menu: &["File"],
         shortcut: Some("Ctrl+Shift+S"),
-        params: r#"{"path": string} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}"#,
+        params: r#"{"path": string, "moveCache"?: bool (false: the transcodes beside the old project file stay there)} → {"path", "leftBehind"?: [string] (files of the project that could not be put beside it and are still in the temporary folder)}"#,
         enabled: always_enabled,
         run: run_save_as,
         journal: false,
@@ -102,9 +102,18 @@ fn run_save(session: &mut Session, params: &Value) -> CommandResult {
             .ok_or_else(|| "file.save: no path known".to_string())?,
     };
 
-    let saved = session
-        .save(Some(&target))
-        .map_err(|error| format!("file.save: {error}"))?;
+    save(session, "file.save", (&target, params))
+}
+
+/// Saves the project to `target`; with `"moveCache": false` its transcodes stay where they are (M6.1132: an agent may
+/// read that folder only).
+fn save(session: &mut Session, command: &str, (target, params): (&Path, &Value)) -> CommandResult {
+    let saved = if opt_bool(params, "moveCache")? == Some(false) {
+        session.save_alone(target)
+    } else {
+        session.save(Some(target))
+    };
+    let saved = saved.map_err(|error| format!("{command}: {error}"))?;
     Ok(saved_at(session, &saved))
 }
 
@@ -123,8 +132,5 @@ fn saved_at(session: &Session, saved: &Path) -> Value {
 
 fn run_save_as(session: &mut Session, params: &Value) -> CommandResult {
     let path = req_str(params, "path")?;
-    let saved = session
-        .save(Some(Path::new(&path)))
-        .map_err(|error| format!("file.saveAs: {error}"))?;
-    Ok(saved_at(session, &saved))
+    save(session, "file.saveAs", (Path::new(&path), params))
 }

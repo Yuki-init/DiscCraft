@@ -143,6 +143,16 @@ fn a_disc_passes_and_a_mark_past_its_play_item_fails() -> Result<(), Box<dyn Err
     // The BDMV folder itself is the same disc.
     let bdmv = disc.join("BDMV").to_string_lossy().into_owned();
     assert_eq!(check_disc(&[&bdmv])?.code, Some(0));
+    // M6.1157: with its stream files read to their ends (this one has no video).
+    let ran = check_disc(&[&path, "--streams"])?;
+    assert_eq!(ran.code, Some(0), "{}\n{}", ran.stdout, ran.stderr);
+    let told = ran.stdout.lines().map(str::trim).collect::<Vec<_>>();
+    let wanted = ["BDMV/STREAM/00000.m2ts:", "no video"];
+    assert!(told.windows(2).any(|lines| lines == wanted), "{told:?}");
+    let ran = check_disc(&[&path, "--streams", "--json"])?;
+    let report: Value = serde_json::from_str(&ran.stdout)?;
+    assert_eq!(report["streams"][0]["file"], "BDMV/STREAM/00000.m2ts");
+    assert_eq!(report["streams"][0]["facts"][0], "no video");
 
     // The second chapter mark past the end of its play item, in the playlist and its copy.
     put(

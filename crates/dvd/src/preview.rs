@@ -2,20 +2,49 @@
 //! first play, menu and hidden PGC commands, button routes and titles the DVD build writes, made from the compiled
 //! navigation and the menus' button routes. No video is transcoded or muxed, so the preview opens at once; the
 //! model equals the one [`disccraft_vm::load_video_ts`] reads back from the built `VIDEO_TS` (checked in the
-//! tests), so the preview behaves as the disc will.
+//! tests; only the plays of a moving menu that is short are counted otherwise there), so the preview behaves as the disc
+//! will.
 //!
 //! A Blu-ray project previews through the same model: its menus, buttons, links, end actions and titles behave
 //! the same on both discs (the Blu-ray build writes them as HDMV movie objects and interactive graphics instead of
 //! DVD program chains). What only a Blu-ray does, a pop-up menu over the playing title, the preview adds on top.
 
-use disccraft_project::{DiscKind, Project};
+use disccraft_project::{DiscKind, Project, ProjectError};
 use disccraft_vm::{
     ButtonModel, DiscModel, MenuPgcModel, ParentalModel, TitleModel, TitleSetModel,
 };
 
 use disccraft_nav::{HiddenKind, compile};
 
-use crate::{DvdError, slideshow_ids};
+use crate::{DvdError, LeftOff, StopItem, slideshow_ids};
+
+/// `project` as the Project Preview plays it, and what a build leaves off the disc ([`crate::left_off`]): its menus and its
+/// titles have the numbers they have on the disc, where nothing of that is, and a button's transition is a hidden title.
+/// The item `from` the preview is to start at is in it even when it is left off the disc (M6.1168).
+///
+/// # Errors
+///
+/// When the project has no room for the transitions.
+pub fn preview_project(
+    project: &Project,
+    from: Option<StopItem>,
+) -> Result<(Project, Vec<LeftOff>), ProjectError> {
+    let left = crate::left_off(project);
+    let asked = |item: StopItem| match (item, from) {
+        // (A menu is there with its pages.)
+        (StopItem::Menu(menu), Some(StopItem::Menu(from))) => {
+            project.menu_root(menu) == project.menu_root(from)
+        }
+        (item, from) => from == Some(item),
+    };
+    let gone: Vec<&LeftOff> = left.iter().filter(|left| !asked(left.item)).collect();
+    let rest = (!gone.is_empty()).then(|| crate::without(project, gone));
+    let disc = rest
+        .as_ref()
+        .unwrap_or(project)
+        .with_transitions_expanded()?;
+    Ok((disc, left))
+}
 
 /// The disc model of `project` as the DVD build would write it.
 ///
@@ -24,8 +53,13 @@ use crate::{DvdError, slideshow_ids};
 /// The errors of a build before any media is read: a project that fails its check, navigation that does not
 /// compile, a slideshow without slides. A Blu-ray project gives the model of the same disc as a DVD.
 pub fn preview_model(project: &Project) -> Result<DiscModel, DvdError> {
-    // M6.513: buttons that overlap do not stop the preview (Encore previews such a menu; the build refuses it).
-    let (title_count, _) = crate::validate_contents_allowing(project, &["buttonsOverlap"])?;
+    let (title_count, _) =
+        crate::validate_contents_allowing(project, |code| match project.settings.kind {
+            // M6.513: buttons that overlap do not stop the preview (Encore previews such a menu; the build refuses it).
+            DiscKind::Dvd => code == "buttonsOverlap",
+            // M6.1168: what the project's check refuses for a DVD stops no Blu-ray: its build makes what it can of it.
+            DiscKind::BluRay => !["missingAsset", "emptyTimeline"].contains(&code),
+        })?;
     let nav = compile(project)?;
     let invalid = |message: &str| DvdError::Invalid(message.to_string());
     if project.menus.len() != nav.menus.len() {
@@ -235,6 +269,9 @@ fn title_set(titles: Vec<u8>) -> TitleSetModel {
 /// A menu PGC's pre and post commands, as `build_menus` writes them: a still menu's own; a moving menu (video
 /// background, menu audio or motion buttons) also loops: back to itself (to program 2 from a loop point) forever,
 /// once (then its end action, or holding the last picture), or so many times (a counter, then the end action).
+///
+/// M6.1179: the plays are counted one by one, as the preview shows them. A disc has those of a short loop several times in
+/// a row, and counts the rows.
 fn menu_commands(
     menu: &disccraft_project::Menu,
     nav_menu: &disccraft_nav::MenuNav,
@@ -316,7 +353,7 @@ mod tests {
             .map(|error| error.to_string())
             .unwrap_or_default();
         assert!(
-            refused.contains("the project check found errors") && !refused.contains("Problem {"),
+            refused.contains("the project check found errors: \"Top\" has overlapping buttons"),
             "{refused}"
         );
         let _ = std::fs::remove_dir_all(&dir);

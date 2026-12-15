@@ -206,3 +206,52 @@ fn chapters_in_hd_transport_streams_say_where_they_start() {
         assert_eq!(moved["framesEarly"], json!(8));
     }
 }
+
+/// M6.1151: of a transport stream that holds several programmes, the import says how many: DiscCraft uses the one with the
+/// largest picture. One whose first programme is the radio is a video, not sound.
+#[test]
+fn the_import_says_how_many_programmes_a_file_holds() {
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("skipped: no ffmpeg");
+        return;
+    };
+    let dir = TempDir::new("engine-programmes").unwrap();
+    let path = dir.join("channel.ts");
+    let made = Command::new(ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=400:r=48000:d=2",
+        ])
+        .args(["-f", "lavfi", "-i", "testsrc2=s=720x576:r=25:d=2"])
+        .args(["-f", "lavfi", "-i", "sine=1000:r=48000:d=2"])
+        .args(["-map", "0", "-map", "1", "-map", "2", "-c:v", "mpeg2video"])
+        .args(["-c:a", "ac3", "-program", "program_num=1:st=0"])
+        .args(["-program", "program_num=2:st=1:st=2"])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let programs = json!([{ "name": "channel.ts", "count": 2 }]);
+    let mut session = Session::new();
+    let answer = session.execute("asset.import", &json!({ "path": path.to_string_lossy() }));
+    let answer = answer.unwrap();
+    assert_eq!(answer["programs"], programs, "{answer}");
+    let probe = session.execute("asset.probe", &json!({ "asset": answer["asset"] }));
+    let probe = probe.unwrap();
+    assert_eq!(
+        (&probe["width"], &probe["audioStreams"]),
+        (&json!(720), &json!(1)),
+        "{probe}"
+    );
+    let answer = session.execute(
+        "timeline.import",
+        &json!({ "paths": [path.to_string_lossy()] }),
+    );
+    let answer = answer.unwrap();
+    assert_eq!(answer["programs"], programs, "{answer}");
+}

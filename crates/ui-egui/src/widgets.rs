@@ -180,6 +180,11 @@ impl CraftWidgets for egui::Ui {
 /// The Craft apps' tooltips on egui's responses (craft-ui's `tooltip::attach`: the same delay, grace and place as a
 /// Craft control's), in place of egui's `on_hover_text`.
 pub(crate) trait CraftTips: Sized {
+    /// M6.1176: the name assistive technology reads for a button that shows only a picture or a symbol; whether it can be
+    /// pressed (some take no click at all then) and whether it stands pressed in. Such a button says nothing without it:
+    /// its tip is a description, which comes after a name.
+    fn named(self, name: impl Into<String>, state: (bool, bool)) -> Self;
+
     /// `text` while the pointer rests on it or it has the keyboard, when it is enabled.
     fn tip(self, text: impl Into<String>) -> Self;
 
@@ -194,6 +199,16 @@ pub(crate) trait CraftTips: Sized {
 }
 
 impl CraftTips for egui::Response {
+    fn named(self, name: impl Into<String>, (enabled, on): (bool, bool)) -> Self {
+        let name = name.into();
+        self.widget_info(|| {
+            let mut info = egui::WidgetInfo::labeled(egui::Role::Button, enabled, name.as_str());
+            info.selected = on.then_some(true);
+            info
+        });
+        self
+    }
+
     fn tip(self, text: impl Into<String>) -> Self {
         if self.enabled() {
             let text = text.into();
@@ -240,11 +255,22 @@ impl CraftTips for egui::Response {
 
 /// M6.597: the tip is the control's accessible description, read with its name. The tip shows under an id of its own
 /// ([`attach_tip`]), so the tip's text no longer describes the control while it shows; and a description that is
-/// there all the time also reaches a reader that never rests on the control. One the control has already is kept.
+/// there all the time also reaches a reader that never rests on the control. One the control has already is kept, and
+/// its name is not read twice.
 fn describe(response: &egui::Response, text: &str) {
+    let place = response.rect;
     let _ = response.ctx.accesskit_node_builder(response.id, |node| {
-        if node.description().is_none() {
+        if node.description().is_none() && node.label() != Some(text) {
             node.set_description(text);
+        }
+        // What takes no click or key (a picture that only has a tip) has no place of its own.
+        if node.bounds().is_none() {
+            node.set_bounds(egui::accesskit::Rect {
+                x0: place.min.x.into(),
+                y0: place.min.y.into(),
+                x1: place.max.x.into(),
+                y1: place.max.y.into(),
+            });
         }
     });
 }
@@ -939,6 +965,28 @@ impl egui::Widget for Text<'_> {
     }
 }
 
+/// Whether the menu of `opener` is asked for in this pass: by a right-click on it, or while it has the keyboard by the
+/// context-menu key or Shift+F10 (M6.1181). A list chooses the row then.
+pub(crate) fn asks_menu(opener: &egui::Response) -> bool {
+    opener.secondary_clicked() || menu_key(opener)
+}
+
+/// Whether the context-menu key or Shift+F10 was pressed while `opener` has the keyboard.
+pub(crate) fn menu_key(opener: &egui::Response) -> bool {
+    opener.has_focus()
+        && opener
+            .ctx
+            .input(|input| input.key_pressed(egui::Key::Menu) || shift_f10(input))
+}
+
+/// Whether Shift+F10 (Shift alone held) was pressed in this pass: the context-menu key of keyboards without one.
+pub(crate) fn shift_f10(input: &egui::InputState) -> bool {
+    input.events.iter().any(|event| {
+        matches!(event, egui::Event::Key { key: egui::Key::F10, pressed: true, modifiers, .. }
+            if modifiers.shift_only())
+    })
+}
+
 /// A context menu of `opener` (craft-ui's `Menu::context`: it opens on a secondary click, at the pointer, and gives the
 /// keyboard back when it closes), in place of egui's `response.context_menu`. `body` shows its rows with
 /// [`CraftMenuRows`] and [`submenu`]; a row that runs closes the menu.
@@ -948,7 +996,22 @@ pub(crate) fn context_menu(
     label: &str,
     mut body: impl FnMut(&mut egui::Ui),
 ) {
-    let _ = craft_ui::menu::Menu::context(label.to_owned(), opener).show(ui, |ui, _| body(ui));
+    // M6.1141: only the part of `opener` that is to be seen opens it. craft-ui goes by its whole rectangle, and a row of
+    // a table wider than its panel reaches under the panels beside it: a right-click there got the row's menu.
+    let seen = egui::Response {
+        rect: opener.rect.intersect(opener.interact_rect),
+        ..opener.clone()
+    };
+    let _ = craft_ui::menu::Menu::context(label.to_owned(), &seen).show(ui, |ui, _| body(ui));
+    // M6.1181: from the keyboard, the same menu under what has the keyboard (craft-ui's opens on a click only).
+    let id = opener.id.with("menu by key");
+    let mut open = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false) || menu_key(opener);
+    if open {
+        let anchor = ui.interact(seen.rect, id, egui::Sense::hover());
+        let place = craft_ui::contract::overlay::Anchor::Rect(seen.rect);
+        anchored_menu(ui, &anchor, place, &mut open, label, body);
+        ui.data_mut(|data| data.insert_temp(id, open));
+    }
 }
 
 /// A button labelled `label` that opens a menu of `body`'s rows below it (craft-ui's `Menu` opened by the button), in
@@ -956,19 +1019,27 @@ pub(crate) fn context_menu(
 pub(crate) fn menu_button(
     ui: &mut egui::Ui,
     label: impl Into<String>,
-    mut body: impl FnMut(&mut egui::Ui),
+    body: impl FnMut(&mut egui::Ui),
 ) -> egui::Response {
     let label = label.into();
-    // A glyph's button (▶, ▾) is the small one, as wide as its glyph.
-    let opener = if label.chars().count() <= 2 {
-        ui.add(button(label.clone()).small())
-    } else {
-        ui.push_button(label.clone())
-    };
-    let _ = craft_ui::menu::Menu::new(label)
-        .opened_by(&opener, craft_ui::contract::overlay::Trigger::Click)
-        .show(ui, |ui, _| body(ui));
+    let opener = ui.push_button(label.clone());
+    popup_menu(ui, &opener, label, body);
     opener
+}
+
+/// [`menu_button`] of a `symbol` (▶, ▾): the small button, as wide as its symbol; `name` is its tip and what assistive
+/// technology reads for it and its menu.
+pub(crate) fn symbol_menu(
+    ui: &mut egui::Ui,
+    symbol: &str,
+    name: &str,
+    body: impl FnMut(&mut egui::Ui),
+) {
+    let opener = ui
+        .add(button(symbol).small())
+        .named(name, (ui.is_enabled(), false))
+        .tip(name);
+    popup_menu(ui, &opener, name, body);
 }
 
 /// A menu of `body`'s rows hanging from `opener` (a button the caller drew), opened by its click.

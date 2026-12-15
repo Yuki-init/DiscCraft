@@ -1,6 +1,9 @@
 ﻿# Packages the Windows build of DiscCraft (.github/workflows/release.yml runs it):
 #
-#   ./packaging/windows/package.ps1 -Version 0.1.0-alpha.6 -Arch x64 -BinDir target/release
+#   ./packaging/windows/package.ps1 -Version 0.1.0-alpha.6 -Arch x64 -BinDir target/release `
+#       -Licenses target/licenses/THIRD-PARTY-LICENSES.txt
+#
+# (-Licenses: the licenses of the crates in the programs, `cargo xtask licenses`, which go beside NOTICE.)
 #
 # Writes disccraft-<version>-windows-<arch>.msi (WiX Toolset 5, `wix` on the path) and
 # disccraft-<version>-windows-<arch>-portable.zip (the programs, the GUI's symbols and the documents, nothing
@@ -9,11 +12,13 @@ param(
     [Parameter(Mandatory = $true)][string]$Version,
     [Parameter(Mandatory = $true)][ValidateSet('x64', 'arm64')][string]$Arch,
     [Parameter(Mandatory = $true)][string]$BinDir,
+    [Parameter(Mandatory = $true)][string]$Licenses,
     [string]$Out = 'dist'
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $BinDir = (Resolve-Path $BinDir).Path
+$Licenses = (Resolve-Path $Licenses).Path
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
 $docs = 'README.md', 'README.ja.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'ATTRIBUTION.md'
@@ -54,11 +59,12 @@ foreach ($program in $programs) {
 }
 Copy-Item ($programs | ForEach-Object { Join-Path $BinDir $_ }) $folder
 foreach ($doc in $docs) { Copy-Item (Join-Path $root $doc) $folder }
+Copy-Item $Licenses (Join-Path $folder 'THIRD-PARTY-LICENSES.txt')
 Compress-Archive -Path $folder -DestinationPath (Join-Path $Out "$base-portable.zip") -Force
 
 # The installer.
 wix build (Join-Path $PSScriptRoot 'disccraft.wxs') -arch $Arch `
-    -d "BinDir=$BinDir" -d "RootDir=$root" -d "MsiVersion=$msiVersion" `
+    -d "BinDir=$BinDir" -d "RootDir=$root" -d "Licenses=$Licenses" -d "MsiVersion=$msiVersion" `
     -o (Join-Path $Out "$base.msi")
 if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
 Remove-Item (Join-Path $Out "$base.wixpdb") -ErrorAction SilentlyContinue

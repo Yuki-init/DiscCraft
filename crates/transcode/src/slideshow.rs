@@ -802,7 +802,8 @@ fn slide_picture(
             if pixels >= disccraft_photo::LARGE_PICTURE {
                 crate::media_cache::let_go(path);
             }
-            (frame.width, frame.height, frame.to_rgba8(), aspect)
+            let rgba = crate::colour_table::rgba(&frame);
+            (frame.width, frame.height, rgba, aspect)
         }
     };
     if opaque {

@@ -198,15 +198,12 @@ pub(crate) fn resolved(media: &Path) -> Result<Cow<'_, Path>, TranscodeError> {
         let _ = std::fs::remove_file(&part);
         return Err(error);
     }
-    if std::fs::rename(&part, &kept).is_err() {
-        // Another one finished first: its file is as good.
-        let _ = std::fs::remove_file(&part);
-        if !kept.is_file() {
-            return Err(TranscodeError::Decode(format!(
-                "{}: the result could not be kept",
-                path.display()
-            )));
-        }
+    // Another one finished first: its file is as good (M6.1183: kept, also while somebody reads it).
+    if disccraft_project::finish_cached(&part, &kept).is_err() {
+        return Err(TranscodeError::Decode(format!(
+            "{}: the result could not be kept",
+            path.display()
+        )));
     }
     prune(&folder, &prefix, &kept, SystemTime::now());
     Ok(Cow::Owned(kept))

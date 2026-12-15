@@ -239,3 +239,56 @@ fn film_that_says_the_times_of_its_i_pictures_only_is_shown_at_its_fields() {
     assert!(is_wrong(&few, ntsc) && is_wrong(&few, film));
     assert!(!is_wrong(&all, ntsc));
 }
+
+/// M6.1184: film whose stream says, of a picture after one of two fields, that it comes one field after that one (as
+/// ffmpeg's copy of a program stream writes where the stream said no time) shows it at its fields, and the one before
+/// it for both of its own. (It was shown a field early: on a disc of 59.94 pictures a second the one before was now and
+/// then left out.) Only such a file's conversions are made again.
+#[test]
+fn a_time_a_field_after_the_picture_before_is_not_the_pictures_own() {
+    use disccraft_test_support::m2ts::{Pes, m2ts};
+
+    let dir = disccraft_test_support::TempDir::new("soft-pulldown-soon").unwrap();
+    let stream = soft_pulldown_stream(1);
+    let pictures = pictures(&stream);
+    let field = 1001.0 / 60_000.0;
+    // Picture 4 is shown for two fields from field 10, picture 5 for three from field 12: its time says field 11. (As
+    // in such a copy, the stream does not say the times of a few pictures.)
+    let start = |index: usize| (index * 5 / 2) as u64;
+    let file = |name: &str, soon: Option<usize>| {
+        let packets: Vec<Pes> = pictures
+            .iter()
+            .enumerate()
+            .map(|(index, picture)| {
+                let field = if soon == Some(index) {
+                    start(index - 1) + 1
+                } else {
+                    start(index)
+                };
+                Pes {
+                    pid: 0x1011,
+                    stream_id: 0xE0,
+                    extension: None,
+                    pts: (index % 12 != 2).then_some(90_000 + field * 3003 / 2),
+                    payload: picture.to_vec(),
+                }
+            })
+            .collect();
+        let path = dir.path().join(name);
+        std::fs::write(&path, m2ts(&[(0x1011, 0x02)], &packets)).unwrap();
+        path
+    };
+    let soon = file("soon.m2ts", Some(5));
+    let own = file("own.m2ts", None);
+    // The last field of each picture shows it.
+    let mut begin = 0.0;
+    for index in 0..FRAMES {
+        let fields = if index % 2 == 1 { 3.0 } else { 2.0 };
+        let last = begin + (fields - 0.5) * field;
+        let (_, _, rgb) = disccraft_transcode::frame_at(&soon, last).unwrap();
+        assert_eq!(frame_index(&rgb), index, "at {last:.4} s");
+        begin += fields * field;
+    }
+    assert!(disccraft_transcode::film_says_times_too_soon(&soon));
+    assert!(!disccraft_transcode::film_says_times_too_soon(&own));
+}

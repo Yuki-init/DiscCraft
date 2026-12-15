@@ -15,7 +15,6 @@
 //! transport packets; ISO/IEC 11172-1 2.4.3.3 an MPEG-1 system stream's packet header).
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
@@ -89,15 +88,9 @@ pub fn starts_with_unshown_pictures(path: &Path) -> bool {
     answer
 }
 
-/// The first [`HEAD_BYTES`] of `path`.
+/// The first [`HEAD_BYTES`] of `path` (M6.1151: with one programme's packets).
 pub(crate) fn head_of(path: &Path) -> Option<Vec<u8>> {
-    let mut head = Vec::new();
-    let _ = std::fs::File::open(path)
-        .ok()?
-        .take(HEAD_BYTES)
-        .read_to_end(&mut head)
-        .ok()?;
-    Some(head)
+    crate::programmes::head_of(path, HEAD_BYTES)
 }
 
 /// [`starts_with_unshown_pictures`] of a file's head: a picture is shown before the first one, or the first one's
@@ -160,53 +153,9 @@ fn transport_times(head: &[u8]) -> Option<Vec<(i64, bool)>> {
 /// The times of the first video PES packets (stream ids 0xE0 to 0xEF) of a program stream's head, walking it pack
 /// by pack and packet by packet (a start code met inside another stream's payload is skipped over with it).
 fn program_times(head: &[u8]) -> Vec<(i64, bool)> {
-    let mut times = Vec::new();
-    let mut at = 0usize;
-    while times.len() < HEADERS {
-        let Some(found) = head
-            .get(at..)
-            .and_then(|rest| rest.windows(3).position(|window| window == [0, 0, 1]))
-        else {
-            break;
-        };
-        at += found;
-        let byte = |index: usize| head.get(at + index).copied();
-        let Some(code) = byte(3) else {
-            break;
-        };
-        match code {
-            // The pack header: MPEG-2's 14 bytes and its stuffing, or MPEG-1's 12.
-            0xBA => {
-                at += match byte(4) {
-                    Some(first) if first & 0xC0 == 0x40 => {
-                        14 + usize::from(byte(13).unwrap_or(0) & 0x07)
-                    }
-                    Some(_) => 12,
-                    None => break,
-                };
-            }
-            // The end of the program stream.
-            0xB9 => break,
-            // A packet with a length: the system header, a PES packet, padding.
-            0xBB..=0xFF => {
-                let length = match (byte(4), byte(5)) {
-                    (Some(high), Some(low)) => usize::from(u16::from_be_bytes([high, low])),
-                    _ => break,
-                };
-                if (0xE0..=0xEF).contains(&code)
-                    && let Some(packet) = head.get(at..)
-                    && let Some(time) = pes_pts(packet)
-                {
-                    let end = packet.len().min(6 + length);
-                    times.push((time, opens_a_gop(packet.get(..end).unwrap_or_default())));
-                }
-                at += 6 + length;
-            }
-            // Not a system start code: look further.
-            _ => at += 3,
-        }
-    }
-    times
+    let videos = crate::ps_streams::packets(head).filter(|(id, _)| (0xE0..=0xEF).contains(id));
+    let times = videos.filter_map(|(_, packet)| Some((pes_pts(packet)?, opens_a_gop(packet))));
+    times.take(HEADERS).collect()
 }
 
 /// The presentation time of the PES packet that starts `packet` (at its start code prefix): MPEG-2's PES header

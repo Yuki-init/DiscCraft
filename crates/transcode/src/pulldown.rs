@@ -30,6 +30,11 @@ impl Timeline {
         self.duration
     }
 
+    /// M6.1199: when the last frame starts.
+    pub(crate) fn last_start(&self) -> Option<Tick> {
+        self.starts.last().copied()
+    }
+
     /// The presented frame showing at `time` (the first before 0, the last after the end).
     pub(crate) fn frame_at(&self, time: Tick) -> usize {
         self.starts
@@ -47,6 +52,22 @@ impl Timeline {
             *self.starts.get(frame)?,
             *next.unwrap_or(&self.duration),
         ))
+    }
+
+    /// M6.1199: this timeline with its frames and its end `lead` later (the first frame shown before its own start
+    /// too).
+    pub(crate) fn later_by(mut self, lead: Tick) -> Self {
+        for start in &mut self.starts {
+            *start = Tick(start.0.saturating_add(lead.0));
+        }
+        self.duration = Tick(self.duration.0.saturating_add(lead.0));
+        self
+    }
+
+    /// M6.1199: this timeline ending at `end` (its last frame shown up to there).
+    pub(crate) fn lasting_to(mut self, end: Tick) -> Self {
+        self.duration = end;
+        self
     }
 
     /// The timeline from the presented frames' durations in fields; `None` when there are no frames.
@@ -192,7 +213,8 @@ pub(crate) fn film_times(starts: &[Tick]) -> Option<Vec<Tick>> {
 /// display order), with those of film between the times the stream says (`stamped`, in order) spaced as film. A stream
 /// need not say more than one time in 0.7 s (ITU-T H.222.0, 2.7.4), and one of film can say those of its I pictures only;
 /// the media reader counts a frame for each of the others, whatever its
-/// fields: twelve pictures of film took 24 fields, and the last of them was shown for eight. `None` when there are none.
+/// fields: twelve pictures of film took 24 fields, and the last of them was shown for eight. M6.1184: a time it says that
+/// is not the picture's own ([`own_times`]) counts as one it does not say. `None` when there are none.
 pub(crate) fn film_between_times(
     presented: &[Option<i64>],
     stamped: &[i64],
@@ -204,12 +226,7 @@ pub(crate) fn film_between_times(
         return None;
     }
     let mut times = presented.iter().copied().collect::<Option<Vec<i64>>>()?;
-    let said: Vec<usize> = times
-        .iter()
-        .enumerate()
-        .filter(|(_, time)| stamped.binary_search(time).is_ok())
-        .map(|(at, _)| at)
-        .collect();
+    let said = own_times(&times, &said_times(&times, stamped));
     // How many fields the pictures of a stretch take, and how many pictures it has.
     let mut pace: Option<(usize, usize)> = None;
     let mut changed = false;
@@ -256,8 +273,50 @@ pub(crate) fn film_between_times(
     changed.then(|| times.into_iter().map(Some).collect())
 }
 
+/// The pictures (indices into `times`, in order) whose times are among those the stream says (`stamped`, in order).
+fn said_times(times: &[i64], stamped: &[i64]) -> Vec<usize> {
+    times
+        .iter()
+        .enumerate()
+        .filter(|(_, time)| stamped.binary_search(time).is_ok())
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// A field and a half in 90 kHz: a picture of a frame is shown for two fields at least.
+const TOO_SOON_90K: i64 = 2252;
+
+/// M6.1184: of the pictures `said` whose times (`times`, 90 kHz) the stream says, those whose time is their own. No
+/// picture of a frame is shown for less than two fields: one that the stream says comes less than that after the
+/// picture right before it is not (ffmpeg's copy of a program stream writes such a time where the stream had none,
+/// one field after a picture of two fields), and is shown at its fields as one whose time the stream does not say.
+fn own_times(times: &[i64], said: &[usize]) -> Vec<usize> {
+    let mut own: Vec<usize> = Vec::with_capacity(said.len());
+    for &at in said {
+        let too_soon = own
+            .last()
+            .filter(|&&before| before.checked_add(1) == Some(at))
+            .and_then(|&before| times.get(at)?.checked_sub(*times.get(before)?))
+            .is_some_and(|gap| gap > 0 && gap < TOO_SOON_90K);
+        if !too_soon {
+            own.push(at);
+        }
+    }
+    own
+}
+
+/// M6.1184: whether the stream says a time of a picture of `presented` (90 kHz, display order) that is not its own
+/// ([`own_times`]); `stamped`: the times it says, in order.
+pub(crate) fn says_a_time_too_soon(presented: &[Option<i64>], stamped: &[i64]) -> bool {
+    let Some(times) = presented.iter().copied().collect::<Option<Vec<i64>>>() else {
+        return false;
+    };
+    let said = said_times(&times, stamped);
+    own_times(&times, &said).len() < said.len()
+}
+
 /// The start of field `field` at frame rate `rate` (two fields a frame).
-fn field_tick(rate: FrameRate, field: i64) -> Tick {
+pub(crate) fn field_tick(rate: FrameRate, field: i64) -> Tick {
     // tick_of is exact on frame boundaries; a field in between is half a frame on.
     let whole = rate.tick_of(field / 2);
     if field % 2 == 0 {
@@ -280,15 +339,14 @@ pub(crate) struct Picture {
     pub(crate) fields: u32,
 }
 
-/// The presented frames' durations in fields, in display order, as FilmCraft presents an elementary stream: from
-/// the first I picture, each picture keyed by the start of its GOP (its index there) plus its temporal_reference,
-/// those keyed before the first I picture left out (leading pictures whose references are missing).
-pub(crate) fn presented_fields(pictures: &[Picture]) -> Vec<u32> {
+/// The pictures from the first I picture on, in decode order, each keyed by the start of its GOP (its index there) plus
+/// its temporal_reference (its place in display order), with its index and fields.
+fn keyed(pictures: &[Picture]) -> Vec<(i64, usize, u32)> {
     let Some(first) = pictures.iter().position(|picture| picture.intra) else {
         return Vec::new();
     };
     let mut base = 0i64;
-    let keyed: Vec<(i64, usize, u32)> = pictures
+    pictures
         .get(first..)
         .unwrap_or_default()
         .iter()
@@ -304,7 +362,14 @@ pub(crate) fn presented_fields(pictures: &[Picture]) -> Vec<u32> {
                 picture.fields,
             )
         })
-        .collect();
+        .collect()
+}
+
+/// The presented frames' durations in fields, in display order, as FilmCraft presents an elementary stream: from
+/// the first I picture, each picture keyed by the start of its GOP (its index there) plus its temporal_reference,
+/// those keyed before the first I picture left out (leading pictures whose references are missing).
+pub(crate) fn presented_fields(pictures: &[Picture]) -> Vec<u32> {
+    let keyed = keyed(pictures);
     let Some(&(first_key, _, _)) = keyed.first() else {
         return Vec::new();
     };
@@ -314,6 +379,20 @@ pub(crate) fn presented_fields(pictures: &[Picture]) -> Vec<u32> {
         .collect();
     shown.sort_by_key(|(key, index, _)| (*key, *index));
     shown.into_iter().map(|(_, _, fields)| *fields).collect()
+}
+
+/// M6.1199: the fields that the pictures [`presented_fields`] leaves out at the head are shown for: the leading B
+/// pictures of an open GOP that the stream starts with, shown before its I picture. A disc that takes the stream as it
+/// is shows them (and counts them in the clip's length), so a conversion shows the first picture for as long.
+pub(crate) fn leading_fields(pictures: &[Picture]) -> u32 {
+    let keyed = keyed(pictures);
+    let Some(&(first_key, _, _)) = keyed.first() else {
+        return 0;
+    };
+    keyed
+        .iter()
+        .filter(|(key, _, _)| *key < first_key)
+        .fold(0_u32, |sum, (_, _, fields)| sum.saturating_add(*fields))
 }
 
 /// The start of each GOP of an elementary stream: when its first picture is shown, from the stream's first shown
@@ -410,6 +489,23 @@ pub(crate) fn scan(path: &Path) -> std::io::Result<Option<Scanned>> {
     }))
 }
 
+/// M6.1199: the MPEG-2 picture coded in `data` (an access unit: its picture header and picture coding extension, maybe
+/// after a sequence and a GOP header): whether a GOP starts with it, its temporal_reference, and how many fields it is
+/// shown for (3 with repeat_first_field, else 2). `None` without a picture, or for one that is not a frame picture of
+/// interlaced video.
+pub(crate) fn picture_in(data: &[u8]) -> Option<Picture> {
+    let mut scanner = Scanner {
+        started: true,
+        ..Scanner::default()
+    };
+    let _ = scanner.scan(data, data.len());
+    scanner
+        .pictures
+        .first()
+        .copied()
+        .filter(|_| !scanner.unsupported)
+}
+
 /// The bytes after a start code the scanner reads.
 const HEADER_BYTES: usize = 4;
 
@@ -485,7 +581,10 @@ impl Scanner {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-    use super::{FIELD, Picture, Timeline, film_between_times, film_times, presented_fields};
+    use super::{
+        FIELD, Picture, Timeline, film_between_times, film_times, leading_fields, presented_fields,
+        says_a_time_too_soon,
+    };
     use filmcraft_time::{FrameRate, Tick};
 
     const NTSC: FrameRate = FrameRate {
@@ -609,6 +708,15 @@ mod tests {
         // Display order: I(2) B(3) B(4) P(5).
         assert_eq!(presented_fields(&pictures), vec![3, 3, 2, 2]);
         assert!(presented_fields(&[picture(true, 0, false, 2)]).is_empty());
+        // M6.1199: the two left out are shown for five fields before the I picture.
+        assert_eq!(leading_fields(&pictures), 5);
+        let closed = [
+            picture(true, 0, true, 3),
+            picture(false, 2, false, 2),
+            picture(false, 1, false, 3),
+        ];
+        assert_eq!(leading_fields(&closed), 0);
+        assert_eq!(leading_fields(&[picture(true, 0, false, 2)]), 0);
     }
 
     /// The frames a disc of 23.976 pictures a second shows of a video whose frames are shown for `fields`, from field
@@ -728,5 +836,61 @@ mod tests {
         assert_eq!(film_between_times(&[Some(1), None], &[1], NTSC), None);
         let odd = [Some(i64::MIN), Some(0), Some(i64::MAX)];
         assert_eq!(film_between_times(&odd, &[i64::MIN, i64::MAX], NTSC), None);
+    }
+
+    /// M6.1184: film whose stream says, of a picture after one of two fields, that it comes one field after that one
+    /// (ffmpeg's copy of a program stream writes so where the stream said nothing) has it at its fields. It was shown a
+    /// field early, the one before for one field, and on a disc of 59.94 pictures a second that one was now and then
+    /// left out.
+    #[test]
+    fn a_time_a_field_after_the_picture_before_is_not_the_pictures_own() {
+        let at = |field: i64| 900_000 + field * 3003 / 2;
+        for first in [2, 3] {
+            let film: Vec<i64> = (0..60)
+                .map(|index| if index % 2 == 0 { first } else { 5 - first })
+                .collect();
+            let starts: Vec<i64> = film
+                .iter()
+                .scan(0, |start, fields| {
+                    let this = *start;
+                    *start += fields;
+                    Some(this)
+                })
+                .collect();
+            // Of each picture after one of two fields, by every third such: one field after that one.
+            let soon: Vec<usize> = (2..60)
+                .filter(|&index| film[index - 1] == 2)
+                .step_by(3)
+                .collect();
+            let presented: Vec<Option<i64>> = (0..60)
+                .map(|index| {
+                    let field = if soon.contains(&index) {
+                        starts[index - 1] + 1
+                    } else {
+                        starts[index]
+                    };
+                    Some(at(field))
+                })
+                .collect();
+            let mut stamped: Vec<i64> = presented.iter().flatten().copied().collect();
+            stamped.sort_unstable();
+            assert!(says_a_time_too_soon(&presented, &stamped));
+            let times = film_between_times(&presented, &stamped, NTSC).unwrap();
+            let fields: Vec<i64> = times
+                .windows(2)
+                .map(|pair| (pair[1].unwrap() - pair[0].unwrap() + 750) * 2 / 3003)
+                .collect();
+            assert_eq!(fields, film[..59], "{first} fields first");
+            // Its own times are left as they are.
+            let own: Vec<Option<i64>> = starts.iter().map(|&start| Some(at(start))).collect();
+            let mut said: Vec<i64> = own.iter().flatten().copied().collect();
+            said.sort_unstable();
+            assert!(!says_a_time_too_soon(&own, &said));
+            assert_eq!(film_between_times(&own, &said, NTSC), None);
+        }
+        // Two pictures of one time (clips joined by copying) are not taken for that.
+        let same = [Some(0), Some(0), Some(3003)];
+        assert!(!says_a_time_too_soon(&same, &[0, 3003]));
+        assert!(!says_a_time_too_soon(&[Some(0), None], &[0]));
     }
 }

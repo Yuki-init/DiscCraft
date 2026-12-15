@@ -132,6 +132,8 @@ impl OwnStill {
         let mut image =
             craft_image_codecs::decode_with(&bytes, &options).map_err(|e| error(e.to_string()))?;
         drop(bytes);
+        let bright = heif_codes(path).map(|(_, transfer)| transfer);
+        let bright = bright.filter(|transfer| matches!(transfer, 16 | 18));
         if self == Self::Noted {
             // (Without a profile, one of bright light is taken as its numbers say.)
             image.icc = Bytes::open(path).and_then(|file| match png_colours(&file) {
@@ -140,7 +142,11 @@ impl OwnStill {
             });
         }
         let (width, height) = image.dimensions();
-        let rgba = srgb_pixels(Some(self), image).map_err(|e| error(e.to_string()))?;
+        // M6.1096: HDR, and colours that no profile says, as those of a film beside it.
+        let rgba = match crate::wide_colours::still_as_a_film(&image, bright) {
+            Some(rgba) => rgba,
+            None => srgb_pixels(Some(self), image).map_err(|e| error(e.to_string()))?,
+        };
         Ok(Image8 {
             width,
             height,
@@ -319,9 +325,63 @@ fn jpeg_size(file: &Bytes) -> Option<(u32, u32)> {
 /// The size of the largest picture in the HEIF file (HEIC, AVIF) at `path`, as it is stored: the shown one, not its
 /// thumbnail or a tile of it. (Which one is shown, and whether it is turned, is known once it is read.)
 pub(crate) fn heif_size(path: &Path) -> Option<(u32, u32)> {
+    let file = Bytes::open(path)?;
+    let mut largest = None;
+    heif_properties(&file, |kind, body, _| {
+        if kind == b"ispe"
+            && let Some(sides) = body.checked_add(4).and_then(|at| file.read(at, 8))
+            && let [w0, w1, w2, w3, h0, h1, h2, h3] = *sides.as_slice()
+        {
+            let size = (
+                u32::from_be_bytes([w0, w1, w2, w3]),
+                u32::from_be_bytes([h0, h1, h2, h3]),
+            );
+            let pixels = |(width, height): (u32, u32)| u64::from(width) * u64::from(height);
+            if largest.is_none_or(|largest| pixels(size) > pixels(largest)) {
+                largest = Some(size);
+            }
+        }
+    })?;
+    largest
+}
+
+/// The colour primaries and the transfer (ITU-T H.273) the HEIF file (HEIC, AVIF) at `path` gives for a picture without a
+/// profile: of bright light (HDR: PQ, 16, or HLG, 18) when one has it, else those of the first. `None` for a file with a
+/// profile, or with none of these, or of another kind.
+fn heif_codes(path: &Path) -> Option<(u16, u16)> {
+    let file = Bytes::open(path)?;
+    let (mut codes, mut profile) = (None::<(u16, u16)>, false);
+    heif_properties(&file, |kind, body, _| {
+        // ISO/IEC 14496-12 12.1.5: the kind, the primaries, the transfer, the matrix and the range.
+        if kind != b"colr" {
+            return;
+        }
+        if let Some(&[b'n', b'c', b'l', b'x', p0, p1, t0, t1]) = file.read(body, 8).as_deref() {
+            let own = (u16::from_be_bytes([p0, p1]), u16::from_be_bytes([t0, t1]));
+            if codes.is_none_or(|codes| matches!(own.1, 16 | 18) && !matches!(codes.1, 16 | 18)) {
+                codes = Some(own);
+            }
+        } else {
+            profile = true;
+        }
+    })?;
+    codes.filter(|_| !profile)
+}
+
+/// Whether the file at `path` is a HEIC or an AVIF picture without a profile whose numbers are said to be of another light
+/// than sRGB's (M6.1096: BT.709's curve was taken back, which made it brighter than a film of the same numbers, and HDR
+/// was cut off at its reference white).
+#[must_use]
+pub fn is_heif_of_other_light(path: &Path) -> bool {
+    // (2: not said.)
+    heif_codes(path).is_some_and(|(_, transfer)| !matches!(transfer, 2 | 13))
+}
+
+/// Calls `each` with every property of the pictures in the HEIF file `file`: its kind, where its contents begin and where
+/// they end. `None` for another file, or one damaged before them.
+fn heif_properties(file: &Bytes, mut each: impl FnMut(&[u8; 4], u64, u64)) -> Option<()> {
     /// The most boxes looked through in one.
     const MOST_BOXES: u32 = 1024;
-    let file = Bytes::open(path)?;
     // The contents of the first box `kind` between two places of the file.
     let find = |(mut at, end): (u64, u64), kind: &[u8; 4]| {
         for _ in 0..MOST_BOXES {
@@ -340,27 +400,14 @@ pub(crate) fn heif_size(path: &Path) -> Option<(u32, u32)> {
     let (meta, end) = find((0, file.length), b"meta")?;
     let properties = find((meta.checked_add(4)?, end), b"iprp")?;
     let (mut at, end) = find(properties, b"ipco")?;
-    let mut largest = None;
     for _ in 0..MOST_BOXES {
         let Some((kind, body, next)) = file.heif_box(at, end) else {
             break;
         };
-        if &kind == b"ispe"
-            && let Some(sides) = file.read(body.checked_add(4)?, 8)
-            && let [w0, w1, w2, w3, h0, h1, h2, h3] = *sides.as_slice()
-        {
-            let size = (
-                u32::from_be_bytes([w0, w1, w2, w3]),
-                u32::from_be_bytes([h0, h1, h2, h3]),
-            );
-            let pixels = |(width, height): (u32, u32)| u64::from(width) * u64::from(height);
-            if largest.is_none_or(|largest| pixels(size) > pixels(largest)) {
-                largest = Some(size);
-            }
-        }
+        each(&kind, body, next);
         at = next;
     }
-    largest
+    Some(())
 }
 
 /// Whether the file at `path` is a PNG whose Exif data turn or mirror it (M6.1049: a title's still turned it, a menu did

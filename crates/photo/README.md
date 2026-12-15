@@ -12,6 +12,9 @@ PhotoCraft 連携と、画像のファイルの読み込み。PSD / PSB / `.pcra
   1/2、1/4、1/8 の絵を作る（プログレッシブも）。PNG は `png` クレートで 1 行ずつ、TIFF は
   `craft-image-codecs` の `TiffBands` で何行かずつ読み（M6.1079）、sRGB にして、覆う画素の平均を取る。ほかの形式（HEIC、AVIF、WebP など）は
   全体を読んでから小さくする: 大きなものを同時に読むのは 2 つまで。JPEG で自分で読まないもの（算術符号、12 ビット、可逆、4 色）と壊れたものも同じ。
+- HDR（PQ、HLG）と、プロファイルでなく番号（ITU-T H.273）で書かれた広い色は `wide_colours` モジュール（M6.1096）: `disccraft-transcode` が
+  動画を変換するのと同じ 1 つの計算（`WideColours`）で、同じ場面の写真と動画が同じ色になる。BT.2100 の HLG と PQ を BT.709 にする
+  ところは FilmCraft の公開 API（`filmcraft-color` の `InputTransform`）を使う。HEIC と AVIF のデコーダーは光の量を返すので、ファイルの数値に戻してから通す。
 - `craft-image-codecs` と `craft-cms` は、PhotoCraft の使う craft-libs のコミットに合わせる（同じものを 2 つ入れないため）。
 
 ## 見分けに使った資料
@@ -31,6 +34,22 @@ PhotoCraft 連携と、画像のファイルの読み込み。PSD / PSB / `.pcra
 | 絵の大きさ: GIF の論理画面、BMP の `BITMAPINFOHEADER`、WebP の `VP8X` / `VP8 ` / `VP8L` | GIF89a 仕様 §18、Microsoft の BITMAPINFOHEADER の説明、RFC 9649 §2.5〜2.7 と RFC 6386 §9.1 |
 | Exif の色空間、互換性の指標 `R03`（DCF オプション色空間 = Adobe RGB） | CIPA DC-008（Exif 2.32）4.6.3、4.6.5、4.6.7 |
 
+## HDR と広い色に使った資料
+
+`wide_colours`（M6.1096）は次のものから。どれも ITU のサイトで無料で公開されている。
+
+| もの | 資料 |
+|---|---|
+| HLG と PQ の曲線、HLG の表示の式（OOTF）とシステムガンマ 1.2 | ITU-R BT.2100-3 の表 4 と 5 |
+| 100 cd/m² の画面の HLG のシステムガンマ（約 0.85） | ITU-R BT.2390-11 の 6.2 |
+| 基準の白 203 cd/m²（HLG の 75 %、PQ の 58 %）、明るいところを縮める曲線（EETF） | ITU-R BT.2408-9 の 2.1、2.2 と Annex 5 |
+| BT.2020 と BT.709 の原色の変換 | ITU-R BT.2087（BT.709 から）、BT.2407（BT.709 へ） |
+| 原色、伝達特性、行列の番号 | ITU-T H.273 の表 2〜4 |
+| HEIF の `colr` の `nclx` | ISO/IEC 14496-12 12.1.5 |
+
+BT.2408 は HLG を SDR にするときの基準の白を決めていない（BT.2446 は 3 つのやり方を並べる）。DiscCraft は、BT.2100 の表示の式を SDR の画面の
+明るさに当てるやり方を選んだ。持ち込まれる HLG の多くはスマートフォンのもので、スマートフォンもこう見せる。
+
 ## JPEG を小さく読むのに使った資料
 
 `jpeg` は ITU-T T.81（1992 年 9 月）から書いた: マーカーとヘッダー（Annex B）、ハフマンのベースラインとプログレッシブの復号
@@ -44,6 +63,10 @@ PhotoCraft 連携と、画像のファイルの読み込み。PSD / PSB / `.pcra
 
 - `tests/still_colours.rs`: Adobe RGB の 4 色を、定義（ガンマ 563/256 と原色）から手で計算した sRGB の値と比べる（差は 1 以内）。
   PNG に数で書かれた色（M6.1081）は、12 通りのファイルを Edge が表示した色と比べる（差は 2 以内）。
+- 同じテストの `a_still_has_the_colours_of_a_film`（M6.1096）: 24 色の `tests/data/many_colours.avif`（自分で作った数値の並びを ffmpeg の
+  libaom で符号化した 10 ビット）と PNG の色の番号を書き換えて、9 通りの色を `WideColours` の値と比べる。`WideColours` の値そのものは、上の資料から
+  別に書いた計算と 1 以内、SDR の BT.2020 は zscale と 0.5 以内で同じ。PQ は libplacebo の `bt.2390` と同じ形で、50 cd/m² で同じ、100〜200 cd/m² では
+  libplacebo が 10〜16 明るい（曲線の始まりが違う）。動画の側は `disccraft-transcode` の `tests/wide_colours.rs`。
 - `tests/data/four_colours.heic` は Windows の HEIF エンコーダー、`four_colours.avif` は ffmpeg（libaom）で、自分で描いた
   4 色の絵から作った。ffmpeg の読む色と同じ。
 - `src/jpeg.rs` と `tests/large_pictures.rs`（M6.1045）: 小さく読んだ JPEG を、全体を読んで同じ大きさに平均した絵と比べる。

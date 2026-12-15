@@ -15,6 +15,18 @@ aligned in a right-justified column, and descriptions appear in small text below
 Settings other than menus are saved to this computer's configuration (`config.toml`) and apply to all projects. Menu
 settings are saved with the project.
 
+To put the preferences back to their defaults, hold Ctrl+Shift while DiscCraft starts, as in Encore: press them before
+you start DiscCraft and keep them down until its window appears (Windows only; a DiscCraft already running is not
+reset). DiscCraft asks first: **Ctrl and Shift were held down as DiscCraft started.** **Reset the preferences to their
+defaults?** **Don't Reset**, the default (Enter, Esc and closing the question too), starts DiscCraft with the
+preferences as they were: holding Ctrl+Shift while clicking a program's icon in the taskbar or Start also runs it as
+administrator on Windows, and that resets nothing unasked. With **Reset**, everything on these pages goes back, the
+language too, and the status bar says
+**Preferences reset to their defaults (Ctrl+Shift held at start)**. The workspaces and their layouts, the recent
+projects, the column widths, your quality presets ([Quality Presets](05-assets.md#quality-presets)) and **Window ▸ Tools** stay, and so do the appearance and the themes
+the other Craft apps share. The settings file's previous contents stay as its backup
+([2.4](02-getting-started.md#24-where-settings-are-stored)).
+
 ## 18.1 General
 
 - **Default TV Standard**: The default for new projects (NTSC / PAL).
@@ -25,6 +37,8 @@ settings are saved with the project.
   unsaved changes at this interval. If DiscCraft ends unexpectedly, the next start shows **Recover Unsaved Work**:
   **Recover** opens what was in it (unsaved, saving to the original file), **Discard** deletes the copy, and closing the
   dialog asks again at the next start.
+- **Play a sound when a build or a disc is done** (on at first): The system's sound when a build or a disc writing has ended
+  or failed ([14.5](14-build.md#145-build-progress)). On Linux it needs `canberra-gtk-play`.
 - **Check for Updates at Startup** (default off): Asks GitHub for a newer release each time DiscCraft starts. When off,
   DiscCraft asks only when you choose **Help ▸ Check for Updates…** ([23. Troubleshooting](23-troubleshooting.md#23-troubleshooting)).
 
@@ -111,10 +125,15 @@ which computer builds it).
 - **Installed RAM**
 - **Transcodes at a time**: Automatic (number of processor cores) or a specific number. Builds and "Transcode Now"
   convert multiple titles simultaneously, using memory for each conversion; reduce the number if you want to leave
-  memory for other applications. Of videos in H.264, HEVC, VP8, VP9 and AV1, no more than eight are converted at a time,
-  as more take longer. H.264 that the processor makes for a Blu-ray in one pass is converted in stretches when
-  the clip is 20 seconds or longer: as many at a time as this number, up to eight (about 0.7 GB of memory each for 1080p),
-  and in no more than half of the installed memory.
+  memory for other applications. On Automatic, videos in H.264, HEVC, VP8, VP9 and AV1 are converted for a DVD one at a
+  time for every eight threads of the processor, at least two and no more than eight, as more take longer; choose a number,
+  and it is that many, up to eight. Of any video, no more are converted at a time than fit in half of the installed memory and in three
+  quarters of what is free when the conversion starts. H.264 that the processor makes for a Blu-ray in one pass is
+  converted in stretches when the clip is 20 seconds or longer: one at a time for every four threads, up to this number
+  and up to eight (about 0.7 GB of memory each for 1080p). With fewer than eight threads, or with 1 here, the clip is
+  converted in one piece. The other clips of a title (shorter ones, and those in two passes) are converted several at a
+  time, as many as there would be stretches. While DiscCraft converts, Windows gives DiscCraft's window and what plays in it
+  the processor first, and the other programs too, unless something plays in DiscCraft.
 - **Use the hardware encoder for HD H.264** (Windows. Selectable only when a graphics card encoder is found. Off by
   default): Encodes Blu-ray 1080p and 720p H.264 using hardware instead of the processor. Interlaced H.264 (1080i, and
   an SD Blu-ray's 480i and 576i) is encoded by hardware only on an NVIDIA graphics card that can encode fields (the
@@ -122,7 +141,8 @@ which computer builds it).
   stream (`.m2ts` / `.ts` / `.mts`)
   (4K or 1440p sources, for example; HDR in HLG or PQ and BT.2020 too, its colors converted as the processor
   converts them), is decoded and encoded inside the card, without pictures coming back to
-  the processor, also at another frame rate than the disc's (each frame shows the picture of its time), with black
+  the processor, also at another frame rate than the disc's (each frame shows the picture of its time, or that of the film when the file
+  has film in more pictures a second, in 8 bits: chapter 5), with black
   bars beside or above and below a picture of another shape, turned upright as its file says (as a phone's often
   is), and as fields on a 1080i disc. An interlaced source goes inside the card too: when the disc is interlaced at
   its height and frame rate (1080i), its fields stay apart, scaled across only; on a disc of another height or rate, or

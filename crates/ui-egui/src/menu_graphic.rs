@@ -120,7 +120,7 @@ impl DiscCraftApp {
     }
 
     /// The frame rectangle of each graphic (the dragged one where it is being dragged to).
-    fn graphic_rects(&self, menu: &Menu) -> Vec<Rect> {
+    pub(crate) fn graphic_rects(&self, menu: &Menu) -> Vec<Rect> {
         menu.graphics
             .iter()
             .enumerate()

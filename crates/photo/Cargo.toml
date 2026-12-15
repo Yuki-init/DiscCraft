@@ -19,6 +19,8 @@ resvg.workspace = true
 # M6.797: pictures with a colour profile of their own, HEIC and AVIF pictures (`heif`, `avif-decode`).
 craft-cms.workspace = true
 craft-image-codecs = { workspace = true, features = ["tiff", "webp", "heif", "avif-decode", "cms"] }
+# M6.1096: wide and bright (HDR) colours as a disc shows them.
+filmcraft-color.workspace = true
 # Inflates a PNG's colour profile.
 miniz_oxide.workspace = true
 # Reads a large PNG a row at a time (M6.1045).

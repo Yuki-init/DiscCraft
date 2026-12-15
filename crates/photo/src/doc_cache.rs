@@ -1,14 +1,14 @@
 //! M6.693: the layered documents (PSD, PSB, PhotoCraft) and pictures PhotoCraft has read, kept while their files stay
 //! as they were.
 //!
-//! PhotoCraft's reader starts some 30 threads for each file it reads (photocraft#19880): 13 ms on a quiet machine, but
-//! seconds on a busy one, and DiscCraft asks for the same menu PSD again and again (its pictures, its buttons, its
-//! layers, its pages, the check, the build). Each file is read once for as long as its size and modification time
-//! stay the same (Edit in PhotoCraft writes it, and the next ask reads it again); what was read is shared, not copied,
-//! by every caller on every thread, and one read serves the callers that ask for a file while it is being read.
-//! What is kept is bounded by an estimate of the read documents' pixels (the least lately used go first). M6.775: what
-//! needs more documents at once than are kept (a menu of many PSDs) would have them let each other go for ever while it
-//! does not wait for their reads; one let go again and again is waited for ([`keeps_going`]).
+//! PhotoCraft reads a menu PSD in 2 to 30 ms on a quiet machine, but a 1920 x 1080 one takes seconds on a busy one (any
+//! did until M9.164, photocraft#19880), and DiscCraft asks for the same menu PSD again and again (its pictures, its
+//! buttons, its layers, its pages, the check, the build). Each file is read once for as long as its size and
+//! modification time stay the same (Edit in PhotoCraft writes it, and the next ask reads it again); what was read is
+//! shared, not copied, by every caller on every thread, and one read serves the callers that ask for a file while it is
+//! being read. What is kept is bounded by an estimate of the read documents' pixels (the least lately used go first).
+//! M6.775: what needs more documents at once than are kept (a menu of many PSDs) would have them let each other go for
+//! ever while it does not wait for their reads; one let go again and again is waited for ([`keeps_going`]).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

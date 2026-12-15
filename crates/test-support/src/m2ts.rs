@@ -23,7 +23,7 @@ pub struct Pes {
 
 /// The CRC_32 of a section (Annex A: x^32 + x^26 + x^23 + x^22 + x^16 + x^12 + x^11 + x^10 + x^8 + x^7 + x^5 + x^4 +
 /// x^2 + x + 1, the register starting at all ones).
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for byte in data {
         crc ^= u32::from(*byte) << 24;
@@ -40,7 +40,7 @@ fn crc32(data: &[u8]) -> u32 {
 
 /// A section of `table_id` with `body` (what follows section_length's last_section_number, before the CRC): the
 /// section_syntax_indicator set, version 0, current, one section.
-fn section(table_id: u8, extension: u16, body: &[u8]) -> Vec<u8> {
+pub(crate) fn section(table_id: u8, extension: u16, body: &[u8]) -> Vec<u8> {
     // From transport_stream_id / program_number to the CRC.
     let length = 5 + body.len() + 4;
     let mut section = vec![
@@ -59,7 +59,7 @@ fn section(table_id: u8, extension: u16, body: &[u8]) -> Vec<u8> {
 
 /// The bytes of a PES packet (Table 2-21): the optional header with the PTS (PTS_DTS_flags '10') and, with an
 /// extension, the PES extension of PES_extension_flag_2 holding the stream_id_extension.
-fn pes_bytes(pes: &Pes) -> Vec<u8> {
+pub(crate) fn pes_bytes(pes: &Pes) -> Vec<u8> {
     let mut optional = Vec::new();
     if let Some(pts) = pes.pts {
         let pts = pts & 0x1_FFFF_FFFF;

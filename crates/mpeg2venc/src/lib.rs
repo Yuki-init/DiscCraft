@@ -13,6 +13,7 @@
     clippy::unreachable
 )]
 
+mod among;
 mod bitwriter;
 mod color;
 mod dct;
@@ -30,8 +31,9 @@ mod vlc;
 use std::error::Error;
 use std::fmt;
 
+pub use among::{Gop, Shown, one_frame_each, show_as};
 pub use held::{HeldPicture, hold_start};
-pub use longer::{hold_end, hold_still, without_last};
+pub use longer::{GroupPicture, hold_end, hold_still, hold_within, without_last};
 pub use opening::{close_start, without_leading};
 
 /// Error returned by the encoder.

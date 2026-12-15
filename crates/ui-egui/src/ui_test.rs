@@ -34,6 +34,13 @@ pub(crate) struct Window {
     pub(crate) shown: Vec<(String, egui::Rect)>,
     /// The pictures the last pass painted (a texture and where: the menu viewer's canvas is its menu's).
     pub(crate) images: Vec<(egui::TextureId, egui::Rect)>,
+    /// What assistive technology was told of the last pass, with `ctx.enable_accesskit()` ([`Window::unnamed`]).
+    nodes: Vec<(egui::accesskit::NodeId, egui::accesskit::Node)>,
+    /// The boxes the last pass drew in the line of the keyboard's mark (M6.1186, [`crate::accessible::mark_focus`]).
+    pub(crate) focus_marks: Vec<egui::Rect>,
+    /// Whether the UI runtime takes the window's keys before each pass, as the app has it do from eframe's
+    /// `raw_input_hook` (`framework_input`): the keys of its window commands (Ctrl+F6 to the next panel).
+    pub(crate) runtime_keys: bool,
     _sandbox: Sandbox,
 }
 
@@ -62,6 +69,9 @@ impl Window {
             cut: Vec::new(),
             shown: Vec::new(),
             images: Vec::new(),
+            nodes: Vec::new(),
+            focus_marks: Vec::new(),
+            runtime_keys: false,
             _sandbox: sandbox,
         }
     }
@@ -141,9 +151,15 @@ impl Window {
         }
         change(&mut input);
         let app = &mut self.app;
+        if self.runtime_keys {
+            app.framework_input(&self.ctx);
+        }
         let mut output = self.ctx.run_ui(input, |ui| app.ui(ui));
         app.dialogs.show_pending(None::<&eframe::Frame>);
         output.textures_delta.clear();
+        if let Some(update) = output.platform_output.accesskit_update.take() {
+            self.nodes = update.nodes;
+        }
         self.cut.clear();
         for clipped in &output.shapes {
             cuts(
@@ -161,6 +177,10 @@ impl Window {
         }
         self.shown = shown;
         self.images = pictures;
+        self.focus_marks.clear();
+        for clipped in &output.shapes {
+            focus_marks(&clipped.shape, &mut self.focus_marks);
+        }
         &self.shown
     }
 
@@ -200,6 +220,69 @@ impl Window {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         self.settle()
+    }
+
+    /// What the last pass drew that takes clicks and does not say what it is, after `ctx.enable_accesskit()`.
+    pub(crate) fn unnamed(&self) -> Vec<crate::sweep_tests::Unnamed> {
+        crate::sweep_tests::unnamed_widgets(&self.ctx, &self.nodes, &self.shown)
+    }
+
+    /// M6.1186: the rows of the last pass whose list's keys do not go to them
+    /// ([`crate::sweep_tests::rows_without_keys`]).
+    pub(crate) fn unkeyed(&self) -> Vec<crate::sweep_tests::Unnamed> {
+        crate::sweep_tests::rows_without_keys(&self.ctx, &self.nodes)
+    }
+
+    /// What assistive technology was told of the last pass, by the id of each, after `ctx.enable_accesskit()`.
+    pub(crate) fn told(&self) -> &[(egui::accesskit::NodeId, egui::accesskit::Node)] {
+        &self.nodes
+    }
+
+    /// The last pass's node named `name` (the last of them).
+    pub(crate) fn told_as(&self, name: &str) -> Option<&egui::accesskit::Node> {
+        let found = self.nodes.iter().rev();
+        found
+            .map(|(_, node)| node)
+            .find(|node| node.label() == Some(name))
+    }
+
+    /// Assistive technology asks for `action` of what is named `name`; then the window settles.
+    pub(crate) fn ask(&mut self, name: &str, action: egui::accesskit::Action) {
+        let (id, _) = self
+            .nodes
+            .iter()
+            .rev()
+            .find(|(_, node)| node.label() == Some(name))
+            .unwrap_or_else(|| {
+                let names: Vec<_> = self
+                    .nodes
+                    .iter()
+                    .filter_map(|(_, node)| node.label())
+                    .collect();
+                panic!("nothing named {name:?}: {names:?}")
+            });
+        self.ask_of(*id, action);
+    }
+
+    /// Assistive technology asks for `action` of the node `id`; then the window settles.
+    pub(crate) fn ask_of(&mut self, id: egui::accesskit::NodeId, action: egui::accesskit::Action) {
+        let request = egui::accesskit::ActionRequest {
+            action,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: id,
+            data: None,
+        };
+        let _ = self.pass(vec![egui::Event::AccessKitActionRequest(request)]);
+        let _ = self.settle();
+    }
+
+    /// The names of the last pass's buttons, and whether each can be pressed, after `ctx.enable_accesskit()`.
+    pub(crate) fn buttons(&self) -> Vec<(String, bool)> {
+        self.nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::Button)
+            .map(|(_, node)| (node.label().unwrap_or("").to_owned(), !node.is_disabled()))
+            .collect()
     }
 
     /// Whether the last pass painted `text`.
@@ -281,7 +364,7 @@ impl Window {
     }
 
     /// Where `rect` of the menu in the viewer is on the screen: the menu's picture is the canvas (the frame's pixels are
-    /// not square, so x and y scale apart).
+    /// not square, so x and y scale apart). (The largest of them: the Project panel's head has it small.)
     pub(crate) fn on_menu_canvas(&self, rect: disccraft_project::Rect) -> egui::Rect {
         let cached = self
             .app
@@ -291,8 +374,9 @@ impl Window {
         let canvas = self
             .images
             .iter()
-            .find(|(texture, _)| *texture == cached.handle.id())
+            .filter(|(texture, _)| *texture == cached.handle.id())
             .map(|(_, rect)| *rect)
+            .max_by(|one, other| one.area().total_cmp(&other.area()))
             .expect("the menu's picture painted");
         crate::menu_editor::to_canvas(rect, (cached.width, cached.height), canvas)
     }
@@ -348,6 +432,18 @@ impl egui::DroppedFile for Dropped {
 
     fn bytes(&self) -> Result<Vec<u8>, String> {
         std::fs::read(&self.0).map_err(|error| error.to_string())
+    }
+}
+
+/// The boxes stroked in the line of the keyboard's mark (Craft's focus colour) in `shape`.
+fn focus_marks(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+    let line = egui::Color32::from(crate::theme::FOCUS_OUTLINE);
+    match shape {
+        egui::Shape::Rect(rect) if rect.stroke.color == line && rect.stroke.width > 0.0 => {
+            out.push(rect.rect);
+        }
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| focus_marks(shape, out)),
+        _ => {}
     }
 }
 

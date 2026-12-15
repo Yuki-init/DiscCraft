@@ -162,6 +162,12 @@ fn copies_are_written_one_after_the_other() {
         window.app.status,
         tlf!("{copies} discs written and verified", copies = 2)
     );
+    // M6.1144: the dialog says so until OK, and the sound was heard for each disc.
+    assert!(window.shows(tl!("Build Progress")), "{:?}", window.shown);
+    assert!(window.shows(&window.app.status) && !window.shows(tl!("Open Folder")));
+    assert_eq!(window.app.progress_watch.sounded, Some(true));
+    let _ = window.click(tl!("OK"));
+    assert!(!window.shows(tl!("Build Progress")), "{:?}", window.shown);
     let written = recorder.written.lock().unwrap();
     assert_eq!(written.len(), 3);
     for (request, bytes) in written.iter() {

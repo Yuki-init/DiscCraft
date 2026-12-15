@@ -15,7 +15,7 @@ pub fn set_parallel_transcodes(most: usize) {
 
 /// How many of `jobs` run at a time: one a core, no more than was set, and at least one.
 fn workers_for(jobs: usize) -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let cores = disccraft_transcode::threads();
     let most = match MOST_AT_A_TIME.load(Ordering::Relaxed) {
         0 => cores,
         most => most.min(cores),

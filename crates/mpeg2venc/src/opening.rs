@@ -119,7 +119,7 @@ pub(crate) fn renumber(unit: &mut [u8], found: &Headers, number: u16) -> Option<
 
 /// The first pictures of the stream `head`, at most `most` of them and one more, each from the first header after the
 /// slices of the one before.
-fn units(head: &[u8], most: usize) -> Vec<&[u8]> {
+pub(crate) fn units(head: &[u8], most: usize) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let (mut start, mut sliced, mut at) = (0_usize, false, 0_usize);
     while let Some((found, code)) = next_start_code(head, at) {

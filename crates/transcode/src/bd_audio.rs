@@ -24,8 +24,6 @@ const MAX_UNITS: usize = 20_000_000;
 pub(crate) struct Frames {
     /// What they are, as the errors name them (`DTS core`).
     pub(crate) name: &'static str,
-    /// The extension of the file they go into (`dts`).
-    pub(crate) extension: &'static str,
     /// The frames an access unit (one PES packet's payload) holds, in order: where each lies in it and how long it
     /// plays (90 kHz). None when it holds none of them.
     pub(crate) of_unit: fn(&[u8]) -> Vec<(Range<usize>, i64)>,
@@ -125,7 +123,7 @@ pub(crate) fn extract(
     let name = kind.name;
     let fail = |message: String| TranscodeError::Decode(format!("{}: {message}", out.display()));
     let stopped = || fail("stopped".to_owned());
-    let partial = out.with_extension(format!("{}.part", kind.extension));
+    let partial = disccraft_project::part_of(out);
     let created = std::fs::File::create(&partial).map_err(|error| fail(error.to_string()))?;
     let mut writer = std::io::BufWriter::with_capacity(1 << 20, created);
     let mut written = 0usize;
@@ -192,7 +190,7 @@ pub(crate) fn extract(
         let _ = std::fs::remove_file(&partial);
         return Err(error);
     }
-    std::fs::rename(&partial, out).map_err(|error| fail(error.to_string()))?;
+    disccraft_project::finish_file(&partial, out).map_err(|error| fail(error.to_string()))?;
     Ok(written)
 }
 

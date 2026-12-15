@@ -35,7 +35,10 @@ pub use model::{
     ButtonModel, CellCommand, Cmd, DiscModel, MenuPgcModel, ParentalModel, TitleModel,
     TitleSetModel, load_video_ts, load_video_ts_from,
 };
-pub use verify::{DiscFormat, Problem, Severity, VerifyReport, counted, verify_disc, verify_files};
+pub use verify::{
+    DiscFormat, Problem, Severity, StreamFacts, VerifyReport, counted, verify_disc, verify_files,
+    verify_streams,
+};
 
 /// Errors returned by the DVD VM simulator.
 #[derive(Debug, Error)]

@@ -206,9 +206,12 @@ effort.
 2. Select the menu and open the **Motion** tab on its sheet. Choose the video in **Video**. The first frame
    appears behind the buttons, and buttons and shapes remain intact. For menus created from PSDs, the video replaces the
    bottom-most layer of the PSD, with other layers remaining on top of the video.
-3. Set **Loop** (seconds of video used for the menu, 1 to 30; 10 at first), **Loop #** (**None** to play once, a number,
+3. Set **Loop** (seconds of video used for the menu, 1 to 30; at first the length of the video), **Loop #** (**None** to play once, a number,
    or **Infinite**), and **Loop Point** if you do not want it to start from the beginning. The menu is as long as its
-   **Loop**; only a menu without a video has a **Duration** to set (up to 254 seconds).
+   **Loop**; only a menu without a video has a **Duration** to set (up to 254 seconds). As some players stop for a moment
+   at each repeat, a short loop is on the disc several times in a row: on a DVD until it makes 10 seconds or more (two
+   times for 8 seconds), on a Blu-ray Disc about 30 seconds of a loop shorter than 20 seconds (four times for 8 seconds,
+   three for 10, two for 15). It plays as often as **Loop #** says, and takes that much more room.
 4. Set the **End Action**, which is the destination when the loops or the time run out. Without an End Action, a motion
    menu repeats (with **Loop #** at **None** it stops on the last frame), and a still menu stays until a button is
    pressed.
@@ -244,7 +247,7 @@ slide.
 | Method | How To | Best For |
 |---|---|---|
 | Drag and drop | Drop a timeline, slideshow, playlist, or chapter playlist from the Project panel onto the canvas to add a button there with name and link attached. Drop a chapter marker from the Timeline Viewer onto a button in the Menu Viewer to link the button to that chapter (out of the timeline the marker stays put and carries the link) | While creating menus, when items or chapters are nearby |
-| **Link** field | Select a button and choose the destination on its sheet. The button list shows timelines themselves and their chapters. The list is grouped under a heading for each kind and opens with the current destination in view. With many destinations a filter box appears at the top: type to narrow the list (the arrow keys move through it, Enter chooses, Esc closes). The ▶ on the right has Cut / Copy / Paste / Delete and a submenu for each menu and timeline (the current destination is shown selected), **Link Back to Here** (back to the field's own item: a button's own menu with that button, a timeline from its start), **Last menu**, **Resume** (a menu's buttons and end action only: from a menu brought up with the remote's Menu button during a title, back to where the title was; on a Blu-ray pop-up menu it closes the menu and playback goes on) and **Stop** | When setting destinations for multiple buttons sequentially |
+| **Link** field | Select a button and choose the destination on its sheet. The button list shows timelines themselves and their chapters. The list is grouped under a heading for each kind and opens with the current destination in view. With many destinations a filter box appears at the top: type to narrow the list (the arrow keys move through it, Enter chooses, Esc closes). The ▶ on the right has Cut / Copy / Paste / Delete and a submenu for each menu and timeline (the current destination is shown selected), **Link Back to Here** (back to the field's own item: a button's own menu with that button, a timeline from its start), **Last menu**, **Resume** (a menu's buttons and end action only: from a menu brought up with the remote's Menu button during a title, back to where the title was; on a Blu-ray pop-up menu it closes the menu and playback goes on) and **Stop**. In the Menu Viewer the same list is **Link**, at the top of a button's right-click menu, for all the selected buttons | When setting destinations for multiple buttons sequentially |
 | Pick whip | Drag the circle to the left of the field to an item in the Project panel, a box in the Flowchart, a chapter marker, or a menu button | When the destination is far down a long list |
 | **Object ▸ Specify Link…** (Ctrl+L) | A dialog listing all items by type. For buttons, you can also set switching audio and subtitles | When viewing the whole project in one list, or setting tracks together |
 | Flowchart | Drag from a button port to another node, or right-click a node and choose **Specify Link…** | While drawing navigation, when wanting to see destinations |

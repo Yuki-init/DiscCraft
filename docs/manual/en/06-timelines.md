@@ -67,7 +67,9 @@ junction (up to 99 clips per title).
 - For program stream (`.mpg` / `.vob`) and transport stream (`.ts` and the like) clips, chapters and trims also snap to
   GOP boundaries.
 - Chapter snapping is decided clip by clip. In a clip that is converted, a chapter stays at the frame where you set it;
-  in an MPEG-2 clip that goes onto the disc as it is, it moves to the start of a GOP of that clip.
+  in an MPEG-2 clip that goes onto the disc as it is, it moves to the start of a GOP of that clip. Where two chapters come
+  to be in one GOP on a DVD (they were set while the clip was to be converted, for example), one starts at the GOP beside
+  it, and the project check says so.
 
 Dropping audio and subtitle assets into the Timeline Viewer places them in the first Audio Track / Subtitle Track.
 
@@ -110,11 +112,13 @@ file does not have the track's stream plays the first one.
 The sound of a MOV from a professional camera or an editing program is often one mono track for each channel. Two such
 tracks of plain samples (PCM) that are alike in rate, length and language are the left and the right side of one stereo
 track: the timeline gets one audio track for both. Its stream is the first of the two. The second one can still be
-chosen, and is heard alone.
+chosen, and is heard alone. When the MOV names the speaker of each track (a film's 5.1 in six mono tracks, for example),
+all of them are one 5.1 track instead, in whatever order they are; a stereo mix behind them is a track of its own.
+Compressed tracks (AAC) are put together only when the file names them.
 
 Audio clips on a track can be moved left or right to adjust their start position (in frames). The beginning of the track
-becomes silent by the amount moved. For Dolby Digital (AC-3) files, silence is prepended in the same format without
-re-encoding. WAV files have silence added and remain PCM. Other audio formats have silence added and are converted to
+becomes silent by the amount moved. For Dolby Digital (AC-3) files, and Dolby Digital in a video, silence is
+prepended in the same format without re-encoding. WAV files have silence added and remain PCM. Other audio formats have silence added and are converted to
 Dolby Digital.
 
 > **Details**
@@ -123,8 +127,8 @@ Dolby Digital.
 > - Dragging the left or right edge of a clip trims it (in frames).
 > - Remaining audio stays at its original position, so trimming the start moves the clip's beginning with it.
 > - Dragging edges outward restores the file to its full length from start to end.
-> - Trimmed Dolby Digital files are cut only at frame boundaries (32 ms) without re-encoding. Trimmed WAV files remain
->   PCM. Other audio is cut and converted to Dolby Digital.
+> - Trimmed Dolby Digital (of a file of its own, or in a video) is cut only at frame boundaries (32 ms) without
+>   re-encoding. Trimmed WAV files remain PCM. Other audio is cut and converted to Dolby Digital.
 > - Trimmed DTS is cut only at frame boundaries (10.7 ms) without re-encoding.
 > - Monitor and Preview also play the trimmed range.
 > - You can place multiple clips on one track (up to 99): Right-click the track at the desired start position and choose

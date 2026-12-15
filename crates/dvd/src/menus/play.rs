@@ -9,7 +9,7 @@ use disccraft_mpeg2venc::{Frame420, rgb_to_frame420, rgb_to_frame420_fields};
 use disccraft_project::{Menu, Project};
 use disccraft_transcode::hd::{AccessUnit, H264Frames, HdOptions};
 use disccraft_transcode::{
-    MenuVideo, MenuVideoFrame, Standard, TranscodeError, TranscodeOptions, encode_frames,
+    MenuRoom, MenuVideo, MenuVideoFrame, Standard, TranscodeError, TranscodeOptions, encode_frames,
 };
 use rayon::prelude::*;
 
@@ -21,7 +21,7 @@ use crate::thumbnails::{InFields, MovingThumbnails, ThumbnailFrame, pictures, st
 pub(crate) const DVD_BITRATE: (u32, u32) = (6_000_000, 8_000_000);
 /// The pictures drawn at once, each on a thread of its own: the drawing (the texts, the shapes, the buttons' videos)
 /// takes longer than the encoder.
-const DRAWN_AT_ONCE: usize = 16;
+const DRAWN_AT_ONCE: u64 = 16;
 
 /// The most frames of a DVD's play kept for the encoder's second look at them: 30 seconds, the longest a video behind a
 /// menu loops (half a megabyte a frame). The ones after them are drawn again.
@@ -102,13 +102,13 @@ impl<'a> Play<'a> {
         first.ok_or_else(|| TranscodeError::Encode("motion menu produced no frames".to_string()))
     }
 
-    /// The first `frames` pictures as a DVD's MPEG-2 video, a GOP starting on the frame `loop_frame` (where the later
-    /// plays start) as well as regularly.
+    /// The pictures of `pieces`, one piece after the other, as a DVD's MPEG-2 video, a GOP starting on the frames
+    /// `gop_starts` of it (where the later plays start) as well as regularly.
     pub(super) fn dvd_video(
         &self,
         standard: Standard,
-        frames: u64,
-        loop_frame: Option<u64>,
+        pieces: &[Range<u64>],
+        gop_starts: Vec<u64>,
     ) -> Result<Vec<u8>, TranscodeError> {
         let (video_bitrate, max_bitrate) = DVD_BITRATE;
         let options = TranscodeOptions {
@@ -116,7 +116,7 @@ impl<'a> Play<'a> {
             video_bitrate,
             max_bitrate,
             wide: self.project.menus_wide(),
-            gop_starts: loop_frame.into_iter().collect(),
+            gop_starts,
             ..TranscodeOptions::default()
         };
         let top_first = self.top_first()?;
@@ -132,31 +132,45 @@ impl<'a> Play<'a> {
         // The frames are gone over twice, and drawn once while they fit.
         let still = self.is_still();
         let mut kept: Vec<Frame420> = Vec::new();
+        let frames = pieces.iter().map(|piece| piece.end - piece.start).sum();
         encode_frames(
             frames,
             &mut |take| {
-                for (index, frame) in (0..).zip(&kept) {
-                    take(index, frame)?;
+                let mut at = 0..frames;
+                let mut next = |frame: &Frame420| at.next().map_or(Ok(()), |at| take(at, frame));
+                for piece in pieces {
+                    let start = usize::try_from(piece.start).unwrap_or(usize::MAX);
+                    let end = usize::try_from(piece.end).unwrap_or(usize::MAX);
+                    let there = kept.get(start..end.min(kept.len())).unwrap_or_default();
+                    there.iter().try_for_each(&mut next)?;
+                    let drawn = piece.start + u64::try_from(there.len()).unwrap_or(u64::MAX);
+                    self.each(
+                        drawn..piece.end,
+                        &frame420,
+                        &mut |index, frame: &Frame420| {
+                            if !still
+                                && kept.len() < KEPT_FRAMES
+                                && u64::try_from(kept.len()).is_ok_and(|kept| kept == index)
+                            {
+                                kept.push(frame.clone());
+                            }
+                            next(frame)
+                        },
+                    )?;
                 }
-                let drawn = u64::try_from(kept.len()).unwrap_or(u64::MAX);
-                self.each(drawn..frames, &frame420, &mut |index, frame: &Frame420| {
-                    if !still && kept.len() < KEPT_FRAMES {
-                        kept.push(frame.clone());
-                    }
-                    take(index, frame)
-                })
+                Ok(())
             },
             top_first,
             &options,
         )
     }
 
-    /// The first `frames` pictures as the video of a Blu-ray disc with HD menus, a GOP starting on the frame
-    /// `loop_frame`.
+    /// The pictures of `pieces`, one piece after the other, as the video of a Blu-ray disc with HD menus, a GOP starting on
+    /// the frame `loop_frame` of it.
     pub(super) fn hd_video(
         &self,
         options: &HdOptions,
-        frames: u64,
+        pieces: &[Range<u64>],
         loop_frame: Option<u64>,
     ) -> Result<(Vec<u8>, Vec<AccessUnit>), TranscodeError> {
         let mut encoder = H264Frames::of_fields(options, self.top_first()?)?;
@@ -164,10 +178,24 @@ impl<'a> Play<'a> {
             encoder.set_gop_starts(&[frame])?;
         }
         let encode = |frames: Range<u64>, encoder: &mut H264Frames| {
-            self.each(frames, &|drawn| Ok(drawn.rgb), &mut |_, rgb: &Vec<u8>| {
-                encoder.push_rgb(rgb)
-            })
+            let mut before = 0_u64;
+            for piece in pieces {
+                // The piece's frames that are among `frames`, by their number in the piece.
+                let from = frames.start.saturating_sub(before);
+                let to = frames.end.saturating_sub(before);
+                before = before.saturating_add(piece.end.saturating_sub(piece.start));
+                let there = piece.start.saturating_add(from).min(piece.end)
+                    ..piece.start.saturating_add(to).min(piece.end);
+                if there.is_empty() {
+                    continue;
+                }
+                self.each(there, &|drawn| Ok(drawn.rgb), &mut |_, rgb: &Vec<u8>| {
+                    encoder.push_rgb(rgb)
+                })?;
+            }
+            Ok(())
         };
+        let frames = pieces.iter().map(|piece| piece.end - piece.start).sum();
         encode(0..frames, &mut encoder)?;
         encoder.finish_in_time(&mut |frames, encoder| encode(frames, encoder))
     }
@@ -191,30 +219,35 @@ impl<'a> Play<'a> {
         };
         let mut background = path.map(|path| self.background(path)).transpose()?;
         let top_first = self.fields_over(background.as_ref());
-        let indexes: Vec<u64> = frames.collect();
-        for indexes in indexes.chunks(DRAWN_AT_ONCE) {
+        let buttons = self.moving.iter().flat_map(MovingThumbnails::read_at_once);
+        let _room = MenuRoom::of(buttons, background.as_ref())?;
+        let end = frames.end;
+        while !frames.is_empty() {
             if disccraft_transcode::stop_requested() {
                 return Err(TranscodeError::Stopped);
             }
+            let next = frames.start.saturating_add(DRAWN_AT_ONCE).min(end);
+            let indexes = frames.start..next;
+            frames.start = next;
             // The background is decoded while the buttons' videos are.
             let (backgrounds, buttons) = rayon::join(
                 || {
                     indexes
-                        .iter()
+                        .clone()
                         .map(|index| {
                             let video = background.as_mut();
-                            video.map(|video| video.frame(*index)).transpose()
+                            video.map(|video| video.frame(index)).transpose()
                         })
                         .collect::<Result<Vec<Option<MenuVideoFrame>>, TranscodeError>>()
                 },
                 || match &self.moving {
-                    Some(moving) => moving.frames_at(indexes),
-                    None => indexes.iter().map(|_| InFields::default()).collect(),
+                    Some(moving) => moving.frames_at(indexes.clone(), end),
+                    None => Ok(indexes.clone().map(|_| InFields::default()).collect()),
                 },
             );
             let drawn: Vec<Result<T, TranscodeError>> = backgrounds?
                 .into_par_iter()
-                .zip(buttons)
+                .zip(buttons?)
                 .map(|(background, (moving, later))| {
                     let background = background.map(|frame| frame.rgb()).transpose()?;
                     let buttons = self.moving.as_ref().map_or(&self.still, |_| &moving);
@@ -227,8 +260,8 @@ impl<'a> Play<'a> {
                     make(drawn)
                 })
                 .collect();
-            for (index, picture) in indexes.iter().zip(drawn) {
-                take(*index, &picture?)?;
+            for (index, picture) in indexes.zip(drawn) {
+                take(index, &picture?)?;
             }
         }
         Ok(())

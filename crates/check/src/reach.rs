@@ -1,164 +1,18 @@
 //! Reachability checks for navigation links.
 
 use crate::warning;
-use disccraft_project::{Link, MenuId, PlaylistItem, Problem, Project, TimelineId};
-use std::collections::BTreeSet;
+use disccraft_project::{Problem, Project, Reached};
 
 /// Appends warnings for timelines and menus that cannot be reached.
 pub(crate) fn check(project: &Project, problems: &mut Vec<Problem>) {
-    let mut state = ReachState::new();
-    state.visit(project, &effective_first_play(project));
-    let settings = &project.settings;
-    state.push_override(&settings.first_play, settings.first_play_override.as_ref());
-    state.visit(project, &settings.title_remote);
-    state.drain(project);
-    add_warnings(project, &state, problems);
+    let reached = project.reached();
+    add_warnings(project, &reached, problems);
     // M6.699: reachable menus that never lead out of the menus.
-    crate::menu_exits::check(project, &state.menus, problems);
-}
-
-/// Tracks reachable objects and pending links.
-struct ReachState {
-    timelines: BTreeSet<TimelineId>,
-    menus: BTreeSet<MenuId>,
-    /// M6.557: the playlists, chapter playlists and slideshows visited (ids), so each is followed once.
-    lists: BTreeSet<u64>,
-    pending: Vec<Link>,
-}
-
-impl ReachState {
-    /// Creates an empty state.
-    fn new() -> Self {
-        Self {
-            timelines: BTreeSet::new(),
-            menus: BTreeSet::new(),
-            lists: BTreeSet::new(),
-            pending: Vec::new(),
-        }
-    }
-
-    /// Visits a link and queues newly reachable edges.
-    fn visit(&mut self, project: &Project, link: &Link) {
-        match link {
-            Link::Timeline { id, .. } => {
-                if self.timelines.insert(*id) {
-                    self.push_timeline_edges(project, *id);
-                }
-            }
-            Link::Menu { id, .. } if self.menus.insert(*id) => {
-                self.push_menu_edges(project, *id);
-            }
-            // M6.557: a playlist plays its items (a timeline in it is reached), then its end action; a chapter
-            // playlist and a slideshow lead on by their end actions (and a chapter playlist's override).
-            Link::Playlist { id } if self.lists.insert(*id) => {
-                let Some(playlist) = project.playlists.get(id) else {
-                    return;
-                };
-                for item in &playlist.items {
-                    self.pending.push(match item {
-                        PlaylistItem::Timeline(id) => Link::Timeline {
-                            id: *id,
-                            chapter: 0,
-                        },
-                        PlaylistItem::Slideshow(id) => Link::Slideshow { id: *id },
-                        PlaylistItem::ChapterPlaylist(id) => Link::ChapterPlaylist { id: *id },
-                    });
-                }
-                self.push_pending(&playlist.end_action);
-            }
-            Link::ChapterPlaylist { id } if self.lists.insert(*id) => {
-                if let Some(list) = project.chapter_playlists.get(id) {
-                    self.push_pending(&list.end_action);
-                    self.push_override(&list.end_action, list.override_link.as_ref());
-                }
-            }
-            Link::Slideshow { id } if self.lists.insert(*id) => {
-                if let Some(show) = project.slideshows.get(id) {
-                    self.push_pending(&show.end_action);
-                    self.push_pending(&show.menu_remote);
-                    self.push_override(&show.end_action, show.override_link.as_ref());
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Queues a link if it can lead to a reachable object.
-    fn push_pending(&mut self, link: &Link) {
-        match link {
-            Link::Timeline { .. }
-            | Link::Menu { .. }
-            | Link::Playlist { .. }
-            | Link::ChapterPlaylist { .. }
-            | Link::Slideshow { .. } => self.pending.push(link.clone()),
-            _ => {}
-        }
-    }
-
-    /// Queues the override beside `link` (where the title it plays goes on instead of by its own end action): it counts
-    /// only beside a link that plays a title.
-    fn push_override(&mut self, link: &Link, override_link: Option<&Link>) {
-        if let Some(target) = override_link.filter(|_| link.plays_title()) {
-            self.push_pending(target);
-        }
-    }
-
-    /// Queues edges from a timeline.
-    fn push_timeline_edges(&mut self, project: &Project, id: TimelineId) {
-        let Some(timeline) = project.timelines.get(&id) else {
-            return;
-        };
-
-        self.push_pending(&timeline.end_action);
-        self.push_override(&timeline.end_action, timeline.override_link.as_ref());
-        self.push_pending(&timeline.menu_remote);
-        // What a player below the title's parental level plays in its place.
-        self.push_pending(&timeline.parental_alternative);
-        // M6.579: the pop-up menu the title opens is reached from it.
-        self.push_pending(&timeline.popup_menu);
-    }
-
-    /// Queues edges from a menu.
-    fn push_menu_edges(&mut self, project: &Project, id: MenuId) {
-        let Some(menu) = project.menus.get(&id) else {
-            return;
-        };
-
-        self.push_pending(&menu.end_action);
-        self.push_override(&menu.end_action, menu.override_link.as_ref());
-        for button in &menu.buttons {
-            self.push_pending(&button.link);
-            self.push_override(&button.link, button.override_link.as_ref());
-        }
-    }
-
-    /// Processes queued links until none remain.
-    fn drain(&mut self, project: &Project) {
-        while let Some(link) = self.pending.pop() {
-            self.visit(project, &link);
-        }
-    }
-}
-
-/// Returns the link used as the reachability root.
-fn effective_first_play(project: &Project) -> Link {
-    if project.settings.first_play != Link::NotSet {
-        return project.settings.first_play.clone();
-    }
-
-    if let Some(id) = project.menus.keys().next().copied() {
-        return Link::Menu { id, button: None };
-    }
-
-    if let Some(id) = project.timelines.keys().next().copied() {
-        return Link::Timeline { id, chapter: 0 };
-    }
-
-    Link::NotSet
+    crate::menu_exits::check(project, &reached.menus, problems);
 }
 
 /// Appends warnings for unreached objects.
-fn add_warnings(project: &Project, state: &ReachState, problems: &mut Vec<Problem>) {
+fn add_warnings(project: &Project, state: &Reached, problems: &mut Vec<Problem>) {
     for timeline in project.timelines.values() {
         if !state.timelines.contains(&timeline.id) {
             problems.push(warning(

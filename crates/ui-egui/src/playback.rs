@@ -496,9 +496,11 @@ pub(crate) fn in_gap(spans: &[ClipSpan], seconds: f64) -> bool {
 impl DiscCraftApp {
     /// The video clips of timeline `id` (Encore: the clips butted together on the video track, each trimmed).
     /// A timeline of one whole clip is its video, measured by the asset's own length; others are measured by the
-    /// engine once and kept until the clips or their trims change.
+    /// engine once and kept until the clips or their trims change. The transition of a button, a timeline of the disc in
+    /// the preview alone, has one (M6.1168).
     pub(crate) fn timeline_clips(&mut self, id: TimelineId) -> Vec<ClipSpan> {
-        let Some(timeline) = self.session.project.timeline(id) else {
+        let timeline = self.session.project.timeline(id);
+        let Some(timeline) = timeline.or_else(|| self.session.previewed()?.timeline(id)) else {
             return Vec::new();
         };
         let video = timeline.video;

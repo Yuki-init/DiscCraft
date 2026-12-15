@@ -2,6 +2,7 @@
 //! that steps (held, it repeats), a press on the track pages, the thumb drags. The thumb shows only while there is
 //! something to scroll, and both arrows are dim while there is not.
 
+use crate::accessible::{Accessible as _, Item};
 use craft_theme::ColorToken;
 use egui::{Color32, CornerRadius, Id, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2};
 
@@ -176,7 +177,9 @@ pub(crate) fn scroll_bar(ui: &mut Ui, rect: Rect, axis: Axis, id: Id, span: Span
     let found = thumb(track, span);
     draw_bar(ui, rect, axis, found, span.range() > 0.0);
 
-    let response = ui.interact(rect, id, Sense::click_and_drag());
+    let response = ui
+        .interact(rect, id, Sense::click_and_drag())
+        .item(Item::scroll_bar);
     let held_id = id.with("held");
     let now = ui.input(|input| input.time);
     let mut held: Option<Held> = ui.data(|data| data.get_temp(held_id));

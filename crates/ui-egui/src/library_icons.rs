@@ -6,6 +6,7 @@
 use crate::icons::{self, Icon};
 use crate::library_panel::LibraryGroup;
 use crate::theme;
+use crate::widgets::CraftTips as _;
 use egui::epaint::PathShape;
 use egui::{Color32, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
@@ -234,9 +235,10 @@ pub(crate) fn paint_tool(painter: &Painter, rect: Rect, tool: Tool, color: Color
 }
 
 /// A kind toggle: sunk into the panel while the kind is shown; under the pointer a raised box with the picture gold,
-/// as the toolbar's tools (Encore's library).
-pub(crate) fn kind_toggle(ui: &mut Ui, group: LibraryGroup, shown: bool) -> Response {
+/// as the toolbar's tools (Encore's library). `name` is its accessible name.
+pub(crate) fn kind_toggle(ui: &mut Ui, group: LibraryGroup, name: &str, shown: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(TOGGLE_SIZE, Sense::click());
+    let response = response.named(name, (true, shown));
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
         if shown {
@@ -260,14 +262,15 @@ pub(crate) fn kind_toggle(ui: &mut Ui, group: LibraryGroup, shown: bool) -> Resp
 }
 
 /// An action button under the list: its picture; under the pointer a raised box with the picture gold; dim while
-/// the action cannot be used (its tip still says what it is).
-pub(crate) fn tool_button(ui: &mut Ui, tool: Tool, enabled: bool) -> Response {
+/// the action cannot be used (its tip still says what it is). `name` is its accessible name.
+pub(crate) fn tool_button(ui: &mut Ui, tool: Tool, name: &str, enabled: bool) -> Response {
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(TOOL_SIZE, sense);
+    let response = response.named(name, (enabled, false));
     if ui.is_rect_visible(rect) {
         let hovered = enabled && response.hovered();
         if hovered {

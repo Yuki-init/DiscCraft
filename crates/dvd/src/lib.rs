@@ -9,14 +9,20 @@
 )]
 
 pub mod cache;
+mod close_chapters;
+pub use close_chapters::close_chapters;
 mod closed_up;
 mod cue_layout;
 mod cue_shown;
+mod cut_length;
 pub use cue_shown::{CueColors, cues_drawn_at, subtitle_picture};
 mod menus;
-pub use menus::{HdMotionMenu, MotionMenu, encode_hd_motion_menu, encode_motion_menu};
+pub use menus::{
+    ClipPlays, HdMotionMenu, MotionMenu, clip_plays, encode_hd_motion_menu, encode_motion_menu,
+};
 mod thumbnails;
 pub use thumbnails::{ThumbnailFrame, still_thumbnails};
+mod ac3_track;
 mod demux;
 mod demux_mkv;
 mod demux_mp4;
@@ -39,6 +45,7 @@ mod prepare;
 mod preview;
 mod sup;
 mod vobsub;
+pub use cut_length::LONGEST_AGAIN;
 pub use demux::same_rate as same_bd_rate;
 pub use demux::{
     BdMismatch, BdVideoFormat, Passthrough, TsUnits, bd_mismatch, demux_h264_for_bd,
@@ -51,18 +58,22 @@ pub use h264_cut::{CutPoints, Encoded, TrimmedClip, TrimmedPassthrough, bd_cut_p
 pub use h264_open::{fits_a_buffer, fits_the_buffer};
 pub use prepare::{
     BdLongGop, ClipOverRoom, DvdMisfit, Estimate, HdBudget, LAYER0_MAX_SECTORS, LayerEstimate,
-    LongGop, OverRoom, TimelineRate, TranscodeStatus, asset_goes_as_is, bd_long_gops,
-    clips_over_room, container_gop_starts, dvd_mismatch, encode_hd_slideshow, estimate, hd_budget,
-    hd_default_kbps, hd_menu_kbps, is_put_on_time, long_gop_cuts, long_gops, mux_bytes,
-    plays_other_kinds, rooms_too_small, timeline_rates, title_room_kbps, transcode_status,
-    transcoded_video, video_fits_as_is, video_fits_bluray_as, video_fits_disc,
+    LongGop, OverRoom, PaceMisfit, PlayedIn, TimelineRate, TranscodeStatus, asset_goes_as_is,
+    bd_long_gops, clips_over_room, container_gop_starts, dvd_mismatch, encode_hd_slideshow,
+    estimate, frames_anew, hd_budget, hd_default_kbps, hd_menu_kbps, is_put_on_time, long_gop_cuts,
+    long_gops, mux_bytes, pace_misfits, plays_other_kinds, rooms_too_small, timeline_rates,
+    title_room_kbps, transcode_status, transcoded_video, video_fits_as_is, video_fits_bluray_as,
+    video_fits_disc,
 };
 pub use sup::PgSegment;
 
-pub use preview::preview_model;
+pub use preview::{preview_model, preview_project};
 mod source;
 mod stops;
-pub use stops::{BuildStop, StopItem, barely_sent, build_stops, refusal, sound_left_out};
+pub use stops::{
+    BuildStop, Fault, LeftOff, StopItem, barely_sent, build_stops, certain_stops, chapters_moved,
+    left_off, of_the_disc, refusal, sound_left_out, undecodable_message, without,
+};
 pub mod streams;
 pub use streams::{
     SubtitleCue, SubtitleTrack, TitleAudio, TitleSource, TitleStreams, load_timeline_for_hd,
@@ -303,7 +314,8 @@ pub fn transcode_now(
 
 pub use disccraft_transcode::slideshow::Motion as SlideMotion;
 pub use menus::{
-    render_hd_motion_menus, render_motion_menus, rendered_hd_motion_menu, rendered_motion_menu,
+    loop_seconds, render_hd_motion_menus, render_motion_menus, rendered_hd_motion_menu,
+    rendered_motion_menu,
 };
 pub use prepare::slide_motion;
 pub use prepare::{revert_transcodes, undecodable_videos, with_clip_sounds};
@@ -411,25 +423,25 @@ pub(crate) fn validate_project(project: &Project) -> Result<(usize, usize), DvdE
 
 /// [`validate_project`] without the disc kind: the project passes its check and has 1 to 99 titles.
 pub(crate) fn validate_contents(project: &Project) -> Result<(usize, usize), DvdError> {
-    validate_contents_allowing(project, &[])
+    validate_contents_allowing(project, |_| false)
 }
 
-/// [`validate_contents`], with the errors of the codes `allowed` let through (the Project Preview tries a disc
+/// [`validate_contents`], with the errors let through whose codes are `allowed` (the Project Preview tries a disc
 /// whose buttons overlap, as Encore's does; the build still refuses it). The errors are named by their messages.
 pub(crate) fn validate_contents_allowing(
     project: &Project,
-    allowed: &[&str],
+    allowed: impl Fn(&str) -> bool,
 ) -> Result<(usize, usize), DvdError> {
     let problems: Vec<_> = project
         .check()
         .into_iter()
-        .filter(|problem| !allowed.contains(&problem.code.as_str()))
+        .filter(|problem| !allowed(&problem.code))
         .collect();
     if has_errors(&problems) {
-        let errors: Vec<&str> = problems
+        let errors: Vec<String> = problems
             .iter()
             .filter(|problem| problem.severity == disccraft_project::Severity::Error)
-            .map(|problem| problem.message.as_str())
+            .map(|problem| stops::with_its_name(project, &problem.message))
             .collect();
         return Err(DvdError::Invalid(format!(
             "the project check found errors: {}",

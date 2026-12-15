@@ -14,6 +14,7 @@
 // DiscCraft does not draw (yet) stay for the same reason.
 #![allow(dead_code, clippy::indexing_slicing, clippy::enum_variant_names)]
 
+use crate::widgets::CraftTips as _;
 use egui::epaint::{PathShape, PathStroke};
 use egui::{Color32, Painter, Pos2, Rect, Stroke, pos2, vec2};
 use serde::{Deserialize, Serialize};
@@ -973,9 +974,15 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
 }
 
 /// An icon button in DiscCraft's style (egui's visuals): `icon` in the text colour, framed when hovered, pressed or
-/// `active` (the selected tool).
-pub(crate) fn icon_button(ui: &mut egui::Ui, icon: Icon, active: bool) -> egui::Response {
+/// `active` (the selected tool). `name` is its tip and its accessible name.
+pub(crate) fn icon_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    name: &str,
+    active: bool,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(26.0, 22.0), egui::Sense::click());
+    let response = response.named(name, (ui.is_enabled(), active)).tip(name);
     if ui.is_rect_visible(rect) {
         let visuals = ui.style().interact_selectable(&response, active);
         if active || response.hovered() || response.is_pointer_button_down_on() {

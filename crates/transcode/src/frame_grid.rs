@@ -3,8 +3,8 @@
 //! 33 seconds one picture has to be left out. There the disc's times lie within a millisecond of the pictures' for
 //! half a second, and times rounded up and down in turn put the one now before and now after the other: some 15 pictures
 //! were left out and 13 others shown twice, a stutter instead of one step. A [`Grid`] tells when the pictures of such
-//! a file are really shown, and which of them is asked for. M6.814: [`Film`] does so for a
-//! file of film with 3:2 pulldown on a disc of film's rate.
+//! a file are really shown, and which of them is asked for. M6.814: [`Moved`] does so for a
+//! file of film with 3:2 pulldown on a disc of film's rate, and (M6.1109) for one whose times waver ([`crate::steady`]).
 
 use std::fs;
 use std::path::Path;
@@ -29,6 +29,8 @@ const ROUNDING: i64 = MILLISECOND * 3 / 4;
 const PICTURES: usize = 120;
 /// The fewest pictures a rate is told by.
 const FEWEST: usize = 90;
+/// M6.1109: from when on it matters how far from its place a picture's time is.
+const WAVERS: i64 = MILLISECOND / 4;
 /// The rates looked for in a file's times: those of which no picture is a whole number of milliseconds long.
 const RATES: [(i64, i64); 6] = [
     (24_000, 1001),
@@ -43,23 +45,24 @@ const RATES: [(i64, i64); 6] = [
 #[derive(Debug, Clone)]
 pub(crate) enum Shown {
     Even(Grid),
-    Film(Arc<Film>),
+    Moved(Arc<Moved>),
 }
 
 impl Shown {
     /// When the pictures of the file at `path` are shown, when its own times would choose the wrong ones on a disc of
     /// `rate` (numerator, denominator) frames a second; `None` for every other file.
     pub(crate) fn of(path: &Path, rate: (u32, u32)) -> Option<Self> {
-        Film::of(path, rate)
-            .map(|film| Self::Film(Arc::new(film)))
+        Moved::film(path, rate)
+            .map(|film| Self::Moved(Arc::new(film)))
             .or_else(|| Grid::of(path, rate).map(Self::Even))
+            .or_else(|| Moved::steady(path).map(|steady| Self::Moved(Arc::new(steady))))
     }
 
     /// The time at which to ask for the picture shown at `time`.
     pub(crate) fn asked(&self, time: Tick) -> Tick {
         match self {
             Self::Even(grid) => grid.asked(time),
-            Self::Film(film) => film.asked(time),
+            Self::Moved(moved) => moved.asked(time),
         }
     }
 
@@ -67,44 +70,75 @@ impl Shown {
     pub(crate) fn own_time(&self, time: i64) -> i64 {
         match self {
             Self::Even(grid) => grid.own_time(time),
-            Self::Film(film) => film.own_time(time),
+            Self::Moved(moved) => moved.own_time(time),
         }
     }
 }
 
-/// M6.814: the pictures of a Matroska file of film with 3:2 pulldown (a film DVD's MPEG-2, copied), on a disc of film's
-/// rate: the file's time of each, and when the film has it ([`film_times`]).
+/// The pictures of a file that are shown at other times than it says: its time of each, and (a little earlier, [`SLACK`])
+/// when it is shown.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Film {
+pub(crate) struct Moved {
     stored: Vec<Tick>,
     shown: Vec<Tick>,
 }
 
-impl Film {
-    fn of(path: &Path, rate: (u32, u32)) -> Option<Self> {
-        const FACT: &str = "pulled down";
+impl Moved {
+    /// M6.814: those of a Matroska file of film with 3:2 pulldown (a film DVD's MPEG-2, copied), on a disc of film's rate:
+    /// when the film has them ([`film_times`]). M6.1195: and of an MP4 or QuickTime file of film whose pictures are shown
+    /// for two and three fields of 59.94 in turn, whatever its times are counted in.
+    fn film(path: &Path, rate: (u32, u32)) -> Option<Self> {
         if !is_film_rate(rate) {
             return None;
         }
-        let known = crate::media_cache::fact(FACT, path);
+        // (Before M6.1195 none of an MP4 file was found: what was remembered of one then is not asked.)
+        let fact = if is_matroska(path) == Some(false) {
+            "pulled down, MP4"
+        } else {
+            "pulled down"
+        };
+        let known = crate::media_cache::fact(fact, path);
         if known.as_deref() == Some("0") {
             return None;
         }
         let film = read_film(path);
         if known.is_none() {
             let value = if film.is_some() { "1" } else { "0" };
-            crate::media_cache::remember(FACT, path, value);
+            crate::media_cache::remember(fact, path, value);
         }
         film
     }
 
-    /// The film picture at `time`, asked for where the file has it.
+    /// M6.1109: those of a file whose pictures come at one rate, at times that waver ([`crate::steady`]).
+    fn steady(path: &Path) -> Option<Self> {
+        const FACT: &str = "wavering times";
+        let known = crate::media_cache::fact(FACT, path);
+        if known.as_deref() == Some("0") {
+            return None;
+        }
+        let steady = read_steady(path);
+        if known.is_none() {
+            let value = if steady.is_some() { "1" } else { "0" };
+            crate::media_cache::remember(FACT, path, value);
+        }
+        steady
+    }
+
+    /// The picture at `time`, asked for where the file has it: well away from both where it starts and where the next one
+    /// does.
     fn asked(&self, time: Tick) -> Tick {
-        self.shown
-            .partition_point(|shown| *shown <= time)
-            .checked_sub(1)
-            .and_then(|picture| self.stored.get(picture))
-            .map_or(time, |stored| Tick(stored.0.saturating_add(ROUNDING)))
+        let asked = || {
+            let picture = self
+                .shown
+                .partition_point(|shown| *shown <= time)
+                .checked_sub(1)?;
+            let start = self.stored.get(picture)?.0;
+            let long = self.stored.get(picture.checked_add(1)?).map_or(0, |next| {
+                next.0.saturating_sub(start).min(TICKS_PER_SECOND / 30) / 2
+            });
+            Some(Tick(start.saturating_add(long.max(ROUNDING))))
+        };
+        asked().unwrap_or(time)
     }
 
     fn own_time(&self, time: i64) -> i64 {
@@ -125,14 +159,100 @@ impl Film {
     }
 }
 
-/// The [`Film`] of the Matroska file at `path`: of MPEG-2, or with pulldown among its first pictures (the whole file's
-/// index is read then).
-fn read_film(path: &Path) -> Option<Film> {
-    let head = head(path)?;
-    if !head.mpeg2 {
-        let times: Vec<Tick> = head.times.into_iter().map(Tick).collect();
-        let _ = film_times(&times)?;
+/// M6.1109: the pictures of the MP4, QuickTime or Matroska file at `path`, shown evenly, when its times waver and the media
+/// reader goes by them.
+fn read_steady(path: &Path) -> Option<Moved> {
+    let stored = if is_matroska(path)? {
+        // (The whole file's index is read only when its first pictures waver.)
+        let head = head(path)?;
+        let times: Vec<Tick> = head.times.iter().copied().map(Tick).collect();
+        let wavers = || crate::steady::times(&times).is_some_and(|(_, off)| off > WAVERS);
+        if spaced(&head.times).is_some() || film_times(&times).is_some() || !wavers() {
+            return None;
+        }
+        stored_of_matroska(path)?
+    } else {
+        // (What is left of a picture before the file's cut has places of its own: [`crate::file_start::CutStart`].)
+        if crate::file_start::CutStart::of(path).is_some() {
+            return None;
+        }
+        let stored = stored_of_mp4(path)?;
+        let source = crate::source::Source::open(path).ok()?;
+        if is_counted(&stored, source.info().video.as_ref()?.frame_rate) {
+            return None;
+        }
+        stored
+    };
+    if film_times(&stored).is_some() {
+        return None;
     }
+    let (mut shown, off) = crate::steady::times(&stored)?;
+    for shown in &mut shown {
+        *shown = Tick(shown.0.saturating_sub(SLACK));
+    }
+    (off > WAVERS).then_some(Moved { stored, shown })
+}
+
+/// Whether the reader of an MP4 file takes the pictures shown at `stored` for evenly long ones and counts them: when each is
+/// within a quarter of a picture from where it would be at the file's nominal `rate` (found out from the pictures it gives).
+fn is_counted(stored: &[Tick], rate: FrameRate) -> bool {
+    let (Some(first), quarter) = (stored.first(), rate.tick_of(1).0 / 4) else {
+        return true;
+    };
+    (0..).zip(stored).all(|(number, time)| {
+        let off = time.0.saturating_sub(first.0);
+        off.saturating_sub(rate.tick_of(number).0).saturating_abs() < quarter
+    })
+}
+
+/// When all the pictures of the MP4 or QuickTime file at `path` are shown by its own times, in order.
+fn stored_of_mp4(path: &Path) -> Option<Vec<Tick>> {
+    let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
+    let file = isobmff::open(&source).ok()?;
+    let number = file.track_of_kind(isobmff::TrackKind::Video)?;
+    let times = times_of_mp4(&file, number, usize::MAX)?;
+    Some(times.into_iter().map(Tick).collect())
+}
+
+/// The [`Moved`] pictures of the film in the Matroska file at `path`: of MPEG-2, or with pulldown among its first pictures
+/// (the whole file's index is read then). M6.1195: or in the MP4 or QuickTime file there, when the media reader goes by the
+/// times of its pictures.
+fn read_film(path: &Path) -> Option<Moved> {
+    let stored = if is_matroska(path)? {
+        let head = head(path)?;
+        if !head.mpeg2 {
+            let times: Vec<Tick> = head.times.into_iter().map(Tick).collect();
+            let _ = film_times(&times)?;
+        }
+        stored_of_matroska(path)?
+    } else {
+        stored_by_their_times(path)?
+    };
+    let mut shown = film_times(&stored)?;
+    // The others' times are rounded too.
+    for (shown, stored) in shown.iter_mut().zip(&stored) {
+        if shown == stored {
+            *shown = Tick(stored.0.saturating_sub(SLACK));
+        }
+    }
+    Some(Moved { stored, shown })
+}
+
+/// M6.1195: [`stored_of_mp4`] of the MP4 or QuickTime file at `path`, when the media reader shows its pictures at those times
+/// (not one that counts them, [`is_counted`]); none of a file cut just before a picture (what is left of that one has places
+/// of its own: [`crate::file_start::CutStart`]).
+fn stored_by_their_times(path: &Path) -> Option<Vec<Tick>> {
+    if crate::file_start::CutStart::of(path).is_some() {
+        return None;
+    }
+    let stored = stored_of_mp4(path)?;
+    let source = crate::source::Source::open(path).ok()?;
+    (!is_counted(&stored, source.info().video.as_ref()?.frame_rate)).then_some(stored)
+}
+
+/// When all the pictures of the Matroska file at `path` are shown by its own times, in order. The whole file is gone
+/// through for it.
+fn stored_of_matroska(path: &Path) -> Option<Vec<Tick>> {
     let options = OpenOptions {
         index: true,
         verify_crc: false,
@@ -152,14 +272,7 @@ fn read_film(path: &Path) -> Option<Film> {
         .collect::<Option<Vec<Tick>>>()?;
     stored.sort_unstable();
     stored.dedup();
-    let mut shown = film_times(&stored)?;
-    // The others' times are rounded too.
-    for (shown, stored) in shown.iter_mut().zip(&stored) {
-        if shown == stored {
-            *shown = Tick(stored.0.saturating_sub(SLACK));
-        }
-    }
-    Some(Film { stored, shown })
+    Some(stored)
 }
 
 /// Nanoseconds in ticks.
@@ -305,42 +418,55 @@ struct Head {
     mpeg2: bool,
 }
 
-/// The [`Head`] of the Matroska, MP4 or QuickTime file at `path`; `None` for another kind of file and for one whose times
-/// are finer.
-fn head(path: &Path) -> Option<Head> {
+/// Whether the file at `path` is a Matroska file; `None` when it is neither that nor an MP4 or QuickTime file.
+fn is_matroska(path: &Path) -> Option<bool> {
     let mut head = [0u8; 8];
     std::io::Read::read_exact(&mut fs::File::open(path).ok()?, &mut head).ok()?;
     if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        return head_of_matroska(path);
+        return Some(true);
     }
-    if !matches!(
+    matches!(
         head.get(4..),
         Some(b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip")
-    ) {
-        return None;
+    )
+    .then_some(false)
+}
+
+/// The [`Head`] of the Matroska, MP4 or QuickTime file at `path`; `None` for another kind of file and for one whose times
+/// are finer.
+fn head(path: &Path) -> Option<Head> {
+    if is_matroska(path)? {
+        return head_of_matroska(path);
     }
     let source = ReadSeekSource::new(fs::File::open(path).ok()?).ok()?;
     let file = isobmff::open(&source).ok()?;
     let number = file.track_of_kind(isobmff::TrackKind::Video)?;
-    let track = file
+    let _ = file
         .tracks
         .get(number)
         .filter(|track| track.timescale == 1000)?;
-    let start = crate::file_start::of_mp4(&file, number)?;
+    Some(Head {
+        times: times_of_mp4(&file, number, PICTURES)?,
+        mpeg2: false,
+    })
+}
+
+/// When the first pictures (`most` of them at most) of the video track `number` of `file` are shown, in ticks from the
+/// file's start, in order.
+fn times_of_mp4(file: &isobmff::Mp4File, number: usize, most: usize) -> Option<Vec<i64>> {
+    let track = file.tracks.get(number)?;
+    let start = crate::file_start::of_mp4(file, number)?;
     let times = track
         .samples
         .iter()
-        .take(PICTURES)
+        .take(most)
         .map(|sample| {
             let time = sample.pts.checked_add(track.edit_offset)?;
             let time = crate::file_start::mp4_ns(time, track.timescale)?;
             ticks_of_ns(time.checked_sub(start)?)
         })
         .collect::<Option<_>>()?;
-    Some(Head {
-        times: in_order(times),
-        mpeg2: false,
-    })
+    Some(in_order(times))
 }
 
 /// `times`, one after the other.
@@ -415,10 +541,11 @@ fn spaced(times: &[i64]) -> Option<Known> {
 }
 
 /// Whether the pictures of the file at `input` were chosen by their rounded times, the wrong ones now and then, on a disc
-/// of `rate` (numerator, denominator) frames a second before M6.813 (the conversions' caches make those again).
+/// of `rate` (numerator, denominator) frames a second before M6.813, or by times that waver before M6.1109 (the conversions'
+/// caches make those again).
 #[must_use]
 pub fn times_are_rounded(input: &Path, rate: (u32, u32)) -> bool {
-    Grid::of(input, rate).is_some()
+    Grid::of(input, rate).is_some() || Moved::steady(input).is_some()
 }
 
 /// Whether the video at `input` is film with 3:2 pulldown whose pictures were shown at the wrong times on a disc of
@@ -435,7 +562,9 @@ pub fn film_is_pulled_down(input: &Path, rate: (u32, u32)) -> bool {
         return false;
     }
     let known = crate::media_cache::fact(FACT, input).unwrap_or_else(|| {
-        let (film, between) = if Film::of(input, (24_000, 1001)).is_some() {
+        // (M6.1195: an MP4's film is told of by itself, [`mp4_film_is_in_fields`]; this says as before what a film is.)
+        let mp4 = is_matroska(input) == Some(false);
+        let (film, between) = if !mp4 && Moved::film(input, (24_000, 1001)).is_some() {
             (true, false)
         } else {
             crate::source::Source::open(input).map_or((false, false), |source| source.pulldown())
@@ -451,6 +580,36 @@ pub fn film_is_pulled_down(input: &Path, rate: (u32, u32)) -> bool {
         value.to_string()
     });
     known == "between" || (on_film && known == "1")
+}
+
+/// Whether the video at `input` is film with 3:2 pulldown whose stream says times of pictures that are not theirs, one
+/// field after the picture before (ffmpeg's copy of a program stream): it was shown from there before M6.1184, a field
+/// early (the conversions' caches make it again). The answer is remembered.
+#[must_use]
+pub fn film_says_times_too_soon(input: &Path) -> bool {
+    const FACT: &str = "film times too soon";
+    // (Only film whose stream does not say all of its pictures' times is timed otherwise than by them.)
+    if !film_is_pulled_down(input, (30_000, 1001)) {
+        return false;
+    }
+    let known = crate::media_cache::fact(FACT, input).unwrap_or_else(|| {
+        let value =
+            crate::source::Source::open(input).is_ok_and(|source| source.says_times_too_soon());
+        let value = if value { "1" } else { "0" };
+        crate::media_cache::remember(FACT, input, value);
+        value.to_string()
+    });
+    known == "1"
+}
+
+/// M6.1195: whether the video at `input` is an MP4 or QuickTime file of film whose pictures are shown for two and three fields
+/// of 59.94 in turn, on a disc of film's `rate` (numerator, denominator), whose pictures were chosen by those times before:
+/// after a clip's in point every second one was shown twice and the next one left out, all along, where the times of the
+/// disc's pictures fell between the film's and the file's (the conversions' caches make those again). The answer is
+/// remembered.
+#[must_use]
+pub fn mp4_film_is_in_fields(input: &Path, rate: (u32, u32)) -> bool {
+    is_film_rate(rate) && is_matroska(input) == Some(false) && Moved::film(input, rate).is_some()
 }
 
 #[cfg(test)]
@@ -635,6 +794,38 @@ mod tests {
             let other: Vec<usize> = found.iter().copied().filter(|step| *step != 1).collect();
             assert_eq!(other, [2], "{}: {found:?}", made.display());
         }
+    }
+
+    /// When picture `index` of a browser's recording has come: up to 6 ms from where it would be evenly.
+    fn wavering(index: usize) -> i16 {
+        rounded(index, NTSC, 8.0 + (index * 7 % 13) as f64 - 6.0)
+    }
+
+    /// M6.1109: pictures that come at the disc's rate, but at times that waver, are shown one after the other: one in four
+    /// was left out, and the one before it shown twice.
+    #[test]
+    fn pictures_at_wavering_times_are_shown_one_after_the_other() {
+        let dir = TempDir::new("frame-grid-wavering").unwrap();
+        let path = file(dir.path(), "wavering.mkv", wavering);
+        for rate in [NTSC, (25, 1)] {
+            assert!(times_are_rounded(&path, rate), "{rate:?}");
+        }
+        let source = Source::open(&path).unwrap().on_a_disc_of(NTSC);
+        // (The first picture of the disc is before the file's first one.)
+        assert_eq!(steps_of(&source, NTSC, 160)[1..], [1; 158]);
+        let fields = steps_of(&source, FAST, 320);
+        let twice = fields[3..].windows(2).all(|pair| pair[0] + pair[1] == 1);
+        assert!(twice, "{fields:?}");
+        // For the graphics card's path, in 100 ns: the fourth picture, at 108.1 ms and stored at 110.
+        assert_eq!(wavering(3), 110);
+        let own = source.own_time(1_100_000);
+        assert!((own - 1_081_000).abs() < 8_000, "{own}");
+
+        // Pictures that come when something changes have no rate to be at.
+        let still = file(dir.path(), "still.mkv", |index| {
+            i16::try_from(index * 170 + index * index % 89).unwrap()
+        });
+        assert!(!times_are_rounded(&still, NTSC));
     }
 
     /// When picture `index` of film with 3:2 pulldown is shown, in whole milliseconds: a film DVD's, copied to Matroska.

@@ -172,11 +172,14 @@ impl crate::app::DiscCraftApp {
         let now = |result: Result<Value, String>| Answer::Now(Reply::from_result(result));
         match request.method.as_str() {
             "ping" => now(Ok(
-                json!({ "app": "DiscCraft", "version": crate::help::version_text() }),
+                json!({ "app": "DiscCraft", "version": disccraft_project::version::text() }),
             )),
             "status" => now(Ok(json!({
                 "project": self.session.path.as_ref().map(|path| path.to_string_lossy().into_owned()),
                 "unsaved": self.session.dirty,
+                // M6.1132: where the transcodes of a project not saved yet are, which its first save takes along (the
+                // bridge checks that folder too).
+                "cache": self.unsaved_cache().map(|path| path.to_string_lossy().into_owned()),
                 "status": self.status,
                 "language": self.language.code(),
                 "playing": self.is_playing(),
@@ -237,7 +240,9 @@ impl crate::app::DiscCraftApp {
             }
             ("file.save" | "file.saveAs", _) => {
                 // As File ▸ Save: the panels stay as they are, and a new project takes its transcodes along.
-                let unsaved_cache = self.unsaved_cache();
+                // (Unless it is told to leave them: M6.1132.)
+                let stays = command_params.get("moveCache") == Some(&Value::Bool(false));
+                let unsaved_cache = self.unsaved_cache().filter(|_| !stays);
                 let value = self.run_command_for(&id, command_params)?;
                 self.adopt_cache(unsaved_cache);
                 if let Some(path) = self.session.path.clone() {
@@ -481,6 +486,7 @@ mod tests {
         }
         let pong = client.join().unwrap().unwrap();
         assert_eq!(pong["app"], "DiscCraft");
+        assert_eq!(pong["version"], disccraft_project::version::text());
         app.control = None;
         std::net::TcpListener::bind(address).expect("the port is free once the channel has gone");
     }
@@ -598,6 +604,42 @@ mod tests {
             .iter()
             .map(|reply| reply.as_ref().err().map(String::as_str))
             .collect()
+    }
+
+    /// M6.1132: `status` says where the transcodes of a project not saved yet are, and its first save takes them along,
+    /// unless it is told to leave them (`disccraft-cli mcp --bridge` tells it so when it may not write there).
+    #[test]
+    fn a_first_save_leaves_the_transcodes_when_told_to() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        for moves in [false, true] {
+            let dir = disccraft_test_support::TempDir::new("control-cache").unwrap();
+            let mut app = crate::app::DiscCraftApp::new(&ctx);
+            app.control = Some(start(&ctx, 0, Some(TOKEN)).unwrap());
+            app.build_path = dir.join("out").to_string_lossy().into_owned();
+            let cache = app.unsaved_cache().unwrap();
+            assert!(cache.starts_with(dir.path()), "{}", cache.display());
+            std::fs::create_dir_all(&cache).unwrap();
+            let path = dir.join("Trip.dcproj");
+            let replies = exchange(
+                &mut app,
+                &ctx,
+                vec![
+                    ("status", json!({})),
+                    (
+                        "command",
+                        json!({ "command": "file.saveAs", "params": { "path": path, "moveCache": moves } }),
+                    ),
+                ],
+            );
+            assert_eq!(
+                replies[0].as_ref().unwrap()["cache"],
+                json!(cache.to_string_lossy())
+            );
+            assert!(replies[1].is_ok(), "{replies:?}");
+            assert_eq!(cache.exists(), !moves);
+            assert_eq!(dir.join("Trip.cache").exists(), moves);
+        }
     }
 
     /// M6.965: another project over the channel does not lose the window's unsaved changes: it is refused until they
@@ -837,6 +879,7 @@ mod tests {
             "slideshow",
             "playlist",
             "chapterPlaylist",
+            "folder",
             "thing",
         ] {
             for id in [0, 1, 99, u64::MAX] {

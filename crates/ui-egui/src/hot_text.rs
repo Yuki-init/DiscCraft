@@ -2,6 +2,7 @@
 //! the time a frame for every point; a click lets the time be typed (Enter goes there, Esc or a click elsewhere
 //! leaves it). Used by the Timeline viewer's timeline and source times and the Monitor's current time.
 
+use crate::accessible::{Accessible as _, Item};
 use crate::theme::Shade;
 use craft_theme::ColorToken;
 use egui::{Align2, Color32, FontId, Galley, Id, Pos2, Rect, Sense, Ui};
@@ -64,14 +65,15 @@ pub(crate) enum HotChange {
     Typed(String),
 }
 
-/// Draws `text` as a hot timecode placed at `at` by `align`, in `font`, and reports a drag or a typed time.
+/// Draws `text` as a hot timecode placed at `at` by `align`, in `font`, and reports a drag or a typed time. `name` says
+/// which time it is (for assistive technology).
 // egui's text field in the time's place, in the drawn time's font, its text chosen as it opens (Encore's hot text).
 #[allow(clippy::disallowed_types)]
 pub(crate) fn hot_timecode(
     ui: &mut Ui,
     id: Id,
     (at, align): (Pos2, Align2),
-    text: &str,
+    (name, text): (&str, &str),
     font: FontId,
 ) -> HotChange {
     let color = HOT_TIME.get();
@@ -129,6 +131,7 @@ pub(crate) fn hot_timecode(
     }
     let response = ui
         .interact(rect.expand(2.0), id, Sense::click_and_drag())
+        .item(|| Item::number(name, text))
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
     let painter = ui.painter();
     for (dx, galley) in pieces {

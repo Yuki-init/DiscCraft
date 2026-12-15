@@ -600,7 +600,7 @@ impl Title<'_> {
 }
 
 /// The average bit rate at which `count` pictures of a conversion with `options` take `size` bytes.
-fn bit_rate(size: u64, count: usize, options: &TranscodeOptions) -> u32 {
+pub(super) fn bit_rate(size: u64, count: usize, options: &TranscodeOptions) -> u32 {
     let picture = match (options.standard, options.film) {
         (Standard::Ntsc, true) => 1001.0 / 24_000.0,
         (Standard::Ntsc, false) => 1001.0 / 30_000.0,

@@ -316,7 +316,10 @@ pub fn find_cli() -> Option<std::path::PathBuf> {
         .and_then(|app| app.parent().map(|folder| folder.join(&exe)));
     let mut candidates: Vec<PathBuf> = named.into_iter().chain(beside).collect();
     for var in ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"] {
-        if let Some(base) = std::env::var_os(var).map(PathBuf::from) {
+        if let Some(base) = std::env::var_os(var)
+            .map(PathBuf::from)
+            .filter(|base| base.is_absolute())
+        {
             candidates.push(base.join("ArtCraft").join("DesignCraft").join(&exe));
             candidates.push(
                 base.join("Programs")
@@ -326,11 +329,14 @@ pub fn find_cli() -> Option<std::path::PathBuf> {
             );
         }
     }
-    candidates.push(PathBuf::from("/Applications/DesignCraft.app/Contents/MacOS").join(&exe));
-    if let Some(paths) = std::env::var_os("PATH") {
-        candidates.extend(std::env::split_paths(&paths).map(|dir| dir.join(&exe)));
+    // (On Windows it would be a folder of whatever drive DiscCraft was started on.)
+    if cfg!(target_os = "macos") {
+        candidates.push(PathBuf::from("/Applications/DesignCraft.app/Contents/MacOS").join(&exe));
     }
-    candidates.into_iter().find(|path| path.is_file())
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .or_else(|| disccraft_project::program_on_path(&exe))
 }
 
 /// Makes `label` as a DesignCraft document at `out` with DesignCraft's command line `cli` (see the module).

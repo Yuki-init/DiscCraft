@@ -3,7 +3,7 @@
 //! （Encore の「カラーをマップ」）、タイムコードを 絶対 / 相対 から選んで、字幕トラックの追加ダイアログへ進む。
 //! 読み込みは engine の `subtitle.readImageScript` / `subtitle.importImageScript`。
 
-use crate::widgets::CraftWidgets as _;
+use crate::widgets::{CraftTips as _, CraftWidgets as _};
 use std::path::{Path, PathBuf};
 
 use crate::DiscCraftApp;
@@ -286,9 +286,8 @@ impl DiscCraftApp {
                         ),
                     );
                 }
-                ui.label(tl!(
-                    "Click the picture to pick the color of the chosen item."
-                ));
+                let what = tl!("Click the picture to pick the color of the chosen item.");
+                ui.label(what);
                 let mut picked = None;
                 if let Some(picture) = &dialog.picture {
                     let scale = (SHOWN.x / picture.width.max(1) as f32)
@@ -301,6 +300,7 @@ impl DiscCraftApp {
                         .horizontal(|ui| {
                             let (rect, response) =
                                 ui.allocate_exact_size(size, egui::Sense::click());
+                            let response = response.named(what, (true, false));
                             ui.painter().image(
                                 picture.texture.id(),
                                 rect,

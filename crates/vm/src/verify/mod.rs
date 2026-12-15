@@ -15,6 +15,9 @@ use crate::files::DiscFiles;
 
 mod bd;
 mod dvd;
+mod streams;
+
+pub use streams::StreamFacts;
 
 /// How bad a problem is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -62,7 +65,8 @@ pub struct Problem {
     /// How bad it is.
     pub severity: Severity,
     /// What kind of problem it is, for a program reading the report: `missing-file`, `unreadable`, `parse`,
-    /// `truncated`, `size`, `backup`, `reference`, `range`, `layout`, `not-a-disc`.
+    /// `truncated`, `size`, `backup`, `reference`, `range`, `layout`, `not-a-disc`; of the streams ([`verify_streams`])
+    /// also `headers`, `level`, `buffer`, `timing`, `transport`.
     pub kind: &'static str,
     /// The file it is in or about, from the disc's root (`VIDEO_TS/VTS_01_0.IFO`, `BDMV/PLAYLIST/00001.mpls`);
     /// empty for the disc as a whole.
@@ -82,6 +86,8 @@ pub struct VerifyReport {
     pub checked: Vec<(&'static str, usize)>,
     /// The problems, in the order found.
     pub problems: Vec<Problem>,
+    /// What the stream files hold ([`verify_streams`]).
+    pub streams: Vec<StreamFacts>,
 }
 
 impl VerifyReport {
@@ -129,6 +135,10 @@ impl VerifyReport {
                 .map(|(what, count)| format!("{count} {what}"))
                 .collect();
             lines.push(format!("Checked: {}", checked.join(", ")));
+        }
+        for stream in &self.streams {
+            lines.push(format!("{}:", stream.file));
+            lines.extend(stream.lines.iter().map(|line| format!("  {line}")));
         }
         for problem in &self.problems {
             let place = match (problem.file.is_empty(), problem.object.is_empty()) {
@@ -189,6 +199,26 @@ pub fn verify_disc(path: &Path) -> VerifyReport {
     }
 }
 
+/// M6.1157: [`verify_disc`], and for a Blu-ray the video of its stream files as a player's decoder takes it: every byte of
+/// them is read.
+#[must_use]
+pub fn verify_streams(path: &Path) -> VerifyReport {
+    let mut report = verify_disc(path);
+    if report.format != Some(DiscFormat::Hdmv) {
+        return report;
+    }
+    let Ok(files) = DiscFiles::open(path) else {
+        return report;
+    };
+    let mut out = Out::default();
+    let sub = files.sub("BDMV");
+    streams::check(if sub.has("index.bdmv") { &sub } else { &files }, &mut out);
+    report.checked.extend(out.checked);
+    report.problems.extend(out.problems);
+    report.streams = out.streams;
+    report
+}
+
 /// [`verify_disc`] on the files of a disc (its root, or its `VIDEO_TS` or `BDMV` folder).
 #[must_use]
 pub fn verify_files(files: &DiscFiles) -> VerifyReport {
@@ -233,6 +263,7 @@ pub fn verify_files(files: &DiscFiles) -> VerifyReport {
 pub(crate) struct Out {
     problems: Vec<Problem>,
     checked: Vec<(&'static str, usize)>,
+    streams: Vec<StreamFacts>,
 }
 
 impl Out {
@@ -281,6 +312,7 @@ impl Out {
             format,
             checked: self.checked,
             problems: self.problems,
+            streams: self.streams,
         }
     }
 }

@@ -50,7 +50,9 @@ pub(crate) fn viewer_of(selection: Selection) -> Option<Panel> {
         Selection::Timeline(_) => Some(Panel::TimelineViewer),
         Selection::Slideshow(_) => Some(Panel::SlideshowViewer),
         Selection::ChapterPlaylist(_) => Some(Panel::ChapterPlaylist),
-        Selection::Playlist(_) | Selection::Asset(_) | Selection::None => None,
+        Selection::Playlist(_) | Selection::Asset(_) | Selection::Folder(_) | Selection::None => {
+            None
+        }
     }
 }
 
@@ -203,6 +205,8 @@ impl DiscCraftApp {
             ..
         } = content;
         self.dock_specs = specs;
+        // Ctrl+F6's panel was not drawn: no other pass takes the keyboard there.
+        self.keyboard_to = None;
         // A press in a panel, on its tab or its strip makes that panel the one being worked in.
         if let Some(panel) = output.pressed.or(output.picked) {
             self.active_panel = Some(panel);
@@ -436,7 +440,7 @@ impl DiscCraftApp {
     }
 
     /// `panel` がフローティングの窓にあるか。
-    fn floating(&self, panel: Panel) -> bool {
+    pub(crate) fn floating(&self, panel: Panel) -> bool {
         self.dock
             .layout()
             .floating
@@ -631,6 +635,42 @@ impl DiscCraftApp {
         {
             self.active_panel = Some(panel);
         }
+        if self.keyboard_to == Some(panel) {
+            // M6.1181: Ctrl+F6 took the keyboard here: to the panel's first control that is not a text field. A panel
+            // with none (a viewer with nothing in it) is the one being worked in, with nothing focused.
+            self.keyboard_to = None;
+            self.active_panel = Some(panel);
+            let ctx = ui.ctx().clone();
+            let ((), took) =
+                craft_ui::runtime::focus::request_first_in(&ctx, || self.panel_contents(ui, panel));
+            // M6.1186: a panel with a canvas that takes the panel's keys (the Timeline Viewer's) takes the keyboard
+            // there.
+            let took = crate::panel_keys::land_on_canvas(&ctx, area) || took;
+            if !took {
+                ctx.memory_mut(|memory| {
+                    if let Some(focused) = memory.focused() {
+                        memory.surrender_focus(focused);
+                    }
+                });
+            }
+            return;
+        }
+        self.panel_contents(ui, panel);
+        // M6.1181: what has the keyboard came into the panel (by Tab, from assistive technology): the panel is the one
+        // being worked in, as after a press (Delete, the arrows of the Project panel). The keys went elsewhere. (The
+        // part of it that is seen is in the panel: a row of a table can be wider than its panel, the docking's own
+        // group of the panels spans them all.)
+        let focused = ui.memory(|memory| memory.focused());
+        if let Some(widget) = focused.and_then(|id| ui.ctx().read_response(id))
+            && widget.gained_focus()
+            && ui.clip_rect().contains_rect(widget.interact_rect)
+        {
+            self.active_panel = Some(panel);
+        }
+    }
+
+    /// The contents of `panel`.
+    fn panel_contents(&mut self, ui: &mut Ui, panel: Panel) {
         match panel {
             Panel::Project => self.project_tab(ui),
             // メニューのタブは上下に分かれ、それぞれがスクロールする。
@@ -900,6 +940,7 @@ impl DiscContent<'_> {
     fn own_window(&mut self, ui: &mut Ui) {
         crate::framework::host_window(ui);
         crate::framework::give_back_escape(ui.ctx());
+        crate::list_keys::begin_pass(ui.ctx());
         let ctx = ui.ctx().clone();
         if !self.app.modal_open {
             let pasted = crate::actions::pasted_text(&ctx);
@@ -1091,6 +1132,10 @@ impl DockPanels<Panel> for DiscContent<'_> {
         );
         child.set_clip_rect(rect.intersect(ui.clip_rect()));
         self.app.panel_body(&mut child, *panel);
+        if window != egui::ViewportId::ROOT {
+            // M6.1186: a panel in a window of its own marks the keyboard there (the main window does so last).
+            crate::accessible::mark_focus(ui.ctx());
+        }
         // 中身は枠いっぱい: フローティングにしたパネルも枠の大きさになる。
         ui.allocate_rect(rect, Sense::hover());
         if self.app.floating(*panel) {

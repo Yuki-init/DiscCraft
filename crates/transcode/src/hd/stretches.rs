@@ -2,8 +2,9 @@
 //!
 //! The encoder (craft-video's) keeps four or five threads busy, however many the processor has. So a video is cut into
 //! stretches ([`of`]), each with an encoder of its own, and what they make is written one after the other. How the video is
-//! cut, its number of pictures and its pictures say alone; how many are encoded at a time, the computer ([`Place`]): so the
-//! stream is the same on every one.
+//! cut, its number of pictures and its pictures say alone; how many are encoded at a time, the computer ([`DecodedRoom`]): so
+//! the stream is the same on every one that has the threads and the memory for two. A smaller one encodes the video with one
+//! encoder ([`several`], M6.1054).
 //!
 //! The stream is as good as one encoder's, and of the same size:
 //!
@@ -24,14 +25,15 @@ use std::io::Write;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 
 use craft_video::h264::{Encoder, EncoderConfig, FrameScan, Pass, Preset, RateControl};
+use filmcraft_frame::VideoFrame;
 use filmcraft_time::Tick;
 
 use super::{AccessUnit, HdCodec, HdOptions, PacketWriter, YuvPlanes};
-use crate::decoded_room::installed_memory;
+use crate::decoded_room::{DecodedRoom, Needs, hd_at_a_time, photo_of};
+use crate::machine::installed_memory;
 use crate::source::Source;
 use crate::stream_fields::FieldsFrom;
 use crate::{RateMode, TranscodeError};
@@ -43,74 +45,20 @@ const MOST_GROUPS: u64 = 20;
 const MANY: u64 = 16;
 /// The threads of one encoder: as many as the slices of a picture at least, as it makes no more slices than that.
 const THREADS: usize = 4;
-/// How many of the processor's threads there is another stretch encoded at a time for, and the most stretches.
-const THREADS_EACH: usize = 4;
-const MOST_AT_A_TIME: usize = 8;
 /// Stretches encoded ahead of the one that is written next, beyond those being encoded: their streams wait in memory.
 const AHEAD: usize = 2;
 /// The least of the average bit rate that a stretch gets.
 const LEAST: f64 = 0.02;
 
-/// The most stretches encoded at a time ([`set_encodes_at_a_time`]); 0: as many as the processor takes.
-static MOST: AtomicUsize = AtomicUsize::new(0);
-
-/// The stretches being encoded, of all the videos together: how many, and their memory.
-static BUSY: Mutex<(usize, u64)> = Mutex::new((0, 0));
-static LESS_BUSY: Condvar = Condvar::new();
-
-/// M6.1050: the most H.264 encoders that work at a time on the stretches of the videos being encoded (Preferences ▸ Memory:
-/// each takes memory of its own); 0: as many as the processor takes.
-pub fn set_encodes_at_a_time(most: usize) {
-    MOST.store(most, Ordering::Relaxed);
-}
-
-/// How many stretches are encoded at a time.
-fn at_a_time() -> usize {
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    let own = (threads / THREADS_EACH).clamp(1, MOST_AT_A_TIME);
-    match MOST.load(Ordering::Relaxed) {
-        0 => own,
-        most => most.min(own),
-    }
-}
-
-/// Whether another stretch, of so much `memory`, may be encoded beside those that `busy` tells of, `most` at a time and in no
-/// more than `all` bytes (0: not known). One always may.
-fn may(busy: (usize, u64), memory: u64, (most, all): (usize, u64)) -> bool {
-    let (count, taken) = busy;
-    count == 0 || count < most && (all == 0 || taken.saturating_add(memory) <= all)
-}
-
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The place of one of the stretches being encoded, and the memory it takes.
-struct Place(u64);
-
-impl Place {
-    /// Waits for one to be free.
-    fn take(memory: u64) -> Self {
-        let mut busy = locked(&BUSY);
-        while !may(*busy, memory, (at_a_time(), installed_memory() / 2)) {
-            busy = LESS_BUSY.wait(busy).unwrap_or_else(PoisonError::into_inner);
-        }
-        *busy = (busy.0.saturating_add(1), busy.1.saturating_add(memory));
-        Self(memory)
-    }
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        let mut busy = locked(&BUSY);
-        *busy = (busy.0.saturating_sub(1), busy.1.saturating_sub(self.0));
-        LESS_BUSY.notify_all();
-    }
 }
 
 /// The readers of one video: each stretch is read by one of its own, which the next one takes over.
 struct Readers<'a> {
     video: &'a Source,
+    /// The picture of a photo, which is read once for all of them.
+    photo: Option<Arc<VideoFrame>>,
     spare: Mutex<Vec<Source>>,
 }
 
@@ -118,6 +66,7 @@ impl<'a> Readers<'a> {
     fn of(video: &'a Source) -> Self {
         Self {
             video,
+            photo: photo_of(video),
             spare: Mutex::default(),
         }
     }
@@ -126,6 +75,9 @@ impl<'a> Readers<'a> {
         &self,
         work: impl FnOnce(&Source) -> Result<R, TranscodeError>,
     ) -> Result<R, TranscodeError> {
+        if self.photo.is_some() {
+            return work(self.video);
+        }
         let spare = locked(&self.spare).pop();
         let reader = spare.map_or_else(|| self.video.again(), Ok)?;
         let made = work(&reader)?;
@@ -253,6 +205,17 @@ pub(super) fn of(frames: u64, options: &HdOptions) -> Vec<Range<u64>> {
         .collect()
 }
 
+/// M6.1054: whether two stretches or more of such a video are encoded at a time here, going by the processor, Preferences ▸
+/// Memory and the memory installed (not by what is free of it at the moment: the same computer makes the same stream of it).
+/// One after the other they take longer than one encoder does (7 % on four threads: each starts over before its first picture).
+pub(super) fn several(source: &Source, options: &HdOptions) -> bool {
+    #[cfg(test)]
+    if tests::ALWAYS.get() {
+        return true;
+    }
+    hd_at_a_time() > 1 && super::needs(source, options).twice(installed_memory())
+}
+
 /// The average bit rate (kbit/s) of each of the stretches `parts`, as many pictures (`.0`) that cost so much together (`.1`):
 /// as much for each as it costs, `target` in all, and none more than `most` (which the others get then).
 fn shares(parts: &[(u64, f64)], target: u32, most: u32) -> Vec<u32> {
@@ -372,7 +335,7 @@ impl Video<'_> {
             .collect();
         in_order(
             (&plans, |(part, ..)| count(&part.pictures)),
-            self.memory(),
+            self.needs(),
             &|(part, scan, kbps), line, progress| {
                 readers.with(|reader| self.part(part, (*scan, *kbps), (reader, line), progress))
             },
@@ -393,7 +356,7 @@ impl Video<'_> {
         let mut first = 0;
         in_order(
             (stretches, count),
-            self.memory(),
+            self.needs(),
             &|stretch, line, progress| {
                 readers.with(|reader| {
                     // As far as the next one's first picture that is written.
@@ -418,15 +381,9 @@ impl Video<'_> {
         Ok(parts)
     }
 
-    /// The memory a stretch takes while it is encoded, about: as that of 100 of its pictures for its encoder and what it made,
-    /// and of 125 of the source's for its reader (measured: 700 MB from 1080p to 1080p, 1.6 GB from 4K to 720p).
-    fn memory(&self) -> u64 {
-        let bytes = |width: u32, height: u32| u64::from(width) * u64::from(height) * 3 / 2;
-        let video = self.source.info().video.as_ref();
-        let read = video.map_or(0, |video| bytes(video.width, video.height));
-        let made = bytes(self.options.width, self.options.height);
-        made.saturating_mul(100)
-            .saturating_add(read.saturating_mul(125))
+    /// What a stretch takes while it is encoded ([`super::needs`]).
+    fn needs(&self) -> Needs {
+        super::needs(self.source, self.options)
     }
 
     /// The encoder's settings for a stretch at `kbps` on average.
@@ -655,24 +612,24 @@ type Work<'a, R> =
 type Each<'a, T, R> =
     dyn Fn(&T, &Line, &mut dyn FnMut(f32)) -> Result<R, TranscodeError> + Sync + 'a;
 
-/// Does `work` on each of `stretches` (of as many pictures as `pictures` says), as many at a time as there are places for
-/// ([`Place`], each with so much `memory`), and gives what it made to `take` in their order, with their numbers, on this
+/// Does `work` on each of `stretches` (of as many pictures as `pictures` says), as many at a time as there is room for
+/// ([`DecodedRoom`], each with what it `needs`), and gives what it made to `take` in their order, with their numbers, on this
 /// thread. After a failure, or when it is asked to stop, no further one is started, and the others stop at their next picture.
 fn in_order<T: Sync, R: Send>(
     (stretches, pictures): (&[T], impl Fn(&T) -> u64),
-    memory: u64,
+    needs: Needs,
     work: &Each<'_, T, R>,
     take: &mut dyn FnMut(usize, R) -> Result<(), TranscodeError>,
     progress: &mut dyn FnMut(f32),
 ) -> Result<(), TranscodeError> {
-    let workers = at_a_time().min(stretches.len());
+    let workers = hd_at_a_time().min(stretches.len());
     let line = Line::default();
     let (sender, receiver) = mpsc::channel::<Message<R>>();
     let one = |number: usize, sender: &mpsc::Sender<Message<R>>| {
         let stretch = stretches
             .get(number)
             .ok_or_else(|| TranscodeError::Encode("no such stretch".to_string()))?;
-        let _place = Place::take(memory);
+        let _room = DecodedRoom::of(needs)?;
         catch_unwind(AssertUnwindSafe(|| {
             work(stretch, &line, &mut |fraction| {
                 let _ = sender.send(Message::Progress(number, fraction));
@@ -753,8 +710,38 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
     use super::*;
-    use crate::hd::{HdPart, read_h264_index, transcode_h264_part};
-    use std::sync::atomic::AtomicUsize;
+    use crate::decoded_room::Work;
+    use crate::hd::{HdPart, read_h264_index, set_encodes_at_a_time, transcode_h264_part};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    thread_local! {
+        /// In stretches, also where that is slower.
+        pub(super) static ALWAYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// What a conversion that is none takes.
+    const NOTHING: Needs = Needs {
+        far_apart: 0,
+        work: Work::Hd,
+        memory: 1,
+    };
+
+    /// A photo has no decoder that another stretch could move away: it is read once for all of them.
+    #[test]
+    fn stretches_of_a_photo_read_it_once() {
+        let dir = disccraft_test_support::TempDir::new("stretches-photo").unwrap();
+        let (photo, film) = (dir.path().join("photo.png"), dir.path().join("film.m2v"));
+        let file = std::fs::File::create(&photo).unwrap();
+        let mut writer = png::Encoder::new(file, 64, 48).write_header().unwrap();
+        writer.write_image_data(&[99; 64 * 48]).unwrap();
+        writer.finish().unwrap();
+        std::fs::write(&film, video()).unwrap();
+        for (path, once) in [(photo, true), (film, false)] {
+            let source = Source::open(&path).unwrap();
+            let same = |reader: &Source| Ok(Arc::ptr_eq(&reader.media(), &source.media()));
+            assert_eq!(Readers::of(&source).with(same).unwrap(), once);
+        }
+    }
 
     /// A disc's pictures, 12 a second and small: as many groups of pictures in fewer of them.
     fn options(mode: RateMode) -> HdOptions {
@@ -856,17 +843,6 @@ mod tests {
         assert_eq!(rates(&parts, 12_000, 40_000), [12_000; 2]);
     }
 
-    /// As many at a time as the processor takes, and no more than the memory holds; one always.
-    #[test]
-    fn places_are_bounded_by_number_and_memory() {
-        let limits = (4, 10_000);
-        assert!(may((0, 0), 50_000, limits));
-        assert!(may((3, 6_000), 4_000, limits));
-        assert!(!may((3, 6_001), 4_000, limits));
-        assert!(!may((4, 0), 1, limits));
-        assert!(may((3, 60_000), 4_000, (4, 0)), "not known");
-    }
-
     /// What is made is taken in order, whichever is done first, and the progress never goes back.
     #[test]
     fn stretches_are_taken_in_order() {
@@ -875,7 +851,7 @@ mod tests {
         let mut shown = vec![0.0_f32];
         in_order(
             (&stretches, |_| 1),
-            1,
+            NOTHING,
             &|stretch, _, progress| {
                 progress(0.5);
                 // (The even ones take longer.)
@@ -909,7 +885,7 @@ mod tests {
             let mut taken = 0;
             let ended = in_order(
                 (&stretches, |_| 1),
-                1,
+                NOTHING,
                 &|stretch, line, _| {
                     let _ = begun.fetch_add(1, Ordering::Relaxed);
                     if *stretch == 1 {
@@ -935,12 +911,12 @@ mod tests {
                 "the second one"
             };
             assert!(said.contains(wanted), "{said}");
-            assert!(taken <= 1 && begun.load(Ordering::Relaxed) <= MOST_AT_A_TIME + 1);
+            assert!(taken <= 1 && begun.load(Ordering::Relaxed) <= 8 + 1);
         }
         // What is made cannot be written.
         let full = in_order(
             (&stretches, |_| 1),
-            1,
+            NOTHING,
             &|_, _, _| Ok(()),
             &mut |number, ()| match number {
                 3 => Err(TranscodeError::Encode("disk full".to_string())),
@@ -996,6 +972,7 @@ mod tests {
         std::fs::write(&source, video()).unwrap();
         // What one encoder makes of it, in two passes.
         let mut whole = None;
+        ALWAYS.set(true);
         for mode in [RateMode::Vbr2Pass, RateMode::Vbr, RateMode::Cbr] {
             let options = options(mode);
             let encode = |name: &str, most: usize| {

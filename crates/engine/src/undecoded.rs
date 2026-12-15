@@ -42,13 +42,15 @@ pub fn undecoded_message(message: &str) -> Option<UndecodedMessage> {
 }
 
 /// What to say of the file at `path` when it is sound that is not decoded and nothing else: a Dolby TrueHD (`.thd`) or an
-/// MLP (`.mlp`) file. `None` for any other (a DTS file can be imported).
+/// MLP (`.mlp`) file, or (M6.1115) a transport stream of it alone. `None` for any other (a DTS file can be imported).
 #[must_use]
 pub fn undecoded_file_message(path: &std::path::Path) -> Option<UndecodedMessage> {
-    if AssetKind::of_file(path) != AssetKind::Other {
-        return None;
-    }
-    let kind = disccraft_transcode::undecoded_file(path)?.to_owned();
+    let kind = match AssetKind::of_file(path) {
+        AssetKind::Other => disccraft_transcode::undecoded_file(path),
+        AssetKind::Video => disccraft_transcode::undecoded_alone(path),
+        _ => None,
+    }?
+    .to_owned();
     let name = path.file_name()?.to_string_lossy().into_owned();
     Some(UndecodedMessage::Undecoded { name, kind })
 }

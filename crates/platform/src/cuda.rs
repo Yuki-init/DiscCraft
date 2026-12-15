@@ -135,7 +135,8 @@ pub(crate) mod imp {
         height: usize,
     }
 
-    /// `CU_MEMORYTYPE_DEVICE`: a [`Copy2D`]'s place is device memory.
+    /// `CU_MEMORYTYPE_HOST` and `CU_MEMORYTYPE_DEVICE`: a [`Copy2D`]'s place is the processor's memory, or device memory.
+    const HOST: u32 = 1;
     const DEVICE: u32 = 2;
 
     /// The CUDA driver's functions used here.
@@ -282,12 +283,12 @@ pub(crate) mod imp {
             }
         }
 
-        /// M6.785: copies `height` rows of `width` bytes within device memory, `pitch` bytes apart from `from` and from
-        /// `to` (nothing when either is 0).
+        /// M6.785: copies `height` rows of `width` bytes within device memory, each as many bytes after the one before as
+        /// is given with `from` and with `to` (nothing when either is 0).
         pub(crate) fn copy_rows(
             &self,
-            (to, from): (u64, u64),
-            pitch: usize,
+            (to, to_pitch): (u64, usize),
+            (from, from_pitch): (u64, usize),
             (width, height): (usize, usize),
         ) -> Result<(), String> {
             if width == 0 || height == 0 {
@@ -300,23 +301,62 @@ pub(crate) mod imp {
                 from_host: std::ptr::null(),
                 from_device: from,
                 from_array: std::ptr::null_mut(),
-                from_pitch: pitch,
+                from_pitch,
                 to_x: 0,
                 to_y: 0,
                 to_kind: DEVICE,
                 to_host: std::ptr::null_mut(),
                 to_device: to,
                 to_array: std::ptr::null_mut(),
-                to_pitch: pitch,
+                to_pitch,
                 width,
                 height,
             };
             // SAFETY: the structure the function reads during the call; the callers pass rectangles of device buffers
-            // they hold (`height` rows of `pitch` bytes from `from` and from `to`, the last of `width`,
-            // `width <= pitch`); the context is current.
+            // they hold (`height` rows from `from` and from `to`, each a pitch of at least `width` after the one before, the
+            // last of `width`); the context is current.
             match unsafe { (self.functions.copy_rows)(&raw const rows) } {
                 0 => Ok(()),
                 status => Err(format!("a GPU copy failed (error {status})")),
+            }
+        }
+
+        /// M6.1166: `height` rows of `width` bytes of device memory, `pitch` bytes apart from `from`, one after another in
+        /// the processor's memory, after the work given before it.
+        pub(crate) fn download_rows(
+            &self,
+            (from, pitch): (u64, usize),
+            (width, height): (usize, usize),
+        ) -> Result<Vec<u8>, String> {
+            let bytes = width.checked_mul(height).filter(|_| width <= pitch);
+            let mut to = vec![0u8; bytes.ok_or("too many rows to copy from the GPU")?];
+            if to.is_empty() {
+                return Ok(to);
+            }
+            let rows = Copy2D {
+                from_x: 0,
+                from_y: 0,
+                from_kind: DEVICE,
+                from_host: std::ptr::null(),
+                from_device: from,
+                from_array: std::ptr::null_mut(),
+                from_pitch: pitch,
+                to_x: 0,
+                to_y: 0,
+                to_kind: HOST,
+                to_host: to.as_mut_ptr().cast(),
+                to_device: 0,
+                to_array: std::ptr::null_mut(),
+                to_pitch: width,
+                width,
+                height,
+            };
+            // SAFETY: the structure the function reads during the call; `to` is writable for `height` rows of `width` bytes
+            // one after another; the callers pass a rectangle of device memory they hold (`height` rows `pitch` bytes apart
+            // from `from`, the last of `width`); the context is current.
+            match unsafe { (self.functions.copy_rows)(&raw const rows) } {
+                0 => Ok(to),
+                status => Err(format!("a copy from the GPU failed (error {status})")),
             }
         }
 

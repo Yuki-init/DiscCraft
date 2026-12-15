@@ -40,19 +40,20 @@ struct Still {
 }
 
 /// Whether the picture at `path` is shown in other colours than its numbers as sRGB (M6.797: what is made of it, kept
-/// from before, is in the wrong colours).
+/// from before, is in the wrong colours; M6.1096: so is that of some HEIC and AVIF pictures).
 #[must_use]
 pub fn has_own_colours(path: &Path) -> bool {
-    matches!(
-        own_still(path),
+    match own_still(path) {
         Some(
             OwnStill::Profiled
-                | OwnStill::Noted
-                | OwnStill::AdobeRgb
-                | OwnStill::Cmyk
-                | OwnStill::Layered
-        )
-    )
+            | OwnStill::Noted
+            | OwnStill::AdobeRgb
+            | OwnStill::Cmyk
+            | OwnStill::Layered,
+        ) => true,
+        Some(OwnStill::Heic | OwnStill::Avif) => disccraft_photo::is_heif_of_other_light(path),
+        None => false,
+    }
 }
 
 /// `general`, the media reader's picture of the file at `path`, with its colours converted to sRGB when the file says

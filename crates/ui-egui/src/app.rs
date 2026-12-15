@@ -32,6 +32,8 @@ pub(crate) enum Selection {
     Playlist(u64),
     /// A chapter playlist.
     ChapterPlaylist(u64),
+    /// A folder of the Project panel (M6.1197: a click chooses it, as in Encore).
+    Folder(u64),
 }
 
 /// M6.593: text typed into a field of the Properties panel and not yet committed, with what it is for. When the
@@ -70,6 +72,8 @@ pub struct DiscCraftApp {
     pub(crate) maximized_panel: Option<crate::workspace::Panel>,
     /// 前のフレームで描いた各パネルの中身の場所（パネルのメニューの ドッキングを解除 で、浮かべる窓の場所と大きさ）。
     pub(crate) panel_bodies: Vec<(crate::workspace::Panel, egui::Rect)>,
+    /// The panel Ctrl+F6 takes the keyboard to in this pass (M6.1181, [`DiscCraftApp::panel_step_keys`]).
+    pub(crate) keyboard_to: Option<crate::workspace::Panel>,
     /// What the docking reads of each panel (its tab's text), kept between frames: it reads them again only when they
     /// change (M9.54).
     pub(crate) dock_specs: craft_ui::contract::Tracked<crate::dock::DiscSpecs>,
@@ -141,11 +145,15 @@ pub struct DiscCraftApp {
     /// M6.688: that action after Stop, run once the job has ended.
     pub(crate) after_stop: Option<crate::confirm::PendingAction>,
     /// ビルドの前のチェックで問題が見つかり、「表示 / 無視して続行 / キャンセル」を出しているか。
-    pub(crate) build_prompt: bool,
+    pub(crate) build_prompt: Option<crate::build_panel::BuildPrompt>,
+    /// The build or the writing that has ended, until its dialog is closed (M6.1144).
+    pub(crate) build_done: Option<crate::build_done::BuildDone>,
     /// A build that waits for an answer: a drive has too little room for it (M6.1064).
     pub(crate) room_prompt: Option<disccraft_build::room::RoomShort>,
     /// 失敗したビルドのエラー。OK を押すまでダイアログに出す（M6.503）。
     pub(crate) build_failure: Option<String>,
+    /// The same in the window's language, when it is one of the errors it knows (M6.1146).
+    pub(crate) build_reason: Option<crate::build_failure::Reason>,
     /// The dialog of a project that could not be opened or saved (M6.966).
     pub(crate) project_failure: Option<crate::failures::ProjectFailure>,
     /// タイムライン ▸ FilmCraft のマーカーを読み込み… のダイアログ（開いている間だけ）。
@@ -283,6 +291,8 @@ pub struct DiscCraftApp {
     pub(crate) shadow_dialog: Option<crate::shadow_dialog::ShadowDialog>,
     /// The rendered motion menu the project preview is playing (M6.334).
     pub(crate) preview_motion: Option<crate::project_preview::MotionPlay>,
+    /// The motion menu that the preview's Render is rendering (M6.1145).
+    pub(crate) preview_render: Option<disccraft_project::MenuId>,
     /// The Layer Effects dialog of an image or a shape, while it is open (M6.332).
     pub(crate) effects_dialog: Option<crate::effects_dialog::EffectsDialog>,
     /// The Menu Color Set dialog while it is open.
@@ -479,6 +489,8 @@ pub struct DiscCraftApp {
     pub(crate) preview: PreviewState,
     pub(crate) build_output: OutputKind,
     pub(crate) build_path: String,
+    /// M6.1175: the Location DiscCraft filled in itself ([`Self::follow_location`]); `None`: the user's, or none yet.
+    pub(crate) filled_location: Option<crate::build_panel::FilledLocation>,
     pub(crate) build_job: BuildJob,
     /// 「今すぐトランスコード」の裏の仕事（ビルドと同じキャッシュに変換だけを作る）。
     pub(crate) transcode_job: BuildJob,
@@ -571,6 +583,7 @@ impl DiscCraftApp {
             usize::try_from(crate::workspace::load_parallel_transcodes()).unwrap_or(0),
         );
         disccraft_platform::bound_transcodes_by_memory();
+        disccraft_platform::decode_what_is_shown_first();
         disccraft_platform::use_for_transcodes(crate::workspace::load_hardware_encoder());
         disccraft_platform::set_hardware_speed(crate::workspace::load_hardware_speed());
         disccraft_platform::use_gpu_conversion(crate::workspace::load_gpu_conversion());
@@ -578,7 +591,7 @@ impl DiscCraftApp {
 
         crate::help::log(&format!(
             "DiscCraft {} started on {} ({})",
-            crate::help::version_text(),
+            disccraft_project::version::text(),
             std::env::consts::OS,
             std::env::consts::ARCH
         ));
@@ -598,6 +611,7 @@ impl DiscCraftApp {
             dock_dirty: false,
             maximized_panel: None,
             panel_bodies: Vec::new(),
+            keyboard_to: None,
             dock_specs: craft_ui::contract::Tracked::default(),
             tab_menu: None,
             queued_actions: Vec::new(),
@@ -637,9 +651,11 @@ impl DiscCraftApp {
             pending_action: None,
             stop_prompt: None,
             after_stop: None,
-            build_prompt: false,
+            build_prompt: None,
+            build_done: None,
             room_prompt: None,
             build_failure: None,
+            build_reason: None,
             project_failure: None,
             film_marker_dialog: None,
             film_export: None,
@@ -713,6 +729,7 @@ impl DiscCraftApp {
             link_dialog: None,
             shadow_dialog: None,
             preview_motion: None,
+            preview_render: None,
             effects_dialog: None,
             color_set_dialog: None,
             menu_thumbnails: std::collections::HashMap::new(),
@@ -814,6 +831,7 @@ impl DiscCraftApp {
             preview: PreviewState::default(),
             build_output: OutputKind::Folder,
             build_path: String::new(),
+            filled_location: None,
             build_job: BuildJob::default(),
             transcode_job: BuildJob::default(),
             last_build: None,
@@ -894,9 +912,9 @@ impl DiscCraftApp {
     /// Draws the whole UI.
     pub fn ui(&mut self, ui: &mut Ui) {
         frame_rate_log();
-        // M6.694: the pass does not wait for a layered document (a PSD) to be read: PhotoCraft's reader takes seconds
-        // on a busy machine (photocraft#19880). What is not read yet is read on a thread of its own, and the window
-        // looks again until it is (the commands the pass runs read what they need, `run_command_for`).
+        // M6.694: the pass does not wait for a layered document (a PSD) to be read: a large one takes PhotoCraft's
+        // reader seconds on a busy machine (photocraft#19880). What is not read yet is read on a thread of its own,
+        // and the window looks again until it is (the commands the pass runs read what they need, `run_command_for`).
         let _no_wait = disccraft_photo::NoWait::begin(!self.wait_reads);
         let _again = crate::document_reads::AgainWhileReading(ui.ctx().clone());
         self.poll_reads();
@@ -912,6 +930,8 @@ impl DiscCraftApp {
         // reaches its dialogs, drags and fields as before.
         crate::framework::host_window(ui);
         crate::framework::give_back_escape(ui.ctx());
+        // M6.1186: Ctrl+Space on a row with the keyboard is its list's, not a press of the row.
+        crate::list_keys::begin_pass(ui.ctx());
         // M9.64: the file dialogs' answers go on to what they were asked for.
         self.pump_dialogs(ui.ctx());
         // M9.72: a project a later launch handed over opens here, the window in front.
@@ -951,6 +971,7 @@ impl DiscCraftApp {
         self.follow_asset_files();
         self.watch_files(ui.ctx());
 
+        self.follow_location();
         let target = (self.build_path.trim().to_owned(), self.build_output);
         let transcode_due = self.transcode_dirty || self.transcode_for.as_ref() != Some(&target);
         if (self.usage_dirty || self.check_dirty || transcode_due || self.media_pending)
@@ -1021,6 +1042,7 @@ impl DiscCraftApp {
         self.show_project_failure(ui);
         self.show_writer_prompt(ui);
         self.show_build_progress(ui);
+        self.show_build_done(ui);
         self.show_film_marker_dialog(ui);
         self.poll_film_export(ui.ctx());
         // M9.55: the panels in their own OS windows take no input while a modal dialog is open here (egui's or, M9.90,
@@ -1030,6 +1052,8 @@ impl DiscCraftApp {
                 ui.ctx(),
                 craft_ui::runtime::overlay::OpenFilter::Modal,
             );
+        // M6.1186: the mark of the keyboard on a row, tile or canvas drawn by hand, over what was drawn there.
+        crate::accessible::mark_focus(ui.ctx());
         // M6.518: the pick whip's tether goes over every panel and window, so it is drawn last.
         let _ = crate::pickwhip::draw_tether(ui.ctx());
         // M9.82: the control channel's input this pass carried has run; its replies, and the screenshots', go out.
@@ -1371,6 +1395,20 @@ impl DiscCraftApp {
         if self.session.path.is_some() {
             return None;
         }
+        // M6.1175: where its transcodes are, also when they could not go along with the Location.
+        if self.location_is_filled()
+            && let Some(filled) = &self.filled_location
+        {
+            return filled.cache.clone();
+        }
+        self.cache_at_location()
+    }
+
+    /// The cache the next build or transcode of a project not saved yet uses.
+    pub(crate) fn cache_at_location(&self) -> Option<PathBuf> {
+        if self.session.path.is_some() {
+            return None;
+        }
         self.cache_options()
             .map(|options| disccraft_build::cache_dir(&options))
     }
@@ -1381,7 +1419,7 @@ impl DiscCraftApp {
         let (Some(old), Some(new)) = (unsaved, self.project_cache()) else {
             return;
         };
-        let _ = disccraft_build::adopt_output_cache(&old, &new);
+        let _ = disccraft_build::adopt_output_cache(&old, &new, self.location_is_filled());
     }
 
     pub(crate) fn undo(&mut self) {
@@ -1527,6 +1565,7 @@ impl DiscCraftApp {
         self.drag_rects.clear();
         self.marquee = None;
         self.build_path.clear();
+        self.filled_location = None;
         self.build_job = BuildJob::default();
         self.last_build = None;
         self.last_output_kind = None;
@@ -1546,6 +1585,7 @@ impl DiscCraftApp {
     fn forget_begun(&mut self) {
         // M6.1061: its preview's window closes (it stayed, its remote answering from the new project).
         self.project_preview = None;
+        self.build_done = None;
         self.preview = PreviewState::default();
         self.preview_motion = None;
         self.preview_order = None;
@@ -1675,6 +1715,11 @@ impl DiscCraftApp {
                     self.selection = Selection::None;
                 }
             }
+            Selection::Folder(id) => {
+                if !self.session.project.folders.contains_key(&id) {
+                    self.selection = Selection::None;
+                }
+            }
             Selection::None => {}
         }
     }
@@ -1710,9 +1755,40 @@ impl DiscCraftApp {
             Selection::Slideshow(_) => Panel::SlideshowViewer,
             Selection::Playlist(_) => Panel::Properties,
             Selection::ChapterPlaylist(_) => Panel::ChapterPlaylist,
-            Selection::Asset(_) | Selection::None => return,
+            Selection::Asset(_) | Selection::Folder(_) | Selection::None => return,
         };
         self.show_panel(panel);
+    }
+
+    /// M6.1194: the status bar says that the preferences went back to their defaults at this start (Ctrl and Shift were
+    /// held, and M6.1198: Reset was chosen in [`crate::ResetQuestion`]).
+    pub fn tell_preferences_reset(&mut self) {
+        crate::help::log("preferences reset to their defaults: Ctrl+Shift held at start");
+        self.status =
+            tl!("Preferences reset to their defaults (Ctrl+Shift held at start)").to_owned();
+    }
+
+    /// Opens `selection` as Encore's double-click and Enter in the Project panel do (M6.1194; Encore's "Open asset" and
+    /// "Open selected asset"): it is chosen, and its viewer comes forward also when it was chosen already (a click on a
+    /// chosen item changes nothing). An asset has no viewer of its own: the panel's preview shows it, as when chosen. A
+    /// folder opens if it was closed and closes if it was open (M6.1197; Encore: "Open/close folders: Double-click").
+    pub(crate) fn open_item(&mut self, selection: Selection) {
+        self.select(selection);
+        if let Selection::Folder(folder) = selection {
+            self.fold_folder(folder, None);
+        }
+        self.show_viewer(selection);
+    }
+
+    /// Opens the Project panel's folder `folder` (`Some(true)`), closes it (`Some(false)`), or turns it the other way
+    /// (`None`).
+    pub(crate) fn fold_folder(&mut self, folder: u64, open: Option<bool>) {
+        let closed = self.collapsed_folders.contains(&folder);
+        if open.unwrap_or(closed) {
+            self.collapsed_folders.retain(|id| *id != folder);
+        } else if !closed {
+            self.collapsed_folders.push(folder);
+        }
     }
 
     /// [`Self::select`]. `show`: bring the item's viewer forward (the flowchart's click does not, as Encore's: its
@@ -1739,7 +1815,10 @@ impl DiscCraftApp {
             Selection::Timeline(id) => self.last_timeline = Some(id),
             Selection::Slideshow(id) => self.last_slideshow = Some(id),
             Selection::ChapterPlaylist(id) => self.last_chapter_playlist = Some(id),
-            Selection::Playlist(_) | Selection::Asset(_) | Selection::None => {}
+            Selection::Playlist(_)
+            | Selection::Asset(_)
+            | Selection::Folder(_)
+            | Selection::None => {}
         }
         self.note_opened(selection);
         if show {
@@ -1975,6 +2054,8 @@ impl DiscCraftApp {
     }
 
     pub(crate) fn handle_build_result(&mut self, result: Result<BuildReport, String>) {
+        self.job_ran();
+        self.look_again_for_rendered_menu();
         // The image of a disc to write (M9.35): written now, once for each copy.
         if self.disc.building {
             self.disc.building = false;
@@ -1990,7 +2071,7 @@ impl DiscCraftApp {
                 // M6.1000: in the dialog, as any build that fails (M6.503): a disc's said so in the status bar only.
                 Err(error) => {
                     self.end_writing(error.clone());
-                    self.build_failure = Some(error);
+                    self.tell_build_failure(error);
                 }
             }
             return;
@@ -2008,6 +2089,7 @@ impl DiscCraftApp {
                         report.layer_break.as_ref(),
                     );
                 }
+                self.say_done(crate::build_done::BuildDone::built(&report));
                 self.last_build = Some(report);
                 self.last_output_kind = self.build_job.output_kind;
                 self.simulate = None;
@@ -2020,8 +2102,7 @@ impl DiscCraftApp {
                 } else {
                     // M6.503: said in a dialog, as Encore does. The panel only went back to its settings, with the
                     // error in the status bar and under Result, out of sight at the panel's foot.
-                    self.status = error.clone();
-                    self.build_failure = Some(error);
+                    self.tell_build_failure(error);
                 }
                 self.simulate = None;
                 self.disc_check = None;
@@ -2121,11 +2202,13 @@ impl DiscCraftApp {
 
     /// Imports `path` as an asset (placed in the Project panel's open folder); its id, or `None` when it could not
     /// be imported (the status bar says why).
-    pub(crate) fn import_asset_id(&mut self, path: &Path) -> Option<u64> {
-        let imported = self.run_command("asset.import", crate::gui_params::import_asset(path));
-        let id = imported.and_then(|value| value.get("asset").and_then(Value::as_u64))?;
+    ///
+    /// M6.1151: and what is to be said of it ([`crate::undecoded::source_words`]).
+    pub(crate) fn import_asset(&mut self, path: &Path) -> Option<(u64, Option<String>)> {
+        let imported = self.run_command("asset.import", crate::gui_params::import_asset(path))?;
+        let id = imported.get("asset").and_then(Value::as_u64)?;
         self.place_new_item(id);
-        Some(id)
+        Some((id, crate::undecoded::source_words(&imported)))
     }
 
     /// Encore の「アセットを置き換え…」「アセットを検索…」: 別のファイルを選んで差し替える（名前とリンクはそのまま。
@@ -2247,6 +2330,19 @@ impl DiscCraftApp {
         }
     }
 
+    /// Where a new folder goes when nothing says where (M6.1197; Encore's help: "To create a folder at a specific level
+    /// of the hierarchy, select an item currently at that level"): beside the item chosen in the Project panel, inside
+    /// the folder chosen there, at the root with nothing chosen.
+    pub(crate) fn new_folder_place(&self) -> Option<u64> {
+        let project = &self.session.project;
+        match self.selection {
+            Selection::Folder(folder) => Some(folder).filter(|id| project.folders.contains_key(id)),
+            Selection::Menu(menu) => project.folder_of(project.menu_root(menu).0),
+            other => crate::project_panel::selection_item_id(other)
+                .and_then(|item| project.folder_of(item)),
+        }
+    }
+
     /// 新規フォルダー（`parent` の中、または root）。名前の入力を始める。
     pub(crate) fn create_folder(&mut self, parent: Option<u64>) {
         let mut params = serde_json::Map::new();
@@ -2341,8 +2437,8 @@ impl DiscCraftApp {
                 if let Some((kind, id)) = selection_key_of(*item)
                     && current.is_some_and(|name| name.trim() != text.trim())
                 {
-                    let _ = self
-                        .run_command("project.rename", crate::gui_params::rename(kind, id, text));
+                    let (command, params) = rename_command(kind, id, text);
+                    let _ = self.run_command(command, params);
                 }
             }
             PendingText::ButtonText { menu, button, text } => {
@@ -2374,12 +2470,27 @@ impl DiscCraftApp {
             return;
         };
 
-        self.run_command("project.rename", crate::gui_params::rename(kind, id, name));
+        let (command, params) = rename_command(kind, id, name);
+        self.run_command(command, params);
     }
 
     /// 選択中の項目の `project.rename` 用の種別と ID。
     /// 項目を丸ごと削除する（`project.remove`）。リンクは未設定に戻り、取り消しで元に戻せる。
     pub(crate) fn remove_object(&mut self, selection: Selection) {
+        // M6.1197: a folder goes, and what is in it goes up to the folder it was in (`project.removeFolder`, undone in
+        // one step).
+        if let Selection::Folder(folder) = selection {
+            if self
+                .run_command("project.removeFolder", json!({ "folder": folder }))
+                .is_some()
+            {
+                if self.selection == selection {
+                    self.select(Selection::None);
+                }
+                self.status = tl!("Deleted").to_string();
+            }
+            return;
+        }
         let Some((kind, id)) = selection_key_of(selection) else {
             return;
         };
@@ -2606,12 +2717,18 @@ impl DiscCraftApp {
         );
     }
 
-    /// 動画の背景（モーションメニュー）。`seconds` はループの長さ。
-    pub(crate) fn set_background_video(&mut self, menu_id: MenuId, asset: AssetId, seconds: u32) {
-        self.run_command(
-            "menu.setBackground",
-            json!({ "menu": menu_id.0, "video": asset.0, "seconds": seconds }),
-        );
+    /// 動画の背景（モーションメニュー）。`seconds` はループの長さ（なければ動画の長さ。M6.1145）。
+    pub(crate) fn set_background_video(
+        &mut self,
+        menu_id: MenuId,
+        asset: AssetId,
+        seconds: Option<u32>,
+    ) {
+        let mut params = json!({ "menu": menu_id.0, "video": asset.0 });
+        if let (Some(seconds), Some(params)) = (seconds, params.as_object_mut()) {
+            let _ = params.insert("seconds".to_owned(), json!(seconds));
+        }
+        self.run_command("menu.setBackground", params);
     }
 
     pub(crate) fn set_background_image(&mut self, menu_id: MenuId, asset: AssetId) {
@@ -2738,7 +2855,21 @@ fn selection_key_of(selection: Selection) -> Option<(&'static str, u64)> {
         Selection::Slideshow(id) => Some(("slideshow", id)),
         Selection::Playlist(id) => Some(("playlist", id)),
         Selection::ChapterPlaylist(id) => Some(("chapterPlaylist", id)),
+        Selection::Folder(id) => Some(("folder", id)),
         Selection::None => None,
+    }
+}
+
+/// The command and parameters that rename the item of `kind` and `id` (a folder has its own: M6.1197).
+fn rename_command(kind: &str, id: u64, name: &str) -> (&'static str, Value) {
+    if kind == "folder" {
+        let name = name.trim();
+        (
+            "project.renameFolder",
+            json!({ "folder": id, "name": name }),
+        )
+    } else {
+        ("project.rename", crate::gui_params::rename(kind, id, name))
     }
 }
 

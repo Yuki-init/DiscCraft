@@ -333,6 +333,7 @@ fn report(output: &Path, total_bytes: u64, layer_break: Option<LayerBreak>) -> B
         total_bytes,
         seconds: 0.0,
         layer_break,
+        left_off: Vec::new(),
     }
 }
 
@@ -808,7 +809,7 @@ fn finish_ddp(
     };
     let main_sectors = layout
         .main_sectors()
-        .and_then(|main_sectors| disccraft_ddp::finish(dir, &layout).map(|()| main_sectors))
+        .and_then(|main_sectors| crate::finish_ddp_image(dir, &layout).map(|()| main_sectors))
         .map_err(|error| error.to_string())
         .inspect_err(|_| clear_ddp(dir))?;
     Ok(report(

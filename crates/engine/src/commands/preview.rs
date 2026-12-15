@@ -10,7 +10,8 @@
 use super::always_enabled;
 use crate::params::opt_str;
 use crate::{CommandResult, CommandSpec, Session};
-use disccraft_project::{DiscKind, MenuId, Project, Timeline};
+use disccraft_build::StopItem;
+use disccraft_project::{DiscKind, MenuId, Project, Timeline, TimelineId};
 use disccraft_vm::{
     BdDisc, BdLocation, BdState, BdVm, DiscFiles, DiscModel, Key, Location, Registers, Vm,
     load_bdmv_from, load_video_ts_from,
@@ -37,6 +38,11 @@ pub(crate) struct Preview {
     popup: Option<(u16, u8)>,
     /// ビルドした Blu-ray を開いているときのディスク（このときは上の DVD のモデルを使わない）。
     bd: Option<BdPreview>,
+    /// M6.1168: ディスクにあるとおりのプロジェクト（ディスクに入れないものはなく、ボタンのトランジションは隠しタイトル）。
+    /// メニューとタイトルの番号は、これで数えたもの。
+    project: Option<Box<Project>>,
+    /// プロジェクトから開いたとき、ビルドがディスクに入れないもの。
+    left_off: Vec<disccraft_build::LeftOff>,
 }
 
 /// ビルドした Blu-ray のプレビュー: ナビゲーション、今の状態、プレイリストとプロジェクトの対応。
@@ -353,6 +359,8 @@ impl Default for Preview {
             popups: Vec::new(),
             popup: None,
             bd: None,
+            project: None,
+            left_off: Vec::new(),
         }
     }
 }
@@ -684,8 +692,31 @@ impl Preview {
         Ok(())
     }
 
+    /// M6.1168: the disc that was opened is `project`, and `left_off` is what a build leaves off it.
+    fn set_project(&mut self, project: Project, left_off: Vec<disccraft_build::LeftOff>) {
+        self.project = Some(Box::new(project));
+        self.left_off = left_off;
+    }
+
+    /// The project as the disc in the preview has it (M6.1168): the numbers of its menus and titles are the state's.
+    pub(crate) fn project(&self) -> Option<&Project> {
+        self.project.as_deref().filter(|_| self.is_open())
+    }
+
     /// 現在の状態を JSON にする。
     pub(crate) fn state(&self) -> Value {
+        let mut state = self.disc_state();
+        if self.is_open()
+            && let Some(state) = state.as_object_mut()
+        {
+            let left = self.left_off.iter().map(super::build::left_off_json);
+            let _ = state.insert("leftOff".to_string(), Value::Array(left.collect()));
+        }
+        state
+    }
+
+    /// [`Self::state`] without what is left off the disc.
+    fn disc_state(&self) -> Value {
         if let Some(bd) = &self.bd {
             return bd.state();
         }
@@ -774,6 +805,89 @@ impl Preview {
         self.location = Location::Stopped;
         self.popup = None;
         self.bd = None;
+        self.project = None;
+        self.left_off = Vec::new();
+    }
+}
+
+/// An item of the project the preview starts at (`preview.open`'s `from`; M6.1168).
+#[derive(Clone, Copy)]
+enum Start {
+    Menu(MenuId),
+    Timeline(TimelineId),
+    Slideshow(u64),
+    ChapterPlaylist(u64),
+}
+
+impl Start {
+    /// `preview.open`'s `from`: `{"menu": 5}` and so on, by the item's id in `project`.
+    fn read(params: &Value, project: &Project) -> Result<Option<Self>, String> {
+        let from = match params.get("from") {
+            None | Some(Value::Null) => return Ok(None),
+            Some(from) => from,
+        };
+        let words = "parameter \"from\" must be one of {\"menu\": id}, {\"timeline\": id}, {\"slideshow\": id} and \
+                     {\"chapterPlaylist\": id}";
+        let mut fields = from.as_object().ok_or(words)?.iter();
+        let (Some((kind, id)), None) = (fields.next(), fields.next()) else {
+            return Err(words.to_string());
+        };
+        let id = id.as_u64().ok_or(words)?;
+        let (start, there) = match kind.as_str() {
+            "menu" => (Self::Menu(MenuId(id)), project.menu(MenuId(id)).is_some()),
+            "timeline" => (
+                Self::Timeline(TimelineId(id)),
+                project.timeline(TimelineId(id)).is_some(),
+            ),
+            "slideshow" => (Self::Slideshow(id), project.slideshow(id).is_some()),
+            "chapterPlaylist" => (
+                Self::ChapterPlaylist(id),
+                project.chapter_playlists.contains_key(&id),
+            ),
+            _ => return Err(words.to_string()),
+        };
+        if there {
+            Ok(Some(start))
+        } else {
+            Err(format!(
+                "parameter \"from\": the project has no {kind} {id}"
+            ))
+        }
+    }
+
+    /// The item that is not to be left off the disc for it.
+    fn item(self, project: &Project) -> Option<StopItem> {
+        match self {
+            Self::Menu(id) => Some(StopItem::Menu(id)),
+            Self::Timeline(id) => Some(StopItem::Timeline(id)),
+            Self::Slideshow(id) => Some(StopItem::Slideshow(id)),
+            Self::ChapterPlaylist(id) => {
+                let list = project.chapter_playlists.get(&id)?;
+                Some(StopItem::Timeline(list.timeline))
+            }
+        }
+    }
+
+    /// Where it is on the disc of `project`: the menu with `button` selected, or the title at `chapter`.
+    fn place(self, project: &Project, button: u8, chapter: u16) -> Option<Location> {
+        // The titles are the timelines, the slideshows and the chapter playlists, each by its id.
+        let shows = project.timelines.len();
+        let lists = shows.saturating_add(project.slideshows.len());
+        let (before, index) = match self {
+            Self::Menu(id) => {
+                let index = project.menus.keys().position(|key| *key == id)?;
+                let pgcn = u16::try_from(index.saturating_add(1)).ok()?;
+                return Some(Location::Menu { pgcn, button });
+            }
+            Self::Timeline(id) => (0, project.timelines.keys().position(|key| *key == id)?),
+            Self::Slideshow(id) => (shows, project.slideshows.keys().position(|key| *key == id)?),
+            Self::ChapterPlaylist(id) => {
+                let mut keys = project.chapter_playlists.keys();
+                (lists, keys.position(|key| *key == id)?)
+            }
+        };
+        let title = u8::try_from(before.saturating_add(index).saturating_add(1)).ok()?;
+        Some(Location::Title { title, chapter })
     }
 }
 
@@ -804,7 +918,7 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         label: "Open Preview",
         menu: &["Preview"],
         shortcut: None,
-        params: r#"{"path"?: "a built disc: its VIDEO_TS folder, the folder holding BDMV, a disc image (.iso) or a DDP image's folder, read in place (without it, from the project without building)", "menu"?: the VMGM's PGCN, "button"?: n (with menu, the button selected; from 1), "title"?: n, "chapter"?: n, "parentalLevel"?: 1..8 (the player's parental level; a built Blu-ray reads it as an age in PSR13), "audioLanguage"?: "en" and so on (a built Blu-ray: the player's audio language), "subtitleLanguage"?: the same for subtitles, "country"?: "JP" and so on (the player's country, ISO 3166, which picks a DVD parental block's version; default US)}"#,
+        params: r#"{"path"?: "a built disc: its VIDEO_TS folder, the folder holding BDMV, a disc image (.iso) or a DDP image's folder, read in place (without it, from the project without building)", "menu"?: the VMGM's PGCN, "button"?: n (with menu, the button selected; from 1), "title"?: n, "chapter"?: n, "from"?: {"menu"|"timeline"|"slideshow"|"chapterPlaylist": id} (an item of the project, in place of menu and title, also one that is left off the disc), "parentalLevel"?: 1..8 (the player's parental level; a built Blu-ray reads it as an age in PSR13), "audioLanguage"?: "en" and so on (a built Blu-ray: the player's audio language), "subtitleLanguage"?: the same for subtitles, "country"?: "JP" and so on (the player's country, ISO 3166, which picks a DVD parental block's version; default US)}"#,
         enabled: always_enabled,
         run: run_open,
         journal: false,
@@ -904,22 +1018,32 @@ fn run_open(session: &mut Session, params: &Value) -> CommandResult {
                 .ok_or_else(|| "parameter \"parentalLevel\" must be 1 to 8".to_string())?,
         ),
     };
-    let start = if let Some(pgcn) = small("menu")? {
-        // Encore's ここからプレビューする on a button (M6.338): the menu with that button selected.
-        let button = small("button")?
-            .map(|button| {
-                u8::try_from(button).map_err(|_| "parameter \"button\" is too large".to_string())
-            })
-            .transpose()?
-            .unwrap_or(1);
+    // Encore's ここからプレビューする on a button (M6.338): the menu with that button selected.
+    let button = small("button")?
+        .map(|button| {
+            u8::try_from(button).map_err(|_| "parameter \"button\" is too large".to_string())
+        })
+        .transpose()?
+        .unwrap_or(1);
+    let chapter = small("chapter")?.unwrap_or(1);
+    let from = Start::read(params, &session.project)?;
+    // M6.1168: the project as the disc has it: without what a build leaves off it (which stopped the preview), and (as
+    // Encore's project preview, without a build) with the buttons' transitions as hidden titles.
+    let item = from.and_then(|from| from.item(&session.project));
+    let (project, left_off) = match disccraft_dvd::preview_project(&session.project, item) {
+        // (A disc that is there plays, whatever the project is now.)
+        Err(_) if path.is_some() => (session.project.clone(), Vec::new()),
+        made => made.map_err(|error| error.to_string())?,
+    };
+    let start = if let Some(from) = from {
+        let place = from.place(&project, button, chapter);
+        Some(place.ok_or("parameter \"from\": the item has no number on the disc")?)
+    } else if let Some(pgcn) = small("menu")? {
         Some(Location::Menu { pgcn, button })
     } else if let Some(title) = small("title")? {
         let title =
             u8::try_from(title).map_err(|_| "parameter \"title\" is too large".to_string())?;
-        Some(Location::Title {
-            title,
-            chapter: small("chapter")?.unwrap_or(1),
-        })
+        Some(Location::Title { title, chapter })
     } else {
         None
     };
@@ -947,24 +1071,22 @@ fn run_open(session: &mut Session, params: &Value) -> CommandResult {
             let languages = (language("audioLanguage")?, language("subtitleLanguage")?);
             session
                 .preview
-                .open_bd(&files, &session.project, (languages, parental))?;
+                .open_bd(&files, &project, (languages, parental))?;
+            session.preview.set_project(project, Vec::new());
         }
         Some((files, false)) => {
             session.preview.open(&files, start, parental)?;
             session.preview.set_country(country);
+            session.preview.set_project(project, Vec::new());
         }
-        // Encore のプロジェクトプレビュー: ビルドせずに、ビルドが書くのと同じナビゲーションで（ボタンの
-        // トランジションも隠しタイトルに広げて）。
+        // Encore のプロジェクトプレビュー: ビルドせずに、ビルドが書くのと同じナビゲーションで。
         None => {
-            let project = session
-                .project
-                .with_transitions_expanded()
-                .map_err(|error| error.to_string())?;
             let model =
                 disccraft_dvd::preview_model(&project).map_err(|error| error.to_string())?;
             session.preview.open_model(model, start, parental)?;
             session.preview.set_country(country);
             session.preview.set_bluray(&project);
+            session.preview.set_project(project, left_off);
         }
     }
     Ok(session.preview.state())
@@ -2307,5 +2429,113 @@ mod tests {
         preview.close();
         assert_eq!(preview.location(), Location::Stopped);
         assert!(!preview.is_open());
+    }
+
+    /// M6.1168: the preview opens a project with a timeline without video that nothing leads to (it refused it, though
+    /// the disc is built without it): it counts the menus and the titles as they are on the disc, says what is left off,
+    /// and starts at such an item when it is asked for. The built disc's numbers are the same ones (a built Blu-ray's
+    /// menus were not found).
+    #[test]
+    fn what_is_left_off_the_disc_is_not_in_the_preview() -> Result<(), Box<dyn Error>> {
+        use disccraft_project::{DiscKind, Link, Tick};
+        let dir = disccraft_test_support::TempDir::new("preview-left-off")?;
+        let picture = dir.join("slide.png");
+        {
+            let mut encoder = png::Encoder::new(std::fs::File::create(&picture)?, 16, 16);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()?
+                .write_image_data(&[90; 16 * 16 * 3])?;
+        }
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            let mut session = Session::new();
+            session.project.settings.kind = kind;
+            let unused = session.execute("timeline.create", &json!({ "name": "Unused" }))?;
+            let unused = unused.get("timeline").and_then(Value::as_u64);
+            let bare = session.project.add_menu(Some("Bare".to_owned()))?;
+            let main = session.project.add_menu(Some("Main".to_owned()))?;
+            let slide = session.project.add_asset(&picture)?;
+            let show = session.project.add_slideshow(Some("Film".to_owned()))?;
+            session
+                .project
+                .add_slide(show, slide, Tick(254_016_000_000))?;
+            let play = Link::Slideshow { id: show };
+            session
+                .project
+                .add_button(main, "Play".to_owned(), None, play)?;
+            session.project.settings.first_play = Link::Menu {
+                id: main,
+                button: None,
+            };
+            session.project.settings.title_remote = session.project.settings.first_play.clone();
+            let first_menu = |session: &Session| {
+                let disc = session.previewed()?;
+                disc.menus.keys().next().copied()
+            };
+            let place = |state: &Value| state.get("location").cloned();
+            let menu = Some(json!({ "menu": { "pgcn": 1, "button": 1 } }));
+            let title = Some(json!({ "title": { "title": 1, "chapter": 1 } }));
+            let left = json!([
+                { "kind": "timeline", "id": unused, "name": "Unused" },
+                { "kind": "menu", "id": bare.0, "name": "Bare" },
+            ]);
+
+            let state = session.execute("preview.open", &json!({}))?;
+            assert_eq!(state.get("leftOff"), Some(&left), "{kind:?}");
+            assert_eq!(place(&state), menu, "{kind:?}");
+            assert_eq!(first_menu(&session), Some(main));
+            let state = session.execute("preview.key", &json!({ "key": "enter" }))?;
+            assert_eq!(place(&state), title, "{kind:?}");
+            assert_eq!(state.get("leftOff"), Some(&left));
+
+            // From an item, by its id.
+            let from = json!({ "from": { "slideshow": show } });
+            assert_eq!(place(&session.execute("preview.open", &from)?), title);
+            let from = json!({ "from": { "menu": main.0 } });
+            assert_eq!(place(&session.execute("preview.open", &from)?), menu);
+            // One that is left off the disc is there for it.
+            let from = json!({ "from": { "menu": bare.0 } });
+            let state = session.execute("preview.open", &from)?;
+            assert_eq!(first_menu(&session), Some(bare), "{kind:?}");
+            assert_eq!(
+                state.pointer("/location/menu/pgcn"),
+                Some(&json!(1)),
+                "{kind:?}: {state}"
+            );
+            assert_eq!(state.get("leftOff"), Some(&left));
+            // (And says what is wrong with it.)
+            let from = json!({ "from": { "timeline": unused } });
+            let refused = session.execute("preview.open", &from).err();
+            assert!(
+                refused.is_some_and(|why| why.contains("has no video")),
+                "{kind:?}"
+            );
+            for from in [json!({ "menu": 99 }), json!({ "disc": 1 }), json!(5)] {
+                let open = session.execute("preview.open", &json!({ "from": from }));
+                assert!(open.is_err(), "{from}");
+            }
+
+            let out = dir.join(format!("{kind:?}"));
+            let _ = disccraft_build::build(
+                &session.project,
+                &disccraft_build::BuildOptions {
+                    output: disccraft_build::OutputKind::Folder,
+                    path: out.clone(),
+                    cache: Some(dir.join("cache")),
+                    audio_language: None,
+                    project_cache: None,
+                },
+            )?;
+            let _ = session.execute("preview.close", &json!({}))?;
+            assert!(session.previewed().is_none());
+            let path = json!({ "path": out.to_string_lossy() });
+            let state = session.execute("preview.open", &path)?;
+            assert_eq!(place(&state), menu, "{kind:?}: {state}");
+            assert_eq!(first_menu(&session), Some(main));
+            let state = session.execute("preview.key", &json!({ "key": "enter" }))?;
+            assert_eq!(place(&state), title, "{kind:?}: {state}");
+        }
+        Ok(())
     }
 }

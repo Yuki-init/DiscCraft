@@ -58,25 +58,100 @@ impl FrameLength {
 /// more was cut or silent. Near the end, where too few are left to tell, such times are left as they are. (A disc that
 /// gets the sound as it is goes by the same rule: M6.826, `in_time` in disccraft-dvd's `demux`.)
 pub(crate) fn runs(times: &[Option<i64>], length: FrameLength) -> Vec<Run> {
+    agreed_runs(times, length, (a_second_of(length), allowed(length)))
+}
+
+/// How many frames there are in a second.
+fn a_second_of(length: FrameLength) -> usize {
     let ticks = length.ticks(1).max(1);
-    let second = usize::try_from((90_000 + ticks - 1) / ticks).unwrap_or(usize::MAX);
-    agreed_runs(times, length, second)
+    usize::try_from((90_000 + ticks - 1) / ticks).unwrap_or(usize::MAX)
+}
+
+/// M6.1110: [`runs`] for frames that a disc gets as they are, each at the nearest place there is for it. A new run also
+/// starts where the frames from there on are all off by the same, however little (a recording joined to another by copying):
+/// they were put where those before them had them, and then to the place nearest to that, up to a frame from their time in
+/// all.
+pub(crate) fn close_runs(times: &[Option<i64>], length: FrameLength) -> Vec<Run> {
+    /// How far apart (90 kHz: 2 ms) times are the same: some files round them to a millisecond.
+    const SAME: i64 = 180;
+    /// How many frames are looked at, and how many of them have to say a time: of those that are left there, where a
+    /// recording is shorter than that; and in sound whose times waver.
+    const AHEAD: usize = 32;
+    const TIMED: usize = 3;
+    /// The fewest frames of a recording between others.
+    const ALIKE: usize = 8;
+    let place = |frame: u64| usize::try_from(frame).unwrap_or(usize::MAX);
+    // How much later than where `run` puts it the frame `number` is heard, if it says so.
+    let off = |run: &Run, number: usize| {
+        let since = i64::try_from(number.saturating_sub(place(run.frame))).unwrap_or(i64::MAX);
+        let time = times.get(number).copied().flatten()?;
+        Some(time.saturating_sub(run.at.saturating_add(length.ticks(since))))
+    };
+    let runs = runs(times, length);
+    let ends = runs.iter().skip(1).map(|next| place(next.frame));
+    let ends = ends.chain([times.len()]);
+    let mut close: Vec<Run> = Vec::with_capacity(runs.len());
+    for (wide, end) in runs.iter().zip(ends) {
+        let mut run = *wide;
+        close.push(run);
+        let mut wavers = false;
+        for frame in place(wide.frame)..end {
+            let Some(first) = off(&run, frame).filter(|off| off.saturating_abs() > SAME) else {
+                continue;
+            };
+            let ahead = frame..frame.saturating_add(AHEAD).min(end);
+            let is_same = |number: &usize| {
+                let off = off(&run, *number);
+                off.is_none_or(|off| off.saturating_sub(first).saturating_abs() <= SAME)
+            };
+            let alike = ahead.clone().take_while(is_same).count();
+            let timed = ahead.take(alike).filter_map(|number| off(&run, number));
+            let is_enough = if frame.saturating_add(alike) == end {
+                !wavers
+            } else {
+                alike == AHEAD || (!wavers && alike >= ALIKE)
+            };
+            // (Off by more, and yet no run of its own: such times waver.)
+            let is_near = |off: i64| off.saturating_abs() <= allowed(length);
+            if is_enough && timed.count() >= TIMED && off(wide, frame).is_some_and(is_near) {
+                let since = i64::try_from(frame.saturating_sub(place(run.frame)));
+                let since = length.ticks(since.unwrap_or(i64::MAX));
+                run = Run {
+                    at: run.at.saturating_add(since).saturating_add(first),
+                    frame: u64::try_from(frame).unwrap_or(u64::MAX),
+                };
+                close.push(run);
+            } else {
+                wavers = true;
+            }
+        }
+    }
+    close
+}
+
+/// How far (90 kHz) a frame may be from where those before it put it: half of one, and a hundredth of a second.
+fn allowed(length: FrameLength) -> i64 {
+    // Frames of no known length follow each other.
+    if length.samples > 0 {
+        (length.ticks(1) / 2).max(900)
+    } else {
+        i64::MAX
+    }
 }
 
 /// The runs a new one of which starts wherever a frame is off: [`runs`] before M6.854, and how the media reader plays a
 /// stream.
 pub(crate) fn strict_runs(times: &[Option<i64>], length: FrameLength) -> Vec<Run> {
-    agreed_runs(times, length, 1)
+    agreed_runs(times, length, (1, allowed(length)))
 }
 
-/// The runs that start where none of the `agreeing` frames from there on is where the ones before put it.
-fn agreed_runs(times: &[Option<i64>], length: FrameLength, agreeing: usize) -> Vec<Run> {
-    // Frames of no known length follow each other.
-    let allowed = if length.samples > 0 {
-        (length.ticks(1) / 2).max(900)
-    } else {
-        i64::MAX
-    };
+/// The runs that start where none of the `agreeing` frames from there on is where the ones before put it, but for `allowed`
+/// (90 kHz).
+fn agreed_runs(
+    times: &[Option<i64>],
+    length: FrameLength,
+    (agreeing, allowed): (usize, i64),
+) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     let mut wavers = false;
     for (frame, time) in times.iter().enumerate() {
@@ -134,9 +209,10 @@ struct Place {
     to: Tick,
 }
 
-/// The sound of the file `media` (its first stream), each run of it at its time.
+/// The sound of the file `media` (its stream `stream`), each run of it at its time.
 pub(crate) struct PlacedSound {
     media: Arc<dyn MediaSource>,
+    stream: usize,
     info: MediaInfo,
     channels: usize,
     places: Vec<Place>,
@@ -171,16 +247,139 @@ impl PlacedSound {
                     .map_or(info.duration, |next| place(next.frame)),
             })
             .collect();
-        // It ends where its last run does.
-        info.duration = places.last().map_or(Tick(0), |last| {
-            let length = last.to.0.saturating_sub(last.from.0);
-            Tick(last.at.0.saturating_add(length).max(0))
-        });
+        info.duration = end_of(&places);
         Some(Self {
             media,
+            stream: 0,
             info,
             channels,
             places,
+        })
+    }
+
+    /// M6.1130: the sound stream `stream` of `media`, which plays its samples one after the other from where the first one
+    /// is, whatever their times say (LPCM in a stream): each run of `sound` at its time, counted from the time `first`
+    /// (90 kHz). `None` without such a stream.
+    pub(crate) fn of_samples(
+        media: Arc<dyn MediaSource>,
+        stream: usize,
+        sound: &SampleRuns,
+        first: i64,
+    ) -> Option<Self> {
+        let mut info = media.info().clone();
+        info.video = None;
+        info.audio_streams = vec![info.audio_streams.get(stream)?.clone()];
+        let channels = usize::try_from(info.audio_streams.first()?.channels).ok()?;
+        let per_90k = TICKS_PER_SECOND / 90_000;
+        let at = |run: &Run| run.at.saturating_sub(first).saturating_mul(per_90k);
+        let rate = i128::from(sound.rate.max(1));
+        // How long the samples before number `sample` last.
+        let length = |sample: u64| {
+            let ticks = i128::from(sample).saturating_mul(i128::from(TICKS_PER_SECOND)) / rate;
+            i64::try_from(ticks).unwrap_or(i64::MAX)
+        };
+        let begins = sound.runs.first()?;
+        let begins = at(begins).saturating_sub(length(begins.frame));
+        let place = |sample: u64| Tick(begins.saturating_add(length(sample)));
+        let places: Vec<Place> = sound
+            .runs
+            .iter()
+            .enumerate()
+            .map(|(number, run)| Place {
+                at: Tick(at(run)),
+                from: place(run.frame),
+                to: place(
+                    sound
+                        .runs
+                        .get(number.saturating_add(1))
+                        .map_or(sound.samples, |next| next.frame),
+                ),
+            })
+            .collect();
+        info.duration = end_of(&places);
+        Some(Self {
+            media,
+            stream,
+            info,
+            channels,
+            places,
+        })
+    }
+}
+
+/// Sound ends where its last run does.
+fn end_of(places: &[Place]) -> Tick {
+    places.last().map_or(Tick(0), |last| {
+        let length = last.to.0.saturating_sub(last.from.0);
+        Tick(last.at.0.saturating_add(length).max(0))
+    })
+}
+
+/// M6.1130: LPCM in runs: the number of a run's first sample (of each channel) is its `frame`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SampleRuns {
+    pub(crate) runs: Vec<Run>,
+    /// How many samples there are, and how many a second.
+    pub(crate) samples: u64,
+    pub(crate) rate: u32,
+}
+
+impl SampleRuns {
+    /// The runs of packets that have so many bits each and are heard at such a time (90 kHz; `None`: after the one before),
+    /// of LPCM with `frame` bits a sample of all channels and `rate` samples a second. The packets may be of any length. The
+    /// time of one may be that of any sample in it (ffmpeg's, when it copies a DVD's, moves slowly from the first to the last
+    /// and back), so a new run starts where a second of them are off by more than a packet.
+    pub(crate) fn of(
+        packets: impl Iterator<Item = (u64, Option<i64>)>,
+        frame: u64,
+        rate: u32,
+    ) -> Option<Self> {
+        /// How uneven a clock may be beside that (90 kHz: 2 ms; a DVD's times are those of 80 samples).
+        const UNEVEN: i64 = 180;
+        if frame == 0 || rate == 0 {
+            return None;
+        }
+        let mut bits = 0_u64;
+        // The sample each packet starts with, and when it is heard.
+        let packets: Vec<(u64, Option<i64>)> = packets
+            .map(|(length, time)| {
+                let sample = bits / frame;
+                bits = bits.saturating_add(length);
+                (sample, time)
+            })
+            .collect();
+        let samples = bits / frame;
+        let ticks = |sample: u64| {
+            let ticks = u128::from(sample) * 90_000 / u128::from(rate);
+            i64::try_from(ticks).unwrap_or(i64::MAX)
+        };
+        // As if they were all of one length.
+        let count = i64::try_from(packets.len().max(1)).unwrap_or(i64::MAX);
+        let length = FrameLength::of_ticks((ticks(samples) / count).max(1));
+        let even: Vec<Option<i64>> = (0_i64..)
+            .zip(&packets)
+            .map(|(number, (sample, time))| {
+                let before = length.ticks(number).saturating_sub(ticks(*sample));
+                Some((*time)?.saturating_add(before))
+            })
+            .collect();
+        let allowed = allowed(length).max(length.ticks(1).saturating_add(UNEVEN));
+        let runs = agreed_runs(&even, length, (a_second_of(length), allowed))
+            .into_iter()
+            .filter_map(|run| {
+                let (sample, _) = packets.get(usize::try_from(run.frame).ok()?)?;
+                let number = i64::try_from(run.frame).ok()?;
+                let before = length.ticks(number).saturating_sub(ticks(*sample));
+                Some(Run {
+                    at: run.at.saturating_sub(before),
+                    frame: *sample,
+                })
+            })
+            .collect();
+        Some(Self {
+            runs,
+            samples,
+            rate,
         })
     }
 }
@@ -314,7 +513,9 @@ impl MediaSource for PlacedSound {
         let end = start.saturating_add(i64::try_from(frames).unwrap_or(i64::MAX));
         for (first, last, from) in parts(&self.places, (start, end), sample_rate) {
             let length = usize::try_from(last.saturating_sub(first)).unwrap_or(0);
-            let read = self.media.audio_stream(0, from, length, sample_rate)?;
+            let read = self
+                .media
+                .audio_stream(self.stream, from, length, sample_rate)?;
             let at = usize::try_from(first.saturating_sub(start)).unwrap_or(0);
             for (out, samples) in sound.channels.iter_mut().zip(&read.channels) {
                 for (out, sample) in out.iter_mut().skip(at).zip(samples.iter().take(length)) {
@@ -328,7 +529,7 @@ impl MediaSource for PlacedSound {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameLength, Place, Run, parts, runs, strict_runs};
+    use super::{FrameLength, Place, Run, SampleRuns, close_runs, parts, runs, strict_runs};
     use crate::TICKS_PER_SECOND;
     use filmcraft_time::Tick;
 
@@ -385,6 +586,91 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// M6.1130: LPCM is in packets of any length: what comes after a pause, after an overlap and after a lost packet starts at
+    /// its time, and a packet whose time is a few samples off or missing goes on where the one before it ends.
+    #[test]
+    fn samples_are_placed_by_the_times_of_their_packets() {
+        // 16-bit stereo; a recording is 100 packets of 502 and 503 samples in turn.
+        let samples = |packet: i64| 502 + packet % 2;
+        let recording = |start: i64| {
+            let mut time = start * 15;
+            (0..100_i64).map(move |packet| {
+                let at = time / 8;
+                time += samples(packet) * 15;
+                let stated = (packet % 7 != 3).then_some(at + packet % 3 * 40);
+                (u64::try_from(samples(packet) * 32).unwrap(), stated)
+            })
+        };
+        // (In samples.) A pause of two seconds, an overlap of 20 ms, and one of 5 ms, which is too little to tell.
+        let third = 2 * 50_250 + 96_000 - 960;
+        let starts = [0, 50_250 + 96_000, third, third + 50_250 - 240];
+        let packets = || starts.into_iter().flat_map(recording);
+        let sound = SampleRuns::of(packets(), 32, 48_000).unwrap();
+        assert_eq!((sound.samples, sound.rate), (4 * 50_250, 48_000));
+        let expected: Vec<Run> = (0..3)
+            .zip(starts)
+            .map(|(number, start)| Run {
+                at: start * 15 / 8,
+                frame: number * 50_250,
+            })
+            .collect();
+        assert_eq!(sound.runs, expected);
+        // Two packets lost in the middle of the first one.
+        let lossy = packets().enumerate();
+        let lossy = lossy.filter(|(number, _)| !(40..42).contains(number));
+        let sound = SampleRuns::of(lossy.map(|(_, packet)| packet), 32, 48_000).unwrap();
+        assert_eq!(sound.runs.len(), 4);
+        assert_eq!(sound.runs.get(1).unwrap().frame, 40 * 502 + 20);
+        assert_eq!(SampleRuns::of(packets(), 0, 48_000), None);
+        assert_eq!(
+            SampleRuns::of(std::iter::empty(), 32, 48_000).unwrap().runs,
+            []
+        );
+    }
+
+    /// M6.1110: sound that goes on a little early or late from a place on (a recording joined to another) is put there, whose
+    /// times are rounded to milliseconds too; times that waver leave it whole.
+    #[test]
+    fn a_small_step_is_kept_to() {
+        let length = FrameLength::of_ticks(2880);
+        for step in [-1300_i64, 900] {
+            let exact = |frame: i64| frame * 2880 + if frame < 100 { 0 } else { step };
+            let rounded = |frame: i64| (exact(frame) + 45).div_euclid(90) * 90;
+            for (rounds, time) in [(false, &exact as &dyn Fn(i64) -> i64), (true, &rounded)] {
+                let times: Vec<Option<i64>> = (0..200).map(|frame| Some(time(frame))).collect();
+                assert_eq!(runs(&times, length).len(), 1);
+                let close = close_runs(&times, length);
+                let places: Vec<u64> = close.iter().map(|run| run.frame).collect();
+                assert_eq!(places, [0, 100], "{step}, {rounds}");
+                assert_eq!(close.last().unwrap().at, time(100));
+                // (And where not every frame says its time.)
+                let some: Vec<Option<i64>> = (0..200)
+                    .map(|frame| (frame % 7 == 2 || frame == 0).then(|| time(frame)))
+                    .collect();
+                let close = close_runs(&some, length);
+                assert_eq!(close.len(), 2, "{step}, {rounds}");
+            }
+        }
+        // Recordings of 12 frames, early and late in turn, and a last one of 4.
+        let turn = |turns: &[i64], frame: i64, each: i64| {
+            let turn = frame / each % i64::try_from(turns.len()).unwrap();
+            frame * 2880 + turns.get(usize::try_from(turn).unwrap()).unwrap()
+        };
+        let time = |frame: i64| turn(&[0, 1300, -1300], frame, 12);
+        let times: Vec<Option<i64>> = (0..100).map(|frame| Some(time(frame))).collect();
+        let close = close_runs(&times, length);
+        let expected: Vec<Run> = (0..9)
+            .map(|number| Run {
+                at: time(number * 12),
+                frame: u64::try_from(number).unwrap() * 12,
+            })
+            .collect();
+        assert_eq!(close, expected);
+        let waver = [0, -1200, 2100, -3600, 900, 1800, -2400];
+        let times: Vec<Option<i64>> = (0..400).map(|frame| Some(turn(&waver, frame, 1))).collect();
+        assert_eq!(close_runs(&times, length), runs(&times, length));
     }
 
     /// M6.854: times that waver by up to 60 ms (an MPEG-1 program stream of ffmpeg's) leave sound without a gap alone; one

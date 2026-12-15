@@ -1010,17 +1010,29 @@ pub(crate) fn match_order() -> Vec<(Action, Trigger)> {
 }
 
 /// The actions pressed this frame, in `match_order`. Consumes the matching key events so widgets do not also see
-/// them. When `ctx.egui_wants_keyboard_input()`, only [`typing_trigger`]s are considered (and `Text`
-/// events are left alone). A `Text` trigger matches an `Event::Text(t)` with `t == trigger` (remove that event).
+/// them. While a field or a control has the keyboard ([`crate::panel_keys::typing_has_keys`]), only
+/// [`typing_trigger`]s are considered (and `Text` events are left alone). A `Text` trigger matches an `Event::Text(t)`
+/// with `t == trigger` (remove that event).
 pub(crate) fn pressed_actions(ctx: &Context) -> Vec<Action> {
-    let wants_keyboard = ctx.egui_wants_keyboard_input();
+    // M6.1186: a panel's canvas with the keyboard leaves the keys to the window, as when nothing has it. M6.1187: so
+    // does a row or a tile drawn by hand (Delete, Ctrl+C, Ctrl+D … work on what is chosen, as after a click on it), but
+    // for Space, which presses the row as Enter does.
+    let keyboard = crate::panel_keys::keyboard(ctx);
+    let wants_keyboard = keyboard == crate::panel_keys::Keyboard::Taken;
+    let on_row = keyboard == crate::panel_keys::Keyboard::Row;
     // M6.596: a field with nothing typed leaves Undo and Redo to the window.
     let clean_field = wants_keyboard && crate::widgets::clean_field_has_keys(ctx);
     let mut pressed = Vec::new();
+    // M6.1181: Shift+F10 opens the menu of what has the keyboard (as the context-menu key does); F10 alone stays
+    // Window ▸ Progress.
+    let menu_key = ctx.egui_wants_keyboard_input() && ctx.input(crate::widgets::shift_f10);
 
     for (action, trigger) in match_order() {
         let undo = matches!(action, Action::Undo | Action::Redo);
         if wants_keyboard && !typing_trigger(action, trigger) && !(clean_field && undo) {
+            continue;
+        }
+        if on_row && row_key(trigger) {
             continue;
         }
 
@@ -1036,6 +1048,7 @@ pub(crate) fn pressed_actions(ctx: &Context) -> Vec<Action> {
                     pressed.push(action);
                 }
             }
+            Trigger::Key(shortcut) if menu_key && shortcut.logical_key == Key::F10 => {}
             Trigger::Key(shortcut) => {
                 let alternate = shifted_alternate(shortcut);
                 if ctx.input_mut(|input| {
@@ -1079,6 +1092,11 @@ pub(crate) fn pressed_actions(ctx: &Context) -> Vec<Action> {
     }
 
     pressed
+}
+
+/// Whether `trigger` is a key a row with the keyboard keeps for itself (M6.1187): Space alone presses it, as Enter does.
+fn row_key(trigger: Trigger) -> bool {
+    matches!(trigger, Trigger::Key(shortcut) if shortcut.logical_key == Key::Space && shortcut.modifiers.is_none())
 }
 
 /// Removes this frame's `text` typed on the numeric keypad with Shift held (see [`Trigger::KeypadShifted`]);

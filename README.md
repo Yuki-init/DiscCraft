@@ -73,12 +73,15 @@ What works today:
   (24 fps on a 23.976 disc is converted). An mkv / mp4 / mov is written to the disc
   straight from the source file, so no working space the size of the video is needed. The Disc panel of an HD Blu-ray can
   stop the build instead of converting a clip that cannot go on as it is, or instead of leaving off sound that runs past the
-  end of the video). Audio goes on as it is as LPCM (up to 7.1 and 192 kHz, 24-bit), AC-3 or DTS
+  end of the video). Audio goes on as it is as LPCM (up to 7.1 and 192 kHz, 24-bit; a FLAC soundtrack used whole goes on as
+  LPCM too), AC-3 or DTS
 - Menus: still menus, buttons and highlights, motion menus, timeouts (duration and end action), auto-activate, PSD import with
   button detection from layer names, layered PSD export with editable text, chapter index
-- Sources: video (MP4 / MOV / MKV / m2v / DV and more), audio (WAV / AC-3 / MP3 / FLAC and more), images (PNG / JPEG / PSD / TIFF),
+- Sources: video (MP4 / MOV / MKV / m2v / DV and more), audio (WAV / AC-3 / MP3 / FLAC and more), images (PNG / JPEG / PSD / TIFF / HEIC / AVIF / WebP and more, in the colors their profiles give),
   vector graphics (SVG, drawn at the displayed size so they never blur), subtitles (SRT / WebVTT / ASS / SSA / SCC /
-  MCC / EBU STL / TTML / SAMI / timecode text, in UTF-8 / UTF-16 / Shift_JIS; the picture subtitles of VobSub and Blu-ray `.sup` files)
+  MCC / EBU STL / TTML / SAMI / timecode text, in UTF-8 / UTF-16 / Shift_JIS; the picture subtitles of VobSub and Blu-ray `.sup`
+  files, and the DVB subtitles, teletext and ARIB captions
+  inside TV recordings)
 - Navigation: first play, title button, remote menu, links, flowchart, playlists, slideshows
 - Blu-ray to DVD: File ▸ Import ▸ Blu-ray… makes a timeline of an unencrypted Blu-ray's playlist (its clips, chapters,
   LPCM / AC-3 / DTS sound, the Dolby Digital inside Dolby TrueHD, and subtitles) and its menu a motion menu with the same buttons linked to the same chapters, ready to build as
@@ -110,15 +113,20 @@ The releases carry packages built on GitHub's runners:
 | macOS (Apple silicon and Intel in one) | `.dmg` (DiscCraft.app), `disccraft-cli-…-macos-universal.zip` (the command line) |
 | Linux (x86_64, aarch64) | `.AppImage` (with `.zsync` for updates), `.flatpak`, `.deb`, `.rpm`, `.pkg.tar.zst` (Arch), `.tar.gz` |
 | Linux (riscv64) | `.deb`, `.rpm`, `.tar.gz` |
+| Source of the AppImages' runtime (see below) | `disccraft-…-appimage-runtime-source.tar.gz`. Not needed to run DiscCraft |
 
 **Only the Windows x64 build is verified.** The others are built and packaged automatically and nothing more; nobody has
 opened their window or checked a disc they made. Nothing is signed with a developer certificate: Windows SmartScreen asks
 before the installer first runs, and macOS Gatekeeper stops the app the first time (open it from the right-click menu, or
 remove the mark with `xattr -d com.apple.quarantine`). The `.deb`, `.rpm` and Arch packages bring the libraries DiscCraft
 needs (ALSA, X11, Wayland, EGL) and recommend Vulkan and a Japanese font. The AppImage and the `.tar.gz` use the
-system's: when the window does not come up, start DiscCraft from a terminal, where it names the package that is missing.
-The AppImage starts the command line with `disccraft-cli` as its first argument. Reports of what works and what does not
-are welcome.
+system's, and bring copies of those some desktops do not have (`libxkbcommon-x11` with what it needs, `libwayland-egl`):
+when the window does not come up, start DiscCraft from a terminal, where it names the package that is missing. The
+AppImage is there under two names; the one with `linux`, the same file, is for **Help ▸ Check for Updates…**.
+The AppImage starts the command line with `disccraft-cli` as its first argument. Every AppImage begins with a small program
+that is not DiscCraft's, the AppImage runtime, which mounts the rest. It contains libfuse, changed by the runtime's authors
+and licensed under the LGPL-2.1: [NOTICE](NOTICE) has the licences, and each release the source. Reports of what works and
+what does not are welcome.
 
 ## Building and usage
 
@@ -260,3 +268,6 @@ is not affiliated with Adobe.
 
 Dual-licensed under MIT OR Apache-2.0. See LICENSE-MIT and LICENSE-APACHE for details. Unless stated otherwise, contributions to
 this repository are offered under the same dual license.
+
+What others made that is in DiscCraft is credited in [NOTICE](NOTICE). Every download also has THIRD-PARTY-LICENSES.txt, the licenses of
+all the Rust crates in its programs (`cargo xtask licenses` makes it).

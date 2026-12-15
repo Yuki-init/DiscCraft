@@ -86,6 +86,24 @@ impl DiscFiles {
         Ok(Self::folder(path))
     }
 
+    /// M6.1132: what [`Self::open`] reads of the disc in the folder `path`, as far as it is there: the folder itself
+    /// when it is the disc's own (`VIDEO_TS`, `BDMV`), those in it, and a DDP image's parts.
+    #[must_use]
+    pub fn places(path: &Path) -> Vec<PathBuf> {
+        let own = ["VIDEO_TS.IFO", "index.bdmv"]
+            .iter()
+            .any(|name| path.join(name).exists());
+        let inside = ["VIDEO_TS", "BDMV", disccraft_ddp::MAIN_FILE]
+            .iter()
+            .chain(&disccraft_ddp::LAYER_FOLDERS)
+            .map(|name| path.join(name))
+            .filter(|place| place.exists());
+        own.then(|| path.to_path_buf())
+            .into_iter()
+            .chain(inside)
+            .collect()
+    }
+
     /// The files of the folder `folder` of these.
     #[must_use]
     pub fn sub(&self, folder: &str) -> Self {

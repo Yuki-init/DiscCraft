@@ -9,13 +9,17 @@ use disccraft_mpeg2venc::{Standard, rgb_to_frame420, rgb_to_frame420_fields};
 use filmcraft_frame::VideoFrame;
 use filmcraft_time::{FrameRate, Tick};
 
+use crate::decoded_room::{DecodedRoom, Needs, Work, photo_of};
 use crate::dvd_planes::Wanted;
+use crate::film_pictures::{FilmPictures, picture_at};
 use crate::resample::Shrink;
 use crate::source::Source;
 use crate::stream_fields::FieldsFrom;
 use crate::{TICKS_PER_SECOND, TranscodeError, io_error};
 
 const OUTPUT_WIDTH: u32 = 720;
+/// The memory that a conversion for a DVD takes besides the pictures of its source, about, bytes.
+const OWN_MEMORY: u64 = 150 << 20;
 /// Display aspect of the output frame: 4:3, or 16:9 when `wide` (set per call through `Target`).
 #[derive(Clone, Copy)]
 pub(crate) struct Target {
@@ -383,15 +387,12 @@ pub(crate) fn kept_scan(
 /// M6.756: keeps `scan` at `path` for the next transcode of the same frames ([`kept_scan`]), written beside it first
 /// and then put in its place. A scan that cannot be kept is made again the next time.
 pub(crate) fn keep_scan(path: &Path, scan: &disccraft_mpeg2venc::encoder::Scan) {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let Some(bytes) = scan.to_bytes() else {
         return;
     };
-    let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut part = path.as_os_str().to_os_string();
-    part.push(format!(".{}-{number}.part", std::process::id()));
-    let part = std::path::PathBuf::from(part);
-    if std::fs::write(&part, bytes).is_err() || std::fs::rename(&part, path).is_err() {
+    let part = disccraft_project::part_of(path);
+    if std::fs::write(&part, bytes).is_err() || disccraft_project::finish_file(&part, path).is_err()
+    {
         let _ = std::fs::remove_file(&part);
     }
 }
@@ -422,7 +423,11 @@ fn each_picture(
     let out_height = u16::try_from(output_height)
         .map_err(|_| TranscodeError::Unsupported("output height too large".to_string()))?;
 
-    let _room = crate::decoded_room::DecodedRoom::of(source)?;
+    let _room = DecodedRoom::of(Needs::of(source, Work::Dvd, OWN_MEMORY))?;
+    // M6.1114: also the one picture that is converted: with a pixel aspect ratio of the project's choosing (Interpret Footage),
+    // each frame was a copy of it, converted again.
+    let photo = photo_of(source);
+    let photo = photo.as_ref();
     let (decoded_sender, decoded) = std::sync::mpsc::sync_channel::<Stage>(PIPELINE_DEPTH);
     let (sender, receiver) = std::sync::mpsc::sync_channel::<
         Result<Arc<disccraft_mpeg2venc::Frame420>, TranscodeError>,
@@ -440,18 +445,41 @@ fn each_picture(
             // with the frames around it, for the moments of its two fields.
             // M6.956: one of another rate, each field the moment of one of its.
             let moments = fields == Some(FieldsFrom::Moments);
+            // M6.1148: a film in a source of more pictures, its own pictures at their own times; M6.1154: or in the
+            // fields of an interlaced one.
+            let disc = if film {
+                (24_000, 1001)
+            } else {
+                disc_rate(standard)
+            };
+            let mut own = (!rendering.frame_blend)
+                .then(|| FilmPictures::of(source, disc, fields))
+                .flatten();
             let mut woven = (fields.is_none() || moments || rendering.max_quality)
                 .then(|| crate::deinterlace::Woven::of(source))
-                .flatten();
+                .flatten()
+                .map(|woven| woven.with_film(own.take()));
             for index in range {
                 let stage = (|| -> Result<Stage, TranscodeError> {
                     let time = rate.tick_of(frame_index_to_i64(index)?);
+                    if let Some(photo) = photo {
+                        return Ok(match fields {
+                            Some(FieldsFrom::Frames) => {
+                                Stage::Pair(Arc::clone(photo), Arc::clone(photo))
+                            }
+                            _ => Stage::Frame(Arc::clone(photo)),
+                        });
+                    }
                     if fields == Some(FieldsFrom::Frames) {
                         // M6.785: each field the picture of a progressive source of another rate shown at its time.
                         let rate = disc_rate(standard);
                         let times = crate::stream_fields::picture_times(source, time, rate);
-                        let pair = || frame_pair(source, times, (size, target), rendering);
-                        return picture_pool().map_or_else(pair, |pool| pool.install(pair));
+                        let mut pair =
+                            || frame_pair((source, own.as_mut()), times, (size, target), rendering);
+                        return match picture_pool() {
+                            Some(pool) => pool.install(pair),
+                            None => pair(),
+                        };
                     }
                     if let Some(woven) = woven.as_mut().filter(|_| moments) {
                         let times = crate::stream_fields::moments(
@@ -501,7 +529,7 @@ fn each_picture(
                             Ok(Stage::Fields(now, around, top_first))
                         }
                         (Some(woven), None) => woven.picture(source, time).map(Stage::Frame),
-                        (None, _) => source.video_frame(time).map(Stage::Frame),
+                        (None, _) => picture_at(source, own.as_mut(), time).map(Stage::Frame),
                     };
                     match picture_pool() {
                         Some(pool) => pool.install(decode),
@@ -648,7 +676,7 @@ enum Stage {
 /// M6.785: the frames of a progressive `source` the two fields of a DVD's frame are taken from, the ones shown at
 /// `times`; the one picture made of them already where either is two frames mixed (Encore's frame blending).
 fn frame_pair(
-    source: &Source,
+    (source, mut film): (&Source, Option<&mut FilmPictures>),
     times: [Tick; 2],
     (size, target): ((u16, u16), Target),
     rendering: crate::Rendering,
@@ -660,7 +688,7 @@ fn frame_pair(
         });
         return Ok(Stage::Ready(weave_pictures(&top?, &bottom?)));
     }
-    let [top, bottom] = times.map(|time| source.video_frame(time));
+    let [top, bottom] = times.map(|time| picture_at(source, film.as_deref_mut(), time));
     Ok(Stage::Pair(top?, bottom?))
 }
 
@@ -1123,7 +1151,7 @@ fn render_frame_with(
 ) -> Result<Vec<u8>, TranscodeError> {
     let geometry = target_geometry(frame.width, frame.height, frame.par, output_height, target)
         .ok_or_else(|| TranscodeError::Unsupported("invalid frame geometry".to_string()))?;
-    let rgba = frame.to_rgba8();
+    let rgba = crate::colour_table::rgba(frame);
 
     let rendered = if max_quality {
         crate::resample::render_rgb_filtered(
@@ -1147,7 +1175,7 @@ fn render_fields(
 ) -> Result<Vec<u8>, TranscodeError> {
     let geometry = target_geometry(frame.width, frame.height, frame.par, output_height, target)
         .ok_or_else(|| TranscodeError::Unsupported("invalid frame geometry".to_string()))?;
-    let rgba = frame.to_rgba8();
+    let rgba = crate::colour_table::rgba(frame);
     crate::hd::render_rgb_fields_at(
         &rgba,
         (frame.width, frame.height),
@@ -1265,7 +1293,7 @@ pub(crate) fn rgb_picture(
         side(geometry.height, least.1, frame.height),
     );
     let rgb = crate::resample::render_rgb_filtered(
-        &frame.to_rgba8(),
+        &crate::colour_table::rgba(frame),
         (frame.width, frame.height),
         (0, 0, size.0, size.1),
         size,
@@ -1287,6 +1315,47 @@ mod tests {
         (0..frames)
             .filter(|&index| planner.starts(index, false) != GopStart::Continue)
             .collect()
+    }
+
+    /// M6.1114: a photo is made the disc's frame once for all of its title, also under "Use Frame Blending", which made it
+    /// again for the frames that lie between two of its own, all of them the same picture.
+    #[test]
+    fn a_photo_is_converted_once_for_its_title() {
+        let dir = disccraft_test_support::TempDir::new("transcode-dvd-photo-once").unwrap();
+        let path = dir.path().join("photo.png");
+        let file = std::fs::File::create(&path).unwrap();
+        let encoder = png::Encoder::new(std::io::BufWriter::new(file), 640, 400);
+        let mut writer = encoder.write_header().unwrap();
+        let pixels: Vec<u8> = (0..640 * 400).map(|at| (at * 7 % 251) as u8).collect();
+        writer.write_image_data(&pixels).unwrap();
+        writer.finish().unwrap();
+        let source = crate::source::Source::open(&path).unwrap();
+        for (film, frame_blend) in [(false, false), (false, true), (true, true)] {
+            let mut options = crate::TranscodeOptions {
+                standard: Standard::Ntsc,
+                film,
+                ..crate::TranscodeOptions::default()
+            };
+            options.rendering.frame_blend = frame_blend;
+            let mut places = Vec::new();
+            super::each_picture(
+                (&source, None),
+                (&options, super::Wanted::Picture),
+                0..12,
+                &mut |index, picture| {
+                    if index == 0 {
+                        // (The ones behind it are made meanwhile: none takes the place of one that is gone.)
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    places.push(picture.y.as_ptr());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(places.len(), 12);
+            places.dedup();
+            assert_eq!(places.len(), 1, "film: {film}, blending: {frame_blend}");
+        }
     }
 
     /// M6.658: the first frame and the forced starts (chapters, a layer break: a DVD cell begins there) start closed
@@ -1621,7 +1690,7 @@ pub(crate) fn picture_pool() -> Option<&'static rayon::ThreadPool> {
             // The fewest, with which the tests find what waits for itself.
             2
         } else {
-            std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(2, 8))
+            (crate::machine::threads() / 4).clamp(2, 8)
         };
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)

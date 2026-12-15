@@ -327,9 +327,9 @@ pub(crate) fn taken_out(path: &Path) -> Option<Ac3Inside> {
         let reader: SharedReader = Arc::new(FileReader::open(path).ok()?);
         let bursts = Bursts::of(&reader, coded)?;
         let out = crate::ts_audio::file_for(path, "wave", 0, "ac3")?;
-        let partial = out.with_extension("ac3.part");
+        let partial = disccraft_project::part_of(&out);
         let written = bursts.write(&partial);
-        if written != Some(true) || fs::rename(&partial, &out).is_err() {
+        if written != Some(true) || disccraft_project::finish_file(&partial, &out).is_err() {
             let _ = fs::remove_file(&partial);
             return written.map(|_| None);
         }
@@ -464,7 +464,8 @@ mod tests {
     )]
 
     use super::*;
-    use crate::dts::{DtsClip, dts_seconds, dts_sound, write_dts};
+    use crate::SoundClip;
+    use crate::dts::{dts_seconds, dts_sound, write_dts};
     use disccraft_psmux::es::dts;
     use disccraft_test_support::TempDir;
     use std::path::PathBuf;
@@ -620,7 +621,7 @@ mod tests {
             let seconds = dts_seconds(&path).unwrap();
             let expected = at as f64 / 90_000.0 + 94.0 * 512.0 / 48_000.0;
             assert!((seconds - expected).abs() < 1e-4, "{name}: {seconds}");
-            let clip = DtsClip {
+            let clip = SoundClip {
                 path: &path,
                 stream: 0,
                 at: 0,
@@ -705,7 +706,7 @@ mod tests {
                 (seconds - 94.0 * 512.0 / 48_000.0).abs() < 1e-4,
                 "{seconds}"
             );
-            let clip = DtsClip {
+            let clip = SoundClip {
                 path: &path,
                 stream: 0,
                 at: 0,

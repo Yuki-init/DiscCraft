@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   DiscCraft's Windows installer (WiX Toolset 5). packaging/windows/package.ps1 builds it with
-  -d BinDir=<the programs> -d RootDir=<the repository> -d MsiVersion=<a.b.c>.
+  -d BinDir=<the programs> -d RootDir=<the repository> -d Licenses=<the licenses of the crates in the programs>
+  -d MsiVersion=<a.b.c>.
 
   Installs for every user into Program Files\DiscCraft: disccraft.exe and its symbols (.pdb), disccraft-cli.exe and
   the documents, a Start menu shortcut, and opens .dcproj projects in DiscCraft. A later version replaces an earlier
@@ -44,6 +45,9 @@
         <Component Id="LicenseMit"><File Id="LicenseMit" Source="$(var.RootDir)\LICENSE-MIT" KeyPath="yes" /></Component>
         <Component Id="LicenseApache"><File Id="LicenseApache" Source="$(var.RootDir)\LICENSE-APACHE" KeyPath="yes" /></Component>
         <Component Id="Notice"><File Id="Notice" Source="$(var.RootDir)\NOTICE" KeyPath="yes" /></Component>
+        <Component Id="ThirdPartyLicenses">
+          <File Id="ThirdPartyLicenses" Source="$(var.Licenses)" Name="THIRD-PARTY-LICENSES.txt" KeyPath="yes" />
+        </Component>
         <Component Id="Attribution"><File Id="Attribution" Source="$(var.RootDir)\ATTRIBUTION.md" KeyPath="yes" /></Component>
       </Directory>
     </StandardDirectory>
@@ -67,6 +71,7 @@
       <ComponentRef Id="LicenseMit" />
       <ComponentRef Id="LicenseApache" />
       <ComponentRef Id="Notice" />
+      <ComponentRef Id="ThirdPartyLicenses" />
       <ComponentRef Id="Attribution" />
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>

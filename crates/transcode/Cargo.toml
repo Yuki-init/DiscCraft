@@ -8,6 +8,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Silent frames between those of an AC-3 track that is taken out of its file (M6.1107).
+disccraft-ac3enc.workspace = true
 disccraft-mpeg2venc.workspace = true
 disccraft-photo.workspace = true
 disccraft-project.workspace = true
@@ -15,6 +17,8 @@ disccraft-sound.workspace = true
 disccraft-motion.workspace = true
 disccraft-psmux.workspace = true
 disccraft-m2tsmux.workspace = true
+# DVB subtitles as a Blu-ray's pictures (M6.1125).
+disccraft-pgs.workspace = true
 # DV (M6.410): the media reader lists DV in an AVI but has no decoder for it.
 disccraft-dv.workspace = true
 # The AC-3 decoder: a raw .ac3 file is decoded for the monitor's sound and its waveform (never for the disc). `decode`:
@@ -25,6 +29,8 @@ craft-audio = { workspace = true, features = ["ac3-decode", "decode"] }
 craft-media = { workspace = true, features = ["ogg", "mxf"] }
 # Inflates the zlib-compressed subtitle tracks of a Matroska file (M6.422).
 miniz_oxide.workspace = true
+# The characters of JIS X 0208 in Japanese captions (M6.1126).
+encoding_rs.workspace = true
 # PNG frames in a MOV, an AVI or a Matroska file (M6.561): each frame a whole PNG image.
 png.workspace = true
 # FFV1 (M6.562) and H.263 (M6.563): the media reader lists them but has no decoder for them.
@@ -56,8 +62,6 @@ hevc = ["craft-video/hevc-encode", "craft-video/hevc-decode"]
 [dev-dependencies]
 # Where ffmpeg, ffprobe and the fixtures are for the tests that compare with them (M9.67).
 disccraft-test-support.workspace = true
-# Real AC-3 frames for the tests of a Blu-ray TrueHD stream's Dolby Digital (M6.736).
-disccraft-ac3enc.workspace = true
 
 [lints]
 workspace = true

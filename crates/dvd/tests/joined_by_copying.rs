@@ -8,6 +8,12 @@
 //! end of the title), was off by as much. The last picture before such a place is shown for longer, or there is one less.
 //!
 //! M6.1104: Dolby Digital goes on as it is over a pause, too, with silent frames for as long as it lasts: it was converted.
+//!
+//! M6.1130: every kind of sound, on both discs, for recordings that are a little or far apart or on each other: LPCM was
+//! played without the gaps.
+//!
+//! M6.1190: and a recording that lost packets in the middle of a group of pictures. M6.1191: the length of those that start
+//! on the last picture of the one before.
 //! ffmpeg makes the recordings (skipped without it).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -60,7 +66,7 @@ fn joined(ffmpeg: &Path, dir: &Path, codec: &str, apart: Option<f64>) -> PathBuf
         let video: Vec<&str> = video.split(' ').collect();
         run(ffmpeg, &[&inputs[..], &video, &sound, &out].concat());
     }
-    let name = apart.map_or("next".to_string(), |apart| format!("{apart:.3}"));
+    let name = apart.map_or("next".to_string(), |apart| format!("{apart:.4}"));
     let list = dir.join(format!("{codec}-{name}.txt"));
     let duration = apart.map_or(String::new(), |apart| {
         format!("duration {:.6}\n", length + apart)
@@ -156,18 +162,47 @@ fn monitor_is_white(monitor: &disccraft_transcode::FrameReader, time: f64) -> bo
 }
 
 #[test]
-fn joined_recordings_are_on_the_disc_as_the_timeline_has_them() {
+fn joined_recordings_are_on_the_dvd_as_the_timeline_has_them() {
+    let some = [None, Some(-seconds(1)), Some(0.02), Some(2.0)];
+    // (Frames of 32 ms: the distances at which their places are the farthest from their times, too.)
+    let many = [&some[..], &[Some(-0.011), Some(0.013)]].concat();
+    are_as_the_timeline_has_them(
+        DiscKind::Dvd,
+        &[
+            ("ac3", &many),
+            ("mp2", &some),
+            ("dca", &some),
+            ("pcm_s16be", &[None, Some(-0.02), Some(0.005), Some(2.0)]),
+        ],
+    );
+}
+
+#[test]
+fn joined_recordings_are_on_the_blu_ray_as_the_timeline_has_them() {
+    let some = &[Some(-seconds(1)), Some(2.0)];
+    are_as_the_timeline_has_them(
+        DiscKind::BluRay,
+        &[
+            ("ac3", some),
+            ("mp2", some),
+            ("dca", some),
+            ("pcm_s16be", some),
+        ],
+    );
+}
+
+/// That the titles of joined recordings, with each sound at each distance from one to the next of `cases`, have their tones
+/// beside their white pictures, whole and from the fourth recording on.
+fn are_as_the_timeline_has_them(kind: DiscKind, cases: &[(&str, &[Option<f64>])]) {
     let Some(ffmpeg) = ffmpeg() else {
         eprintln!("ffmpeg not found; skipping");
         return;
     };
-    let dir = TempDir::new("joined-by-copying").unwrap();
     // (M6.1070: DTS goes on a disc as it is, and a standard-definition Blu-ray has the same pictures.)
-    let (dvd, blu_ray) = (DiscKind::Dvd, DiscKind::BluRay);
-    let kinds = [("ac3", dvd), ("ac3", blu_ray), ("mp2", dvd)];
-    for (codec, kind) in kinds.into_iter().chain([("dca", dvd), ("dca", blu_ray)]) {
+    let dir = TempDir::new(&format!("joined-by-copying-{kind:?}")).unwrap();
+    for (codec, distances) in cases {
         // (A picture is 33 ms long.)
-        for apart in [None, Some(-seconds(1)), Some(0.02), Some(2.0)] {
+        for apart in distances.iter().copied() {
             let case = format!("{codec}, {kind:?}, {apart:?} apart");
             let mut project = Project::default();
             project.settings.kind = kind;
@@ -179,7 +214,7 @@ fn joined_recordings_are_on_the_disc_as_the_timeline_has_them() {
             let starts = white(&ffmpeg, &whole, &dir);
             assert_eq!(starts.len(), RECORDINGS, "{case}: {starts:?}");
 
-            if codec == "ac3" {
+            if *codec == "ac3" {
                 let one = dir.join("ac3.mpg");
                 assert!(is_not_converted(&ffmpeg, &whole, &one, &dir), "{case}");
             }
@@ -187,7 +222,7 @@ fn joined_recordings_are_on_the_disc_as_the_timeline_has_them() {
             // Each picture is there when the monitor shows it, and the title is as long as the timeline. (Whatever the
             // sound is.)
             let monitor = disccraft_transcode::FrameReader::open(&file).unwrap();
-            for start in starts.iter().filter(|_| codec == "ac3") {
+            for start in starts.iter().filter(|_| *codec == "ac3") {
                 let is_white = |pictures: f64| {
                     let time = seconds(*start) + pictures * seconds(1);
                     monitor_is_white(&monitor, time)
@@ -195,11 +230,20 @@ fn joined_recordings_are_on_the_disc_as_the_timeline_has_them() {
                 assert!(!is_white(-1.5) && is_white(1.5), "{case}: {starts:?}");
             }
             let length = seconds(whole.video.pictures.len());
-            let due = match apart {
-                // (Its length is said by the count of its pictures.)
-                Some(apart) if apart < 0.0 => seconds(RECORDINGS * (PICTURES - 1) + 1),
-                _ => monitor.duration_seconds(),
-            };
+            let due = monitor.duration_seconds();
+            if let Some(apart) = apart.filter(|apart| *apart < 0.0) {
+                // M6.1191: nor does the monitor count the time they are shown over one another, nor a conversion (the
+                // file's length), where the stream does not say the times of all pictures. (Two of the white ones start in
+                // one packet, the second without its time.)
+                let shown = seconds(RECORDINGS * PICTURES) + (RECORDINGS - 1) as f64 * apart;
+                let converted = disccraft_transcode::probe_video(&file).unwrap().seconds;
+                for length in [due, converted] {
+                    assert!(
+                        (length - shown).abs() < seconds(1) / 2.0,
+                        "{case}: {length}, {shown}"
+                    );
+                }
+            }
             assert!(
                 (length - due).abs() < 2.0 * seconds(1),
                 "{case}: {length}, {due}"
@@ -223,13 +267,104 @@ fn joined_recordings_are_on_the_disc_as_the_timeline_has_them() {
                 assert_eq!(found.len(), RECORDINGS - first, "{case}: {found:?}");
                 for (white, heard) in starts[first..].iter().zip(&found) {
                     let due = seconds(white - start);
-                    // Half a frame of Dolby Digital (a third of that of DTS), what is not told from a wrong time, and the decoder's 5 ms.
+                    // Half a frame of Dolby Digital (a third of that of DTS) and the decoder's 5 ms, half a frame of MPEG
+                    // audio; a packet of LPCM (10 ms: ffmpeg states its time that much late) and as much that is not told
+                    // from that; and what is not told from a wrong time.
+                    let most = match *codec {
+                        "ac3" | "dca" => 0.016 + 0.005,
+                        "mp2" => 0.012,
+                        _ => 0.010 + 0.013,
+                    };
                     assert!(
-                        (heard - due).abs() < 0.016 + 0.005 + 0.006,
+                        (heard - due).abs() < most + 0.006,
                         "{case}, from {first}: {heard} instead of {due}: {found:?}"
                     );
                 }
             }
+        }
+    }
+}
+
+/// M6.1190: a recording that lost packets in the middle of a group of pictures goes on a DVD (and a standard-definition
+/// Blu-ray) as it is with each picture at the time the file shows it (as ffmpeg shows it at the disc's rate): the rest of that
+/// group came early by as much as was lost, up to half a second, and only the next group at its time.
+#[test]
+fn pictures_after_packets_lost_in_a_group_are_at_their_times() {
+    const PACK: usize = 2048;
+    let Some(ffmpeg) = ffmpeg() else {
+        eprintln!("ffmpeg not found; skipping");
+        return;
+    };
+    let dir = TempDir::new("lost-in-a-group").unwrap();
+    let whole = dir.join("whole.mpg");
+    // Each picture says its number in a corner, so that it is told from those around it.
+    let corner =
+        "geq=lum='if(lt(X,64)*lt(Y,64),16+7*mod(N,31),lum(X,Y))':cb='cb(X,Y)':cr='cr(X,Y)'";
+    let picture = format!("testsrc2=s=720x480:r=30000/1001:d=10,format=yuv420p,{corner}");
+    let inputs = [
+        "-f",
+        "lavfi",
+        "-i",
+        &picture,
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=sample_rate=48000:d=10",
+    ];
+    let coded = "-c:v mpeg2video -pix_fmt yuv420p -aspect 4:3 -b:v 6M -maxrate 8M -bufsize 1835k -g 15 -bf 2 -sc_threshold 1000000000 -c:a ac3 -b:a 192k -f dvd";
+    let coded: Vec<&str> = coded.split(' ').collect();
+    run(
+        &ffmpeg,
+        &[&inputs[..], &coded, &[whole.to_str().unwrap()]].concat(),
+    );
+    // The corner of each picture of `file`, one after the other, or (`at_times`) of that shown at each frame of the disc: the
+    // last one there is by then (ffmpeg's `fps` filter, which holds it over a gap).
+    let corners = |file: &Path, at_times: bool| {
+        let samples = dir.join("corners.grey");
+        let (from, to) = (file.to_str().unwrap(), samples.to_str().unwrap());
+        let filters = format!(
+            "{}crop=32:32:16:16,scale=1:1:flags=area",
+            if at_times { "fps=30000/1001," } else { "" }
+        );
+        let small = "-pix_fmt gray -fps_mode passthrough -f rawvideo";
+        let small: Vec<&str> = small.split(' ').collect();
+        let filter = ["-i", from, "-map", "0:v", "-vf", &filters];
+        run(&ffmpeg, &[&filter[..], &small, &[to]].concat());
+        std::fs::read(&samples).unwrap()
+    };
+    let bytes = std::fs::read(&whole).unwrap();
+    let from = bytes.len() / PACK / 2 * PACK;
+    for packs in [12, 24, 40] {
+        let lost = dir.join(format!("lost-{packs}.mpg"));
+        std::fs::write(
+            &lost,
+            [&bytes[..from], &bytes[from + packs * PACK..]].concat(),
+        )
+        .unwrap();
+        let in_file = corners(&lost, true);
+        // (A standard-definition Blu-ray has the same pictures.)
+        for kind in [DiscKind::Dvd, DiscKind::BluRay] {
+            let case = format!("{kind:?}, {packs} packs lost");
+            let mut project = Project::default();
+            project.settings.kind = kind;
+            let video = project.add_asset(&lost).unwrap();
+            let _ = project.add_timeline(video, None).unwrap();
+            assert!(disccraft_dvd::asset_goes_as_is(&project, video), "{case}");
+            let found = title(&with_clip_sounds(&project), &dir);
+            let coded = dir.join("title.m2v");
+            let data = &found.video_data;
+            std::fs::write(&coded, data.bytes(0..data.len()).unwrap()).unwrap();
+            let on_disc = corners(&coded, false);
+            assert_eq!(on_disc.len(), found.video.pictures.len(), "{case}");
+            assert_eq!(on_disc.len(), in_file.len(), "{case}");
+            let off: Vec<(usize, u8, u8)> = on_disc
+                .iter()
+                .zip(&in_file)
+                .enumerate()
+                .filter(|(_, (disc, file))| disc.abs_diff(**file) > 3)
+                .map(|(at, (disc, file))| (at, *disc, *file))
+                .collect();
+            assert!(off.is_empty(), "{case}: {off:?}");
         }
     }
 }

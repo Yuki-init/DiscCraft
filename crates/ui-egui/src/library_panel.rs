@@ -7,6 +7,7 @@
 //! ライブラリの並びと形（M6.485）。一覧の項目をダブルクリックすると、その種類のいちばんよく使う操作をする。
 
 use crate::DiscCraftApp;
+use crate::accessible::{Accessible as _, Item};
 use crate::app::Selection;
 use crate::i18n::{tl, tlf};
 use crate::user_library::{FileItem, FileKind, LayerItem, UserItem, UserItemKind};
@@ -234,6 +235,7 @@ impl DiscCraftApp {
                 let response = crate::library_icons::kind_toggle(
                     ui,
                     group,
+                    group.hint(),
                     self.library_shows(group),
                 )
                 .tip(format!(
@@ -395,6 +397,7 @@ impl DiscCraftApp {
         let mut clicked = None;
         let mut double_clicked = None;
         let mut menu_action = None;
+        let mut keys = crate::list_keys::Rows::new("library_rows");
         let mut inside = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(frame.shrink(1.0))
@@ -440,7 +443,10 @@ impl DiscCraftApp {
                             text,
                         );
                     }
-                    let response = response.tip(row.kind);
+                    let response = response
+                        .item(|| Item::entry(&row.name, row.kind, chosen))
+                        .tip(row.kind);
+                    keys.row(ui, &response, chosen);
                     // Encore: an item dragged into the menu viewer is placed where it is dropped.
                     if response.drag_started() {
                         egui::DragAndDrop::set_payload(ui.ctx(), LibraryDrag(row.pick));
@@ -458,6 +464,13 @@ impl DiscCraftApp {
                     });
                 }
             });
+        // M6.1186: the keys of the row with the keyboard choose an item, as a click.
+        if let Some(row) = keys
+            .pressed(ui.ctx(), false)
+            .and_then(|pressed| rows.get(pressed.row()))
+        {
+            clicked = Some(row.pick);
+        }
         if let Some(pick) = clicked {
             self.library.selected = Some(pick);
         }
@@ -563,7 +576,7 @@ impl DiscCraftApp {
                 crate::theme::item_gap_x(ui, TOOL_GAP);
                 // Right to left: the last first.
                 for (tool, tool_action, enabled, name, hint) in tools.into_iter().rev() {
-                    let response = crate::library_icons::tool_button(ui, tool, enabled)
+                    let response = crate::library_icons::tool_button(ui, tool, name, enabled)
                         .tip(format!("{name}\n{hint}"));
                     if enabled && response.clicked() {
                         action = Some(tool_action);

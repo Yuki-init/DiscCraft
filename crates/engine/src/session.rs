@@ -76,6 +76,13 @@ impl Session {
         self.document
     }
 
+    /// The project as the disc in the preview has it (M6.1168), by which the preview's state counts its menus and its
+    /// titles: what a build leaves off the disc is not in it, and each button's transition is a hidden title. `None`
+    /// while no preview is open.
+    pub fn previewed(&self) -> Option<&Project> {
+        self.preview.project()
+    }
+
     /// The project has changed: it has unsaved changes, and a new revision.
     pub fn changed(&mut self) {
         self.dirty = true;
@@ -147,7 +154,18 @@ impl Session {
                 .clone()
                 .ok_or_else(|| "no path known".to_string())?,
         };
+        let old = self.path.clone();
+        let saved = self.save_alone(&target)?;
+        // M6.636: saved elsewhere, the project takes its transcodes along.
+        if let Some(old) = old.filter(|old| *old != target) {
+            let _ = disccraft_build::move_project_cache(&old, &target);
+        }
+        Ok(saved)
+    }
 
+    /// [`Session::save`] to `target`, the transcodes left where they are (M6.1132).
+    pub(crate) fn save_alone(&mut self, target: &Path) -> Result<PathBuf, String> {
+        let target = target.to_path_buf();
         // M6.886: what was made for the project before it had a file (in the temporary folder) is kept beside it now.
         let brought = self.own_files.bring(&self.project, &target);
         let states = self.undo.iter_mut().chain(&mut self.redo);
@@ -155,10 +173,6 @@ impl Session {
             crate::own_files::point(project, &brought);
         }
         project_save(&self.project, &target).map_err(|error| error.to_string())?;
-        // M6.636: saved elsewhere, the project takes its transcodes along.
-        if let Some(old) = self.path.as_deref().filter(|old| *old != target) {
-            let _ = disccraft_build::move_project_cache(old, &target);
-        }
         self.path = Some(target.clone());
         self.dirty = false;
         Ok(target)

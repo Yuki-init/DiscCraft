@@ -59,6 +59,9 @@ pub mod dts;
 /// MPEG-1 Audio Layer II elementary stream parser.
 pub mod mpa;
 
+/// The frames of a stream that comes in pieces.
+pub mod pieces;
+
 /// WAV to DVD LPCM parser.
 pub mod wav;
 

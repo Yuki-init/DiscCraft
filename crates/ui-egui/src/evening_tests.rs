@@ -396,6 +396,35 @@ fn photos_saved_in_another_app_are_shown_anew() {
     let now = assets.map(|asset| thumbnail(&mut window, asset));
     assert!(now[0][0] == now[0][1] && now[1] == tall[0], "{now:?}");
     assert_ne!(drawn(&window), second);
+
+    // M6.1169: one saved a while after the other (a set of photos exported to the project's folder): each is read once it
+    // is written, the first while the second may still be being written, and both are told of. (It said "Updated
+    // harbour." alone.)
+    window.focus(false);
+    let _ = window.settle();
+    photo(&paths[0], (96, 48));
+    let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let first = std::fs::File::options().write(true).open(&paths[0]);
+    first.unwrap().set_modified(earlier).unwrap();
+    photo(&paths[1], (96, 48));
+    window.app.status.clear();
+    window.focus(true);
+    assert!(
+        until(&mut window, says("Updated beach")),
+        "{}",
+        window.app.status
+    );
+    assert!(until(&mut window, says(both)), "{}", window.app.status);
+    // One saved later is told of alone again.
+    window.focus(false);
+    let _ = window.settle();
+    photo(&paths[1], (64, 64));
+    window.focus(true);
+    assert!(
+        until(&mut window, says("Updated harbour")),
+        "{}",
+        window.app.status
+    );
 }
 
 /// M6.1064: the computer is asked to stay awake while a job runs, the window minimized or not, and while a film plays in
@@ -405,8 +434,13 @@ fn the_computer_stays_awake_for_a_job() {
     use disccraft_platform::Awake;
     let mut window = Window::new();
     let awake = |window: &Window| window.app.progress_watch.awake;
+    // M6.1054: its threads come after the window's and the other programs' for as long.
+    let gives_way = |window: &Window| window.app.progress_watch.gives_way;
     let _ = window.settle();
-    assert_eq!(awake(&window), Awake::No);
+    assert_eq!(
+        (awake(&window), gives_way(&window)),
+        (Awake::No, (false, false))
+    );
 
     let (end, ends) = std::sync::mpsc::channel::<()>();
     let options = disccraft_build::BuildOptions {
@@ -425,16 +459,52 @@ fn the_computer_stays_awake_for_a_job() {
     };
     window.app.transcode_job.start(project, options, job, true);
     let _ = window.settle();
-    assert_eq!(awake(&window), Awake::Working);
+    assert_eq!(
+        (awake(&window), gives_way(&window)),
+        (Awake::Working, (true, true))
+    );
     let _ = window.hidden_pass();
-    assert_eq!(awake(&window), Awake::Working);
+    assert_eq!(
+        (awake(&window), gives_way(&window)),
+        (Awake::Working, (true, true))
+    );
     end.send(()).unwrap();
     for _ in 0..200 {
         let _ = window.hidden_pass();
         if awake(&window) == Awake::No {
+            assert_eq!(gives_way(&window), (false, false));
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     panic!("still kept awake: {}", window.app.status);
+}
+
+/// M6.1145: a video put behind a menu makes the menu as long as it is (it was 10 seconds whatever the video), at most 30;
+/// a length of one's own stays.
+#[test]
+fn a_menu_is_as_long_as_the_video_behind_it() {
+    let dir = disccraft_test_support::TempDir::new("menu-length").unwrap();
+    let mut window = Window::new();
+    window.app.language = Language::En;
+    window.app.new_project();
+    let menu = number(
+        &window.run("menu.create", json!({ "name": "Main" })),
+        "menu",
+    );
+    let id = disccraft_project::MenuId(menu);
+    let seconds = |window: &Window| {
+        let menu = window.app.session.project.menu(id).unwrap();
+        menu.motion_seconds()
+    };
+    for (length, expected) in [(8, 8), (14, 14), (40, 30)] {
+        let path = dir.join(format!("loop{length}.m2v"));
+        video(&path, length);
+        let asset = window.run("asset.import", json!({ "path": path }));
+        let asset = AssetId(number(&asset, "asset"));
+        window.app.set_background_video(id, asset, None);
+        assert_eq!(seconds(&window), Some(expected), "{}", window.app.status);
+        window.app.set_background_video(id, asset, Some(5));
+        assert_eq!(seconds(&window), Some(5), "{}", window.app.status);
+    }
 }

@@ -6,16 +6,18 @@
 
 use std::path::Path;
 
-use disccraft_vm::{VerifyReport, counted, verify_disc};
+use disccraft_vm::{VerifyReport, counted, verify_disc, verify_streams};
 use serde_json::json;
 
-/// Checks the disc at `path`; prints the report as text, or as JSON with `json`.
+/// Checks the disc at `path`, with `streams` also the video of a Blu-ray's stream files (M6.1157); prints the report as
+/// text, or as JSON with `json`.
 ///
 /// # Errors
 ///
 /// When the disc has a structural error (after the report is printed), or the output cannot be written.
-pub(crate) fn run(path: &Path, json: bool) -> Result<(), String> {
-    let report = std::panic::catch_unwind(|| verify_disc(path))
+pub(crate) fn run(path: &Path, streams: bool, json: bool) -> Result<(), String> {
+    let verify = if streams { verify_streams } else { verify_disc };
+    let report = std::panic::catch_unwind(|| verify(path))
         .map_err(|_| format!("{}: internal error while checking the disc", path.display()))?;
     if json {
         crate::print_json_pretty(&as_json(path, &report))?;
@@ -40,6 +42,7 @@ fn as_json(path: &Path, report: &VerifyReport) -> serde_json::Value {
         "errors": report.errors(),
         "warnings": report.warnings(),
         "checked": report.checked.iter().map(|(what, count)| json!({"what": what, "count": count})).collect::<Vec<_>>(),
+        "streams": report.streams.iter().map(|stream| json!({"file": stream.file, "facts": stream.lines})).collect::<Vec<_>>(),
         "problems": report.problems.iter().map(|problem| json!({
             "severity": problem.severity.name(),
             "kind": problem.kind,

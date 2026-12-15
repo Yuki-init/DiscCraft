@@ -322,7 +322,7 @@ pub(crate) fn bar_button_with(
         egui::Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(BAR_BUTTON, sense);
-    let response = response.tip(tip);
+    let response = response.named(tip, (enabled, on)).tip(tip);
     if ui.is_rect_visible(rect) {
         let hovered = enabled && response.hovered();
         if on {
@@ -350,6 +350,7 @@ pub(crate) fn bar_button_with(
 /// the pointer.
 pub(crate) fn bar_mark(ui: &mut egui::Ui, glyph: Glyph, tip: &str) {
     let (rect, response) = ui.allocate_exact_size(BAR_BUTTON, egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, tip));
     let _ = response.tip(tip);
     if ui.is_rect_visible(rect) {
         paint(

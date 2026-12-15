@@ -16,6 +16,9 @@
 mod aac;
 mod answers;
 pub use answers::Answers;
+mod arib_captions;
+mod arib_symbols;
+mod captions;
 mod coded_words;
 pub use coded_words::is_coded_wave;
 mod cut_ends;
@@ -27,17 +30,19 @@ mod leading;
 mod listed;
 mod long_groups;
 pub use long_groups::{LongGroups, long_groups};
+pub use machine::{memory_for_conversions, set_memory, threads};
 mod lost_pictures;
 pub use cut_ends::ends_in_a_picture;
 pub use field_type::{FieldType, field_type, fields_were_misread, fields_were_swapped};
 pub use gpu_yuv::{GpuConverter, set_gpu_converter};
 pub use leading::{starts_with_unshown_pictures, units_start_90k, video_start_90k};
-pub use lost_pictures::{has_lost_pictures, is_joined_apart};
+pub use lost_pictures::{has_lost_pictures, is_joined_apart, was_counted_over_joints};
 mod audio;
 pub use audio::Fold;
 mod avi;
 mod avi_mpeg;
 mod blend;
+mod bright_film;
 mod caf_packets;
 pub use caf_packets::priming_was_heard;
 mod changing_sound;
@@ -48,6 +53,7 @@ mod deinterlace;
 mod dts;
 mod dv_decoder;
 mod dv_source;
+mod dvb_subtitles;
 mod dvd_planes;
 mod es_source;
 mod field_pairs;
@@ -58,15 +64,27 @@ pub use file_start::{first_picture_seconds, started_before_its_cut, starts_apart
 pub use own_sound::sound_was_misread;
 mod file_chapters;
 mod file_start;
+mod film_beat;
+mod film_fields;
+mod film_on_card;
+mod film_pictures;
 mod film_source;
 mod fine_planes;
 mod frame_grid;
+pub mod front;
 pub use file_chapters::file_chapters;
+pub use film_pictures::{
+    film_in_more_pictures, film_is_told_late, has_film_in_more_pictures, stored_pictures,
+};
 pub use film_source::is_film;
-pub use frame_grid::{film_is_pulled_down, times_are_rounded};
+pub use frame_grid::{
+    film_is_pulled_down, film_says_times_too_soon, mp4_film_is_in_fields, times_are_rounded,
+};
 mod stream_languages;
 pub use stream_languages::audio_stream_languages;
+mod ac3_frames;
 mod bd_ac3;
+pub use ac3_frames::{Ac3Form, ac3_sound, write_ac3};
 mod bd_audio;
 mod bd_dts;
 mod bd_subtitles;
@@ -77,26 +95,29 @@ mod cut_short;
 pub use bd_ac3::extract_bd_ac3;
 pub use bd_dts::extract_bd_dts;
 pub use bd_subtitles::{BdSubtitlePart, extract_bd_subtitle};
-pub use dts::{DtsClip, DtsSound, SoundMoved, dts_seconds, dts_sound, is_plain_dts, write_dts};
+pub use dts::{DtsSound, dts_seconds, dts_sound, is_plain_dts, write_dts};
 mod embedded_subtitles;
 pub use embedded_subtitles::{
     EmbeddedFormat, EmbeddedSubtitle, are_of_one_track, embedded_subtitles,
-    extract_embedded_subtitle, taken_out_too, vobsub_files,
+    extract_counting_unknown, extract_embedded_subtitle, taken_out_too, vobsub_files,
 };
 pub mod h264_hrd;
 pub mod h264_in_point;
+pub mod h264_joins;
 mod h264_refs;
 mod h264_slice;
 pub mod h264_sps;
 pub mod h264_start;
 pub mod hd;
+mod machine;
 mod media_cache;
 mod menu_video;
-pub use menu_video::{MenuVideo, MenuVideoFrame};
+pub use menu_video::{MenuRoom, MenuVideo, MenuVideoFrame};
 mod mirrored;
-mod mono_pairs;
-pub use mono_pairs::{has_mono_pairs, is_second_of_pair};
+mod mono_tracks;
+pub use mono_tracks::{has_mono_groups, has_named_mono_groups, is_heard_with_another};
 mod mkv_probe;
+mod mov_channels;
 mod mpeg2_groups;
 pub use mpeg2_groups::{Gops, Groups, groups, read_groups_ahead};
 mod moving_slide;
@@ -121,10 +142,14 @@ pub use picture_kinds::{Mpeg2Kind, other_kinds};
 mod pixel_aspect;
 mod placed_sound;
 mod plane_colour;
+mod programmes;
+pub use programmes::{Programmes, programmes, was_another_programme};
+mod ps_streams;
 mod pulldown;
 mod rate;
 mod raw_ac3;
 mod raw_mpa;
+mod readers;
 pub use raw_ac3::surrounds_were_folded;
 mod resample;
 mod same_times;
@@ -148,13 +173,19 @@ mod speakers;
 pub use flac_pcm::{BluRayFlac, is_flac};
 pub use speakers::channels_were_misplaced;
 mod source;
-pub use source::{seconds_with_the_sound_after, seconds_without_the_last_pictures};
+pub use source::{
+    is_counted_by_its_fields, seconds_with_the_sound_after, seconds_without_the_last_pictures,
+};
+mod steady;
 mod still;
 pub use disccraft_photo::is_turned_png;
 pub use still::has_own_colours;
 #[cfg(test)]
 mod pool_tests;
 mod stream_fields;
+mod taken_frames;
+mod teletext;
+pub use taken_frames::{SoundClip, SoundMoved};
 #[cfg(test)]
 mod test_mkv;
 mod ts_audio;
@@ -164,16 +195,20 @@ mod ts_clock;
 pub mod ts_index;
 mod ts_probe;
 mod ts_streams;
+mod ts_subtitles;
 pub use true_hd_ac3::{Ac3Inside, ac3_inside};
 pub use ts_streams::{ts_sound_pids, ts_stream_types};
 mod turned;
 pub use turned::{card_left_it_unturned, is_mirrored, is_turned};
 mod undecoded;
 mod unusable_subtitles;
+mod wide_film;
 pub use undecoded::{
-    is_dts_alone, is_dts_file, undecoded_file, undecoded_sound, undecoded_streams, unlisted_sound,
+    is_dts_alone, is_dts_file, nothing_decodes, undecoded_alone, undecoded_file, undecoded_sound,
+    undecoded_streams, unlisted_sound,
 };
 pub use unusable_subtitles::{UnusableSubtitle, unusable_subtitles};
+pub use wide_film::{colours_known, has_wide_colours, is_bright_film};
 mod wav;
 #[cfg(target_arch = "x86_64")]
 mod wide_sums;
@@ -225,10 +260,33 @@ pub fn clear_stop() {
     STOP.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether the transcodes are asked to stop.
+/// Whether the transcodes are asked to stop, or (M6.1097) this thread's are given up ([`unless`]).
 #[must_use]
 pub fn stop_requested() -> bool {
     STOP.load(std::sync::atomic::Ordering::Relaxed)
+        || GIVEN_UP.with_borrow(|given_up| {
+            let given_up = given_up.as_ref();
+            given_up.is_some_and(|given_up| given_up.load(std::sync::atomic::Ordering::Relaxed))
+        })
+}
+
+/// What says that a thread's transcodes are given up.
+type GivenUp = Option<std::sync::Arc<std::sync::atomic::AtomicBool>>;
+
+thread_local! {
+    static GIVEN_UP: std::cell::RefCell<GivenUp> = const { std::cell::RefCell::new(None) };
+}
+
+/// M6.1097: does `work`, whose transcodes on this thread stop as with [`request_stop`] once `given_up` says so: those beside
+/// them failed, and what they make is not wanted any more.
+pub fn unless<R>(
+    given_up: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    work: impl FnOnce() -> R,
+) -> R {
+    let before = GIVEN_UP.replace(Some(std::sync::Arc::clone(given_up)));
+    let made = work();
+    let _ = GIVEN_UP.replace(before);
+    made
 }
 
 /// [`TranscodeError::Stopped`] when the transcodes are asked to stop: called once a picture by each of them.
@@ -369,7 +427,8 @@ pub fn transcode_video(
         options.max_bitrate.max(options.video_bitrate)
     };
 
-    let (source, frames, _) = title_source(input, options)?;
+    let (source, _reading) = readers::to_convert(input)?;
+    let (source, frames, _) = title_source(source, options)?;
     picture::encode_video(&source, video_out, options, max_bitrate, frames, progress)?;
     Ok(frames)
 }
@@ -391,7 +450,8 @@ pub fn transcode_pictures(
     buffer: Option<u64>,
 ) -> Result<Vec<u8>, TranscodeError> {
     const SEQUENCE_END: &[u8] = &[0, 0, 1, 0xB7];
-    let (source, frames, _) = title_source(input, options)?;
+    let (source, _reading) = readers::to_convert(input)?;
+    let (source, frames, _) = title_source(source, options)?;
     if options.video_bitrate == 0 || range.is_empty() || range.end > frames {
         return Err(TranscodeError::Unsupported(
             "the video has no such pictures".to_string(),
@@ -421,7 +481,7 @@ pub fn transcode_title_sound(
     audio_out: &Path,
     options: &TranscodeOptions,
 ) -> Result<Option<PathBuf>, TranscodeError> {
-    let (source, frames, film) = title_source(input, options)?;
+    let (source, frames, film) = title_source(source::Source::open(input)?, options)?;
     // A title's sound: 5.1 stays 5.1 (M6.725).
     audio::extract_audio(
         &source,
@@ -432,9 +492,9 @@ pub fn transcode_title_sound(
     )
 }
 
-/// `input` as a title of the disc of `options` plays it, how many pictures that has, and whether it stays film.
+/// `source` as a title of the disc of `options` plays it, how many pictures that has, and whether it stays film.
 fn title_source(
-    input: &Path,
+    source: source::Source,
     options: &TranscodeOptions,
 ) -> Result<(source::Source, u64, bool), TranscodeError> {
     let film = options.film && options.standard == Standard::Ntsc;
@@ -443,9 +503,7 @@ fn title_source(
     } else {
         picture::disc_rate(options.standard)
     };
-    let source = source::Source::open(input)?
-        .on_a_disc_of(rate)
-        .with_same_times();
+    let source = source.on_a_disc_of(rate).with_same_times();
     let duration = source.info().duration;
     let frames = picture::frame_count(duration, options.standard, film).ok_or_else(|| {
         TranscodeError::Unsupported("could not compute output frame count".to_string())
@@ -505,9 +563,13 @@ pub fn converted_channels(input: &Path, stream: usize) -> u16 {
         || ts_probe::looks_like_ps(input);
     let kind = match is_stream {
         true => format!("own channels{stream}"),
-        // (M6.1075: one was remembered of the first of two mono tracks.)
-        false if mono_pairs::pairs(input).contains(&stream) => return 2,
-        false => format!("channels{stream}"),
+        false => {
+            // (M6.1075: one was remembered of the first of several mono tracks that are one sound.)
+            if let Some(group) = mono_tracks::heard_as(input, stream) {
+                return audio::wav_channels(group.speakers().len(), Fold::FiveOne);
+            }
+            format!("channels{stream}")
+        }
     };
     let channels = match media_cache::fact(&kind, input).and_then(|text| text.parse().ok()) {
         Some(channels) => channels,
@@ -554,8 +616,9 @@ fn remembered_video(input: &Path) -> Option<VideoProbe> {
         fps: parts.next()?.parse().ok()?,
         wide: parts.next()? == "1",
         // (M6.1040: the DTS of a transport stream, which was not listed before, is sound too. M6.1072: and the Dolby
-        // Digital beside its Dolby TrueHD.)
-        has_audio: parts.next()? == "1" || !undecoded::listed_sound(input).is_empty(),
+        // Digital beside its Dolby TrueHD. M6.1152: sound that does not decode is none.)
+        has_audio: (parts.next()? == "1" || !undecoded::listed_sound(input).is_empty())
+            && !undecoded::is_known_mute(input),
     };
     // What was remembered before the length of a Matroska file became its picture's is measured again, and before a
     // transport stream of H.264 coded as fields was counted in frames (M6.772), or the frames of an MPEG-2 stream of
@@ -564,12 +627,17 @@ fn remembered_video(input: &Path) -> Option<VideoProbe> {
     // others (M6.777), or one that stops in the middle of a picture ended with its last whole one (M6.783), or the
     // last pictures of an MP4 that holds them back were counted (M6.827), or a Matroska file turned on its side was as
     // wide as it is shown (M6.847), or an AVI or Ogg file was as long as its picture and not its sound (M6.859), or one
-    // mirrored along a diagonal was as wide as it is shown (M6.959).
+    // mirrored along a diagonal was as wide as it is shown (M6.959), or clips joined by copying over one another's last
+    // pictures were as long as they are shown (M6.1191), or MPEG-2 video as long as the fields of its pictures
+    // (M6.1199).
     let facts = parts.next()?;
     let since: u8 = facts.parse().ok()?;
     let known = since == VIDEO_FACTS
         || ((2..VIDEO_FACTS).contains(&since)
             && seconds_with_the_sound_after(input).is_none()
+            && (since >= 15 || !source::is_counted_by_its_fields(input))
+            && (since >= 14 || !lost_pictures::was_counted_over_joints(input))
+            && (since >= 13 || !ts_index::was_read_as_clocked(input))
             && (since >= 12 || !turned::is_mirrored_on_its_side(input))
             && (since >= 10 || !turned::matroska_is_on_its_side(input))
             && (since >= 9 || seconds_without_the_last_pictures(input).is_none())
@@ -585,16 +653,22 @@ fn remembered_video(input: &Path) -> Option<VideoProbe> {
 /// The version of the video facts remembered of a file (M6.666: a Matroska file's length is its picture's, no longer
 /// its segment's): the last field of what is remembered, so facts of an older version are measured again.
 ///
-/// 2 to 11 are right but for some files: before 12 those shown mirrored along a diagonal (M6.959, as wide as they are
-/// coded), before 11 AVI and Ogg files whose sound runs on after their picture (M6.859, as
-/// long as the sound), before 10 Matroska files turned on their side (M6.847, as wide as they are
-/// coded), before 9 MP4 files whose last pictures were left out (M6.827), before 8 recordings joined end to end whose
-/// times are near each other (M6.784), before 7 streams that stop in the middle of a picture (with that one) and
-/// program streams of recordings joined end to end (M6.783), before 6 those of H.264 with a field in each sample
-/// (M6.778, counted in fields), before 5 streams with pictures missing or damaged (M6.777), before 4 transport streams
-/// of recordings joined end to end (M6.776), and before 3 transport streams of H.264 coded as fields (M6.772, counted
-/// in fields) and MPEG-2 streams of 23.976 or 59.94 frames a second (M6.773, whose length was rounded).
-const VIDEO_FACTS: u8 = 12;
+/// 2 to 14 are right but for some files: before 15 MPEG-2 video of program, transport and elementary streams that ends
+/// on a picture shown for another number of fields than the one before it, or starts with an open GOP's leading
+/// pictures (M6.1199, a field shorter or longer, or as much shorter as those are shown, than the fields of its
+/// pictures), before 14 program and transport streams of clips joined by copying, one starting on the last picture of
+/// the one before or less than a frame after it, that do not say the times of all pictures (M6.1191, up to a frame
+/// longer at each such place), before 13 program streams of recordings joined end to end with DTS or LPCM of 24 bits
+/// (M6.1124, as long as the longest of them), before 12 those shown mirrored along a diagonal (M6.959, as wide as they
+/// are coded), before 11 AVI and Ogg files whose sound runs on after their picture (M6.859, as long as the sound),
+/// before 10 Matroska files turned on their side (M6.847, as wide as they are coded), before 9 MP4 files whose last
+/// pictures were left out (M6.827), before 8 recordings joined end to end whose times are near each other (M6.784),
+/// before 7 streams that stop in the middle of a picture (with that one) and program streams of recordings joined end
+/// to end (M6.783), before 6 those of H.264 with a field in each sample (M6.778, counted in fields), before 5 streams
+/// with pictures missing or damaged (M6.777), before 4 transport streams of recordings joined end to end (M6.776), and
+/// before 3 transport streams of H.264 coded as fields (M6.772, counted in fields) and MPEG-2 streams of 23.976 or
+/// 59.94 frames a second (M6.773, whose length was rounded).
+const VIDEO_FACTS: u8 = 15;
 
 /// The GOPs of an MPEG-2 video elementary stream (`.m2v`), read without decoding: when each one's first picture is
 /// shown, in seconds from the stream's first shown picture (soft pulldown counted), and whether it is closed. A DVD
@@ -1051,8 +1125,12 @@ pub struct FrameReader {
     >,
     /// For [`FrameReader::pictures`] of an interlaced video, once it is known whether it is one.
     woven: std::sync::Mutex<Option<Option<deinterlace::Woven>>>,
+    /// M6.1167: the pictures of a film in a progressive video of more ([`FrameReader::with_the_films_own_pictures`]).
+    film: std::sync::Mutex<Option<film_pictures::FilmPictures>>,
     /// Where [`FrameReader::disc_field`]'s fields come from, once it is known.
     fields: std::sync::OnceLock<Option<stream_fields::FieldsFrom>>,
+    /// Keeps a conversion from using the same decoder while this one plays ([`FrameReader::open_to_show`]).
+    _reading: Option<readers::Reading>,
 }
 
 /// The pictures [`FrameReader::pictures`] has decoded at once: each is made the size asked for on a thread of its own.
@@ -1065,7 +1143,23 @@ impl FrameReader {
             source: source::Source::open(input)?,
             last_frame: std::sync::Mutex::new(None),
             woven: std::sync::Mutex::new(None),
+            film: std::sync::Mutex::new(None),
             fields: std::sync::OnceLock::new(),
+            _reading: None,
+        })
+    }
+
+    /// Opens a video file to play it or to show one picture of it after another: with the decoder everything in the window
+    /// shares, but not together with a conversion of the file (M6.1054).
+    pub fn open_to_show(input: &Path) -> Result<Self, TranscodeError> {
+        let (source, reading) = readers::to_show(input)?;
+        Ok(Self {
+            source,
+            last_frame: std::sync::Mutex::new(None),
+            woven: std::sync::Mutex::new(None),
+            film: std::sync::Mutex::new(None),
+            fields: std::sync::OnceLock::new(),
+            _reading: Some(reading),
         })
     }
 
@@ -1076,7 +1170,9 @@ impl FrameReader {
             source: source::Source::open_own(input)?,
             last_frame: std::sync::Mutex::new(None),
             woven: std::sync::Mutex::new(None),
+            film: std::sync::Mutex::new(None),
             fields: std::sync::OnceLock::new(),
+            _reading: None,
         })
     }
 
@@ -1094,6 +1190,22 @@ impl FrameReader {
     #[must_use]
     pub fn with_same_times(mut self) -> Self {
         self.source = self.source.with_same_times();
+        self
+    }
+
+    /// M6.1167: the same file for the [`FrameReader::pictures`] of a disc of `rate` (numerator, denominator) frames a second,
+    /// `interlaced` or not, asked for one after the other: of a film that the file has in more pictures than the film's own,
+    /// each picture in turn, as a title and a menu's background show them (M6.1148, M6.1154). Whether there is one takes some
+    /// hundred pictures of the file, once.
+    #[must_use]
+    pub fn with_the_films_own_pictures(mut self, rate: (u32, u32), interlaced: bool) -> Self {
+        let fields = interlaced
+            .then(|| stream_fields::FieldsFrom::of(&self.source, rate))
+            .flatten();
+        let mut film = film_pictures::FilmPictures::of(&self.source, rate, fields);
+        let woven = deinterlace::Woven::of(&self.source).map(|woven| woven.with_film(film.take()));
+        self.woven = std::sync::Mutex::new(Some(woven));
+        self.film = std::sync::Mutex::new(film);
         self
     }
 
@@ -1229,15 +1341,17 @@ impl FrameReader {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let woven = woven.get_or_insert_with(|| deinterlace::Woven::of(&self.source));
+        let mut film = self
+            .film
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         times
             .iter()
             .map(|seconds| {
                 let time = self.tick_at(*seconds);
                 match woven.as_mut() {
                     Some(woven) => woven.moment(&self.source, time),
-                    None => self
-                        .source
-                        .video_frame(time)
+                    None => film_pictures::picture_at(&self.source, film.as_mut(), time)
                         .map(deinterlace::Moment::whole),
                 }
             })
@@ -1483,7 +1597,8 @@ pub fn probe_audio_seconds(input: &Path) -> Result<f64, TranscodeError> {
     if let Some(seconds) = media_cache::fact("audio", input)
         .or_else(|| told("audio", input))
         .and_then(|text| text.parse::<f64>().ok())
-        .filter(|seconds| seconds.is_finite())
+        // (M6.1115: 0 was told of a Blu-ray's clip of DTS alone.)
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
         // M6.827: sound measured as long as the picture was without its last pictures.
         .filter(|seconds| Some(*seconds) != seconds_without_the_last_pictures(input))
         // M6.859: or as the sound that runs on after it.

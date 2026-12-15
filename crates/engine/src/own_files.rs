@@ -66,7 +66,7 @@ pub fn subtitle_folder_of(project: &Path) -> PathBuf {
 
 /// Where the files made for the other apps are kept (a menu's PSD, an EffectCraft project, a picture of the Library):
 /// `<project>.menus` beside the project file.
-fn menu_folder_of(project: &Path) -> PathBuf {
+pub(crate) fn menu_folder_of(project: &Path) -> PathBuf {
     folder_of(project, MENUS)
 }
 

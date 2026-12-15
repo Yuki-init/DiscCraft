@@ -1,6 +1,7 @@
 //! M6.1040: the DTS sound inside a video file goes onto a DVD and a Blu-ray as it is, in step with the picture: as the
 //! video's own sound, and as an audio track that is moved, trimmed and joined. The frames on the disc are the ones that went
-//! into the file, with silence where there is none. Needs ffmpeg; skipped without.
+//! into the file, with silence where there is none. M6.1107: so does the Dolby Digital of an MKV, an MP4 and a QuickTime
+//! file. Needs ffmpeg; skipped without.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -8,13 +9,54 @@ use disccraft_bd::build_bdmv;
 use disccraft_project::{
     AudioClip, AudioTrack, BdVideo, DiscKind, Link, Project, TimelineId, VideoStandard,
 };
+use disccraft_psmux::es::ac3::first_frame_bit_rate_kbps;
 use disccraft_psmux::es::dts::frame_form;
 use disccraft_test_support::{TempDir, ffmpeg, ffprobe};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Seconds of a DTS frame of 512 samples at 48 kHz.
-const FRAME: f64 = 512.0 / 48_000.0;
+/// A kind of sound that a disc carries as it is.
+struct Coding {
+    /// The extension of a file of it.
+    extension: &'static str,
+    /// The bytes of the frame that some bytes start with.
+    length: fn(&[u8]) -> Option<usize>,
+    /// The samples of a frame.
+    samples: f64,
+}
+
+impl Coding {
+    /// The seconds of a frame at 48 kHz.
+    fn frame(&self) -> f64 {
+        self.samples / 48_000.0
+    }
+
+    /// The frames of `stream`, which is nothing but them.
+    fn frames(&self, mut stream: &[u8]) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        while !stream.is_empty() {
+            let length = (self.length)(stream).expect("a frame");
+            let (frame, rest) = stream.split_at(length);
+            frames.push(frame.to_vec());
+            stream = rest;
+        }
+        frames
+    }
+}
+
+/// The core frames of DTS.
+const DTS: Coding = Coding {
+    extension: "dts",
+    length: |bytes| frame_form(bytes).map(|(_, length)| length),
+    samples: 512.0,
+};
+/// Dolby Digital: at 48 kHz, a frame of 32 ms has four bytes for each kbit/s.
+const AC3: Coding = Coding {
+    extension: "ac3",
+    length: |bytes| first_frame_bit_rate_kbps(bytes).map(|kbps| kbps as usize * 4),
+    samples: 1536.0,
+};
+
 /// Seconds that the sound starts after the picture.
 const LATE: f64 = 0.35;
 /// Seconds of a frame of an NTSC timeline, in which audio clips are placed.
@@ -28,18 +70,6 @@ fn run(dir: &TempDir, args: &[&str]) {
         .status()
         .unwrap();
     assert!(done.success(), "{args:?}");
-}
-
-/// The core frames of `stream`, which is nothing but them.
-fn frames(mut stream: &[u8]) -> Vec<Vec<u8>> {
-    let mut frames = Vec::new();
-    while !stream.is_empty() {
-        let (_, length) = frame_form(stream).expect("a core frame");
-        let (frame, rest) = stream.split_at(length);
-        frames.push(frame.to_vec());
-        stream = rest;
-    }
-    frames
 }
 
 /// When the first packet of the stream `stream` of the file starts, seconds.
@@ -75,7 +105,14 @@ fn title(project: &Project, dir: &TempDir, name: &str) -> PathBuf {
 
 /// Checks the sound of the title `file`: `heard` says what second of the sound `sound` should be heard at a second of the
 /// title, and each frame there is the one of that time within half a frame.
-fn check(dir: &TempDir, file: &Path, sound: &[Vec<u8>], heard: impl Fn(f64) -> Option<f64>) {
+fn check(
+    dir: &TempDir,
+    file: &Path,
+    (coding, sound): (&Coding, &[Vec<u8>]),
+    heard: impl Fn(f64) -> Option<f64>,
+) {
+    let taken = format!("taken.{}", coding.extension);
+    let length = coding.frame();
     run(
         dir,
         &[
@@ -85,34 +122,44 @@ fn check(dir: &TempDir, file: &Path, sound: &[Vec<u8>], heard: impl Fn(f64) -> O
             "0:a:0",
             "-c",
             "copy",
-            "taken.dts",
+            &taken,
         ],
     );
-    let taken = frames(&std::fs::read(dir.join("taken.dts")).unwrap());
+    let taken = coding.frames(&std::fs::read(dir.join(&taken)).unwrap());
     let first = start(file, "a:0") - start(file, "v:0");
-    assert!((-0.001..FRAME).contains(&first), "{first}: {file:?}");
+    // (All of a stream's own sound starts on the disc when it does in the file; before any other there are silent frames.)
+    let is_late = (first - LATE).abs() < 0.001;
+    assert!(
+        (-0.001..length).contains(&first) || is_late,
+        "{first}: {file:?}"
+    );
     let mut own = 0;
     for (number, frame) in taken.iter().enumerate() {
-        let time = first + number as f64 * FRAME;
-        // (In its middle: a part starts within the frame that has its first sound.)
-        let expected = heard(time + FRAME / 2.0).map(|at| at - FRAME / 2.0);
+        let time = first + number as f64 * length;
+        // (In its middle: a part starts within the frame that has its first sound. M6.1119: where a part starts and ends, what
+        // is there half a frame earlier or later: its frames are that far from their times at most.)
+        let expected = [0.5, 0.0, 1.0].map(|part| {
+            let within = part * length;
+            heard(time + within).map(|at| at - within)
+        });
         match sound.iter().position(|other| other == frame) {
             Some(found) => {
                 own += 1;
-                let off = expected.map(|at| (at - found as f64 * FRAME).abs());
+                let off = expected.iter().flatten().next();
+                let off = off.map(|at| (at - found as f64 * length).abs());
                 let off = off.unwrap_or_else(|| panic!("{time}: frame {found} in silence"));
-                assert!(off <= FRAME / 2.0 + 0.001, "{time}: {off} off, {file:?}");
+                assert!(off <= length / 2.0 + 0.001, "{time}: {off} off, {file:?}");
             }
             None => assert!(
-                expected.is_none_or(|at| at < 0.001),
+                expected.iter().any(|at| at.is_none_or(|at| at < 0.001)),
                 "{time}: no sound, {file:?}"
             ),
         }
     }
-    assert!(own > 100, "{own} of {}: {file:?}", taken.len());
+    assert!(own * 2 > taken.len(), "{own} of {}: {file:?}", taken.len());
     // It lasts as long as the picture.
-    let length = first + taken.len() as f64 * FRAME;
-    assert!((3.95..4.05).contains(&length), "{length}: {file:?}");
+    let end = first + taken.len() as f64 * length;
+    assert!((3.95..4.05).contains(&end), "{end}: {file:?}");
     // And a decoder finds nothing wrong with it.
     let decoded = Command::new(ffmpeg().unwrap())
         .args(["-v", "error", "-err_detect", "crccheck+explode", "-i"])
@@ -130,28 +177,47 @@ fn dts_inside_a_video_goes_on_the_disc_in_step() {
         return;
     }
     let dir = TempDir::new("dts-inside").unwrap();
+    goes_on_the_disc(
+        &dir,
+        &DTS,
+        "-c:a dca -strict -2 -b:a 1509k",
+        &["a.mkv", "a.ts"],
+    );
+}
+
+#[test]
+fn dolby_digital_inside_a_video_goes_on_the_disc_in_step() {
+    if ffmpeg().is_none() || ffprobe().is_none() {
+        eprintln!("skipped: no ffmpeg");
+        return;
+    }
+    let dir = TempDir::new("ac3-inside").unwrap();
+    let files = ["a.mkv", "a.mp4", "a.ts"];
+    goes_on_the_disc(&dir, &AC3, "-c:a ac3 -b:a 384k", &files);
+}
+
+/// Checks discs of `files`, which have a picture and 5.1 sound that ffmpeg makes with `made`.
+fn goes_on_the_disc(dir: &TempDir, coding: &Coding, made: &str, files: &[&str]) {
     let noise = "anoisesrc=r=48000:d=4.2:a=0.3:seed=7";
-    let coding = "-ac 6 -c:a dca -strict -2 -b:a 1509k s.dts";
-    let coding: Vec<&str> = coding.split(' ').collect();
-    run(&dir, &[&["-f", "lavfi", "-i", noise][..], &coding].concat());
-    let sound = frames(&std::fs::read(dir.join("s.dts")).unwrap());
+    let source = format!("s.{}", coding.extension);
+    let made = format!("-ac 6 {made} {source}");
+    let made: Vec<&str> = made.split(' ').collect();
+    run(dir, &[&["-f", "lavfi", "-i", noise][..], &made].concat());
+    let sound = coding.frames(&std::fs::read(dir.join(&source)).unwrap());
+    let sound = (coding, &sound[..]);
     let late = LATE.to_string();
     let picture = "testsrc2=s=1280x720:r=24000/1001:d=4";
-    let coding =
+    let copied =
         "-map 0:v -map 1:a -c:v libx264 -preset veryfast -g 12 -bf 0 -pix_fmt yuv420p -c:a copy";
-    let coding: Vec<&str> = coding.split(' ').collect();
-    for name in ["a.mkv", "a.ts"] {
+    let copied: Vec<&str> = copied.split(' ').collect();
+    for name in files {
         let sources = ["-f", "lavfi", "-i", picture, "-itsoffset", &late];
-        let sources = [&sources[..], &["-i", "s.dts"]].concat();
-        run(&dir, &[&sources[..], &coding, &[name]].concat());
+        let sources = [&sources[..], &["-i", &source]].concat();
+        run(dir, &[&sources[..], &copied, &[name]].concat());
     }
 
-    for (kind, file) in [
-        (DiscKind::Dvd, "a.mkv"),
-        (DiscKind::Dvd, "a.ts"),
-        (DiscKind::BluRay, "a.mkv"),
-        (DiscKind::BluRay, "a.ts"),
-    ] {
+    let kinds = [DiscKind::Dvd, DiscKind::BluRay].into_iter();
+    for (kind, file) in kinds.flat_map(|kind| files.iter().map(move |file| (kind, file))) {
         let mut project = Project::default();
         project.settings.kind = kind;
         project.settings.standard = VideoStandard::Ntsc;
@@ -166,8 +232,8 @@ fn dts_inside_a_video_goes_on_the_disc_in_step() {
         };
         // The video's own sound.
         let name = format!("{kind:?}-{file}");
-        let built = title(&project, &dir, &name);
-        check(&dir, &built, &sound, |time| {
+        let built = title(&project, dir, &name);
+        check(dir, &built, sound, |time| {
             Some(time - LATE).filter(|at| *at >= 0.0)
         });
         // From its second 1 on, half a second in, for a second; then its start again at second 2.
@@ -184,9 +250,9 @@ fn dts_inside_a_video_goes_on_the_disc_in_step() {
             ..AudioTrack::of(asset)
         };
         project.timeline_mut(timeline).unwrap().audio = vec![track];
-        let built = title(&project, &dir, &format!("{name}-track"));
+        let built = title(&project, dir, &format!("{name}-track"));
         let at = |frames: u32| f64::from(frames) * PICTURE;
-        check(&dir, &built, &sound, |time| {
+        check(dir, &built, sound, |time| {
             if time >= at(60) {
                 Some(time - at(60) - LATE).filter(|at| *at >= 0.0)
             } else if (at(15)..at(45)).contains(&time) {
